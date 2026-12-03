@@ -37,6 +37,7 @@ import {
 } from "../connectors/index";
 import { redactPaths, redactString } from "../security/redaction";
 import type { DnsLookupFn } from "../security/ssrf";
+import { classifyJobSeniority } from "./seniority";
 
 export class JobServiceError extends Error {
   readonly code: string;
@@ -155,6 +156,7 @@ export const SetUserJobStateSchema = z
   .object({
     searchProfileId: z.string().trim().min(1).max(128).optional(),
     state: z.enum(USER_JOB_STATE_INPUTS),
+    mismatchReason: z.union([z.string().trim().max(500), z.null()]).optional(),
     notes: z.union([z.string().trim().max(4000), z.null()]).optional(),
   })
   .strict();
@@ -181,6 +183,10 @@ export interface NormalizedJobInput {
   seniorityMax?: number | null;
   seniorityMinYears?: number | null;
   seniorityMaxYears?: number | null;
+  detectedSeniority?: string | null;
+  detectedMinYears?: number | null;
+  detectedMaxYears?: number | null;
+  discoveryScanId?: string | null;
   salaryMin?: number | null;
   salaryMax?: number | null;
   salaryCurrency?: string | null;
@@ -310,6 +316,7 @@ const DISCOVERY_PRECEDENCE: Record<UserJobDiscoveryState, number> = {
   saved: 3,
   hidden: 2,
   dismissed: 1,
+  rejected_fit: 0,
 };
 
 const DATE_CONFLICT_THRESHOLD_MS = 24 * 60 * 60 * 1000;
@@ -1205,6 +1212,23 @@ export function ingestSourceBatch(
       );
       const seniorityMinYears = item.seniorityMinYears ?? item.seniorityMin ?? null;
       const seniorityMaxYears = item.seniorityMaxYears ?? item.seniorityMax ?? null;
+      const classifiedSeniority =
+        item.detectedSeniority === undefined
+          ? classifyJobSeniority(title, descriptionText)
+          : null;
+      const detectedSeniority =
+        item.detectedSeniority !== undefined
+          ? item.detectedSeniority
+          : classifiedSeniority?.detectedSeniority ?? null;
+      const detectedMinYears =
+        item.detectedMinYears !== undefined
+          ? item.detectedMinYears
+          : classifiedSeniority?.minYears ?? null;
+      const detectedMaxYears =
+        item.detectedMaxYears !== undefined
+          ? item.detectedMaxYears
+          : classifiedSeniority?.maxYears ?? null;
+      const discoveryScanId = item.discoveryScanId ?? null;
 
       // (1) Exact (sourceId, externalId) in job_source_records
       const existingSourceRecord = sqlite
@@ -1292,6 +1316,10 @@ export function ingestSourceBatch(
                      seniority_level = COALESCE(?, seniority_level),
                      seniority_min_years = COALESCE(?, seniority_min_years),
                      seniority_max_years = COALESCE(?, seniority_max_years),
+                     detected_seniority = COALESCE(?, detected_seniority),
+                     detected_min_years = COALESCE(?, detected_min_years),
+                     detected_max_years = COALESCE(?, detected_max_years),
+                     discovery_scan_id = COALESCE(discovery_scan_id, ?),
                      salary_min = COALESCE(?, salary_min),
                      salary_max = COALESCE(?, salary_max),
                      salary_currency = COALESCE(?, salary_currency),
@@ -1321,6 +1349,10 @@ export function ingestSourceBatch(
                 item.seniorityLevel ?? null,
                 seniorityMinYears,
                 seniorityMaxYears,
+                detectedSeniority,
+                detectedMinYears,
+                detectedMaxYears,
+                discoveryScanId,
                 item.salaryMin ?? null,
                 item.salaryMax ?? null,
                 item.salaryCurrency ?? null,
@@ -1511,11 +1543,12 @@ export function ingestSourceBatch(
             description_text, description_html_sanitized, description_hash,
             location_text, country_code, workplace_type, employment_type,
             seniority_level, seniority_min_years, seniority_max_years,
+            detected_seniority, detected_min_years, detected_max_years, discovery_scan_id,
             salary_min, salary_max, salary_currency, salary_period, salary_source_type,
             employer_posted_at, date_conflict_json, source_updated_at,
             first_seen_at, last_seen_at, last_verified_at, status,
             canonical_url, apply_url, analysis_status, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
         )
         .run(
           jobId,
@@ -1533,6 +1566,10 @@ export function ingestSourceBatch(
           item.seniorityLevel ?? null,
           seniorityMinYears,
           seniorityMaxYears,
+          detectedSeniority,
+          detectedMinYears,
+          detectedMaxYears,
+          discoveryScanId,
           item.salaryMin ?? null,
           item.salaryMax ?? null,
           item.salaryCurrency ?? null,
@@ -1719,7 +1756,10 @@ export function ingestSourceBatch(
   return tx.immediate();
 }
 
-function ensureManualSourceSync(sqlite: SqliteDatabase, nowIso: string): SourceRecordForIngestion {
+export function ensureManualSourceSync(
+  sqlite: SqliteDatabase,
+  nowIso: string = new Date().toISOString()
+): SourceRecordForIngestion {
   const existing = sqlite
     .prepare(
       `SELECT id, source_type, display_name, company_id, refresh_interval_minutes, last_successful_full_scan_at
@@ -2060,7 +2100,7 @@ export function searchJobs(
       );
     } else if (filters.discoveryState === "active") {
       whereClauses.push(
-        `NOT EXISTS (SELECT 1 FROM user_job_states ujs2 WHERE ujs2.job_id = j.id AND ujs2.discovery_state IN ('dismissed', 'hidden'))`
+        `NOT EXISTS (SELECT 1 FROM user_job_states ujs2 WHERE ujs2.job_id = j.id AND ujs2.discovery_state IN ('dismissed', 'hidden', 'rejected_fit'))`
       );
     } else {
       whereClauses.push(
@@ -2521,6 +2561,7 @@ export function setUserJobState(
     jobId: string;
     searchProfileId?: string;
     state: UserJobStateInputValue;
+    mismatchReason?: string | null;
     notes?: string | null;
   },
   db: AppDatabase = getDb()
@@ -2528,6 +2569,7 @@ export function setUserJobState(
   const parsed = SetUserJobStateSchema.parse({
     searchProfileId: input.searchProfileId,
     state: input.state,
+    mismatchReason: input.mismatchReason,
     notes: input.notes,
   });
 
@@ -2575,6 +2617,7 @@ export function setUserJobState(
       jobId: canonicalJobId,
       searchProfileId: profileId,
       discoveryState: null,
+      mismatchReason: null,
       notes: null,
       updatedAt: nowIso,
     };
@@ -2593,11 +2636,19 @@ export function setUserJobState(
 
   const nextNotes =
     parsed.notes !== undefined ? parsed.notes : existing?.notes ?? null;
+  const nextMismatchReason =
+    parsed.mismatchReason !== undefined
+      ? parsed.mismatchReason
+      : parsed.state === "rejected_fit"
+        ? existing?.mismatchReason ??
+          (nextNotes ? nextNotes.slice(0, 500) : "user_rejected_fit")
+        : null;
 
   if (existing) {
     db.update(userJobStates)
       .set({
         discoveryState: parsed.state,
+        mismatchReason: nextMismatchReason,
         notes: nextNotes,
         updatedAt: nowIso,
       })
@@ -2609,6 +2660,7 @@ export function setUserJobState(
       jobId: canonicalJobId,
       searchProfileId: profileId,
       discoveryState: parsed.state,
+      mismatchReason: nextMismatchReason,
       notes: nextNotes,
       updatedAt: nowIso,
     };
@@ -2621,6 +2673,7 @@ export function setUserJobState(
       jobId: canonicalJobId,
       searchProfileId: profileId,
       discoveryState: parsed.state,
+      mismatchReason: nextMismatchReason,
       notes: nextNotes,
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -2632,6 +2685,7 @@ export function setUserJobState(
     jobId: canonicalJobId,
     searchProfileId: profileId,
     discoveryState: parsed.state,
+    mismatchReason: nextMismatchReason,
     notes: nextNotes,
     updatedAt: nowIso,
   };

@@ -10,7 +10,10 @@ function generateNonce(): string {
   return btoa(binary);
 }
 
-function buildContentSecurityPolicy(nonce: string, isDevelopment: boolean): string {
+export function buildContentSecurityPolicy(
+  nonce: string,
+  isDevelopment: boolean
+): string {
   const scriptSrc = isDevelopment
     ? `script-src 'self' 'nonce-${nonce}' 'strict-dynamic' 'unsafe-eval'`
     : `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'`;
@@ -18,6 +21,7 @@ function buildContentSecurityPolicy(nonce: string, isDevelopment: boolean): stri
   const directives = [
     "default-src 'self'",
     scriptSrc,
+    "worker-src 'self' blob:",
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' blob: data:",
     "font-src 'self'",

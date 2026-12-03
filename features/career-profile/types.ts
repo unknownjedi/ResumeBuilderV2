@@ -33,6 +33,114 @@ export const EVIDENCE_TARGET_TYPES = [
 ] as const;
 export type EvidenceTargetType = (typeof EVIDENCE_TARGET_TYPES)[number];
 
+export const BULLET_VARIANT_PARENT_TYPES = [
+  "experience",
+  "project",
+  "achievement",
+] as const;
+export type BulletVariantParentType =
+  (typeof BULLET_VARIANT_PARENT_TYPES)[number];
+
+export const PERSONA_ITEM_TYPES = [
+  "experience",
+  "project",
+  "achievement",
+  "skill",
+  "education",
+  "certification",
+  "language",
+] as const;
+export type PersonaItemType = (typeof PERSONA_ITEM_TYPES)[number];
+
+export interface BulletVariantRecord {
+  id: string;
+  parentType: BulletVariantParentType;
+  parentId: string;
+  variantLabel: string;
+  text: string;
+  focusTags: string[];
+  verificationStatus: VerificationStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CareerPersonaRecord {
+  id: string;
+  slug: string;
+  name: string;
+  isDefault: boolean;
+  customHeadline: string | null;
+  customSummary: string | null;
+  targetRoleFocus: string | null;
+  preferredSectionOrder: string[];
+  defaultTemplateSettings: Record<string, unknown>;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CareerPersonaItemRecord {
+  id: string;
+  personaId: string;
+  itemType: PersonaItemType;
+  itemId: string;
+  included: boolean;
+  preferredVariantId: string | null;
+  sortOrder: number;
+  priorityBoost: number;
+}
+
+export interface ResolvedPersonaItemRecord {
+  itemType: PersonaItemType;
+  itemId: string;
+  included: boolean;
+  preferredVariantId: string | null;
+  preferredVariantText: string | null;
+  sortOrder: number;
+  priorityBoost: number;
+  inherited: boolean;
+}
+
+export interface PersonaDetailRecord extends CareerPersonaRecord {
+  items: CareerPersonaItemRecord[];
+  resolvedItems: ResolvedPersonaItemRecord[];
+  effectiveHeadline: string | null;
+  effectiveSummary: string | null;
+}
+
+export type BulletAuditIssueKind =
+  | "generic_verb"
+  | "missing_quantification"
+  | "near_duplicate";
+
+export interface BulletAuditFinding {
+  id: string;
+  parentType: BulletVariantParentType;
+  parentId: string;
+  parentLabel: string;
+  bulletText: string;
+  issueKinds: BulletAuditIssueKind[];
+  severity: "info" | "warning";
+  message: string;
+  suggestedFocus: string;
+  duplicateOf?: {
+    parentType: BulletVariantParentType;
+    parentId: string;
+    parentLabel: string;
+    bulletText: string;
+  };
+}
+
+export interface BulletStrengthAuditResult {
+  totalBulletsAudited: number;
+  findings: BulletAuditFinding[];
+  summary: {
+    genericVerbCount: number;
+    missingQuantificationCount: number;
+    nearDuplicateCount: number;
+  };
+}
+
 export type ProfileEntityRoute =
   | "experiences"
   | "projects"

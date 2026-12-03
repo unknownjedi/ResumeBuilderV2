@@ -13,6 +13,7 @@ import {
   CheckCircle2,
   Clock,
   ExternalLink,
+  EyeOff,
   FileText,
   GitMerge,
   HelpCircle,
@@ -825,7 +826,9 @@ export function JobDetailView({
 
   const isSaved = job.userState === "saved";
   const isDismissed =
-    job.userState === "dismissed" || job.userState === "hidden";
+    job.userState === "dismissed" ||
+    job.userState === "hidden" ||
+    job.userState === "rejected_fit";
 
   const proposedDuplicates = job.duplicateCandidates.filter(
     (d) => d.state === "proposed"
@@ -899,6 +902,8 @@ export function JobDetailView({
           <Badge tone={freshness.tone}>{freshness.label}</Badge>
           {job.userState === "saved" ? (
             <Badge tone="accent">Saved</Badge>
+          ) : job.userState === "rejected_fit" ? (
+            <Badge tone="neutral">Hidden (Mismatch)</Badge>
           ) : job.userState === "dismissed" ? (
             <Badge tone="neutral">Dismissed</Badge>
           ) : null}
@@ -1027,15 +1032,27 @@ export function JobDetailView({
               Reopen
             </Button>
           ) : (
-            <Button
-              variant="ghost"
-              size="md"
-              disabled={pendingAction}
-              onClick={() => onChangeState("dismissed")}
-            >
-              <XCircle className="h-4 w-4" aria-hidden="true" />
-              Dismiss
-            </Button>
+            <>
+              <Button
+                variant="ghost"
+                size="md"
+                disabled={pendingAction}
+                onClick={() => onChangeState("dismissed")}
+              >
+                <XCircle className="h-4 w-4" aria-hidden="true" />
+                Dismiss
+              </Button>
+              <Button
+                variant="ghost"
+                size="md"
+                disabled={pendingAction}
+                onClick={() => onChangeState("rejected_fit")}
+                title="Remember mismatch and hide from Top-10 recommendations"
+              >
+                <EyeOff className="h-4 w-4" aria-hidden="true" />
+                Remember mismatch (Hide)
+              </Button>
+            </>
           )}
 
           {variant === "drawer" ? (

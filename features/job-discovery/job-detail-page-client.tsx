@@ -108,14 +108,18 @@ export function JobDetailPageClient({ jobId }: JobDetailPageClientProps) {
     try {
       await updateJobDiscoveryState(job.id, nextState, {
         searchProfileId: activeProfileId,
+        mismatchReason:
+          nextNormalized === "rejected_fit" ? "user_rejected_fit" : undefined,
       });
       toast({
         title:
           nextNormalized === "saved"
             ? "Job saved"
-            : nextNormalized === "dismissed"
-              ? "Job dismissed"
-              : "Job reopened",
+            : nextNormalized === "rejected_fit"
+              ? "Hidden as mismatch"
+              : nextNormalized === "dismissed"
+                ? "Job dismissed"
+                : "Job reopened",
         description: job.title,
         tone: nextNormalized === "saved" ? "accent" : "neutral",
       });

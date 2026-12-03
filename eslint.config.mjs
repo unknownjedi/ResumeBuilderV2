@@ -8,6 +8,7 @@ const eslintConfig = [
     ignores: [
       ".next/**",
       "out/**",
+      "public/pdf/**",
       "worker/dist/**",
       "next-env.d.ts",
       "coverage/**",

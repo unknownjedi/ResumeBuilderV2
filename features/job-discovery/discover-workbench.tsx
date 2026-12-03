@@ -428,7 +428,12 @@ export function DiscoverWorkbench({
         const updated = prev.map((item) =>
           item.id === jobId ? { ...item, userState: nextNormalized } : item
         );
-        if (stateFilter === "active" && nextNormalized === "dismissed") {
+        if (
+          stateFilter === "active" &&
+          (nextNormalized === "dismissed" ||
+            nextNormalized === "hidden" ||
+            nextNormalized === "rejected_fit")
+        ) {
           return updated.filter((item) => item.id !== jobId);
         }
         if (stateFilter === "saved" && nextNormalized !== "saved") {
@@ -446,12 +451,18 @@ export function DiscoverWorkbench({
         );
       }
 
-      if (nextNormalized === "dismissed" && !options?.isUndo) {
+      if (
+        (nextNormalized === "dismissed" || nextNormalized === "rejected_fit") &&
+        !options?.isUndo
+      ) {
         if (drawerOpen && selectedJobId === jobId) {
           setDrawerOpen(false);
         }
         toast({
-          title: "Job dismissed",
+          title:
+            nextNormalized === "rejected_fit"
+              ? "Hidden as mismatch"
+              : "Job dismissed",
           description: existing?.title ?? "Removed from active discovery list.",
           tone: "neutral",
           actionLabel: "Undo",
@@ -462,14 +473,14 @@ export function DiscoverWorkbench({
               .then(() => {
                 void fetchJobs(true);
                 toast({
-                  title: "Dismissal undone",
+                  title: "Action undone",
                   description: existing?.title,
                   tone: "accent",
                 });
               })
               .catch((err) => {
                 toast({
-                  title: "Could not undo dismissal",
+                  title: "Could not undo action",
                   description:
                     err instanceof Error ? err.message : "Request failed.",
                   tone: "danger",
@@ -489,6 +500,8 @@ export function DiscoverWorkbench({
       try {
         await updateJobDiscoveryState(jobId, nextState, {
           searchProfileId: activeProfileId,
+          mismatchReason:
+            nextNormalized === "rejected_fit" ? "user_rejected_fit" : undefined,
         });
         if (options?.isUndo) {
           void fetchJobs(true);
@@ -888,7 +901,9 @@ export function DiscoverWorkbench({
               const isSelected = drawerOpen && selectedJobId === job.id;
               const isSaved = job.userState === "saved";
               const isDismissed =
-                job.userState === "dismissed" || job.userState === "hidden";
+                job.userState === "dismissed" ||
+                job.userState === "hidden" ||
+                job.userState === "rejected_fit";
               const isBusy = Boolean(pendingStateIds[job.id]);
               const freshness = computeFreshness(job.employerPostedAt);
               const salaryText = getRowSalaryDisplay(job);

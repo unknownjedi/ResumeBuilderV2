@@ -33,8 +33,19 @@ export const TASK_RESOURCE_TYPES = [
   "resume",
   "application",
   "source",
+  "discovery",
 ] as const;
 export type TaskResourceType = (typeof TASK_RESOURCE_TYPES)[number];
+
+export const MCP_TOOL_TRANSPORTS = ["stdio", "http"] as const;
+export type McpToolTransport = (typeof MCP_TOOL_TRANSPORTS)[number];
+
+export const MCP_TOOL_RUN_STATUSES = [
+  "succeeded",
+  "failed",
+  "rejected",
+] as const;
+export type McpToolRunStatus = (typeof MCP_TOOL_RUN_STATUSES)[number];
 
 export const MAINTENANCE_STATES = [
   "normal",
@@ -187,3 +198,20 @@ export const systemMaintenance = sqliteTable("system_maintenance", {
   journalJson: text("journal_json"),
   updatedAt: text("updated_at").notNull(),
 });
+
+export const mcpToolRuns = sqliteTable(
+  "mcp_tool_runs",
+  {
+    id: text("id").primaryKey(),
+    toolName: text("tool_name").notNull(),
+    transport: text("transport", { enum: MCP_TOOL_TRANSPORTS })
+      .notNull()
+      .default("stdio"),
+    status: text("status", { enum: MCP_TOOL_RUN_STATUSES }).notNull(),
+    requestSummaryJson: text("request_summary_json").notNull().default("{}"),
+    errorCode: text("error_code"),
+    durationMs: integer("duration_ms"),
+    createdAt: text("created_at").notNull(),
+  },
+  (t) => [index("mcp_tool_runs_tool_created_idx").on(t.toolName, t.createdAt)]
+);

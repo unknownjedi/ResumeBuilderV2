@@ -10,22 +10,32 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  Briefcase,
   Check,
+  ChevronDown,
+  ChevronUp,
   Download,
   ExternalLink,
   FileCode2,
   FileDown,
   FileText,
   GripVertical,
+  Highlighter,
   History,
   Link2,
   Plus,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Terminal,
   Trash2,
   Undo2,
+  UserCheck,
 } from "lucide-react";
+import {
+  PdfPreviewViewer,
+  type PdfPreviewViewerError,
+} from "@/components/documents/pdf-preview-viewer";
 import { Badge, type BadgeTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
@@ -37,6 +47,7 @@ import {
   DrawerHeader,
   DrawerTitle,
 } from "@/components/ui/drawer";
+import { Input } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
@@ -50,25 +61,42 @@ import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/components/ui/toast";
 import { useSse } from "@/components/shell/sse-provider";
 import { getCareerProfile } from "@/features/career-profile/api";
-import type { EvidenceTargetType, VerificationStatus } from "@/features/career-profile/types";
+import type {
+  CareerProfilePayload,
+  EvidenceTargetType,
+  VerificationStatus,
+} from "@/features/career-profile/types";
 import { formatDateTime } from "@/features/job-discovery/types";
+import { AiUpdateForm } from "./ai-update-form";
 import {
   createResumeVersion,
+  evaluateResumeAts,
   exportResumeDraft,
+  fetchResumePdfPreview,
   getResumeDraft,
+  listBulletVariants,
+  listPersonas,
+  refineResumeToThreshold,
   ResumeApiError,
+  tailorResumeForJob,
   updateResumeClaim,
   updateResumeDraft,
 } from "./api";
+import { AtsMeterBar } from "./ats-meter-bar";
+import { MasterBulletPickerDrawer } from "./master-bullet-picker-drawer";
 import {
   buildClientResumePreviewHtml,
   estimateResumePages,
   reindexStructuredContent,
+  type AiUpdateScope,
+  type AtsEvaluationRecord,
+  type BulletVariantItem,
   type ClaimVerificationStatus,
   type DocumentExportRecord,
   type ExportFormat,
   type MarginPreset,
   type PaperSize,
+  type PersonaSummary,
   type ResumeBullet,
   type ResumeDraftDetail,
   type ResumeEvidenceRef,
@@ -145,6 +173,21 @@ function triggerBrowserDownload(url: string, filename?: string) {
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
+}
+
+function sanitizeStructuredContentForApi(
+  content: StructuredResumeContent
+): StructuredResumeContent {
+  return reindexStructuredContent({
+    ...content,
+    sections: content.sections.map((sec) => ({
+      ...sec,
+      entries: sec.entries.map((ent) => ({
+        ...ent,
+        bullets: ent.bullets.filter((b) => b.text.trim().length > 0),
+      })),
+    })),
+  });
 }
 
 function arraySwapItems<T>(list: T[], fromIndex: number, toIndex: number): T[] {
@@ -225,6 +268,7 @@ function SortableBulletRow({
             value={bullet.text}
             onChange={(e) => onChangeText(e.target.value)}
             rows={2}
+            placeholder="Describe your impact and measurable outcome..."
             aria-label={`Bullet ${index + 1}`}
             className="min-h-[60px] text-[13px] leading-5"
           />
@@ -295,10 +339,16 @@ interface SortableSectionCardProps {
   section: ResumeSection;
   index: number;
   total: number;
+  matchedKeywords: Set<string>;
   onMoveUp: () => void;
   onMoveDown: () => void;
   onUpdateSection: (updater: (sec: ResumeSection) => ResumeSection) => void;
   onOpenEvidence: (target: ActiveEvidenceTarget) => void;
+  onOpenMasterBulletPicker: (
+    sectionId: string,
+    entryId: string,
+    entryLabel: string
+  ) => void;
 }
 
 function createStableClaimId(fallbackIndex: number): string {
@@ -312,10 +362,12 @@ function SortableSectionCard({
   section,
   index,
   total,
+  matchedKeywords,
   onMoveUp,
   onMoveDown,
   onUpdateSection,
   onOpenEvidence,
+  onOpenMasterBulletPicker,
 }: SortableSectionCardProps) {
   const { ref, handleRef, isDragging } = useSortable({
     id: section.id,
@@ -477,6 +529,29 @@ function SortableSectionCard({
                 <div className="text-[12px] font-semibold text-[var(--text-primary)]">
                   {sg.label}
                 </div>
+                {sg.items.length > 0 && matchedKeywords.size > 0 ? (
+                  <div className="mt-1.5 flex flex-wrap gap-1">
+                    {sg.items.map((item) => {
+                      const isMatched = matchedKeywords.has(
+                        item.name.toLowerCase()
+                      );
+                      return (
+                        <span
+                          key={item.factId + item.name}
+                          className={cn(
+                            "inline-flex items-center rounded-[3px] border px-1.5 py-0.5 text-[11px]",
+                            isMatched
+                              ? "border-[#416653] bg-[#E9F0EC] font-medium text-[#22231F]"
+                              : "border-[#DAD9D2] bg-[#F5F4F0] text-[#55584F]"
+                          )}
+                        >
+                          {item.name}
+                          {isMatched ? " ✓" : ""}
+                        </span>
+                      );
+                    })}
+                  </div>
+                ) : null}
                 <Textarea
                   value={sg.items.map((item) => item.name).join(", ")}
                   onChange={(e) => {
@@ -640,15 +715,32 @@ function SortableSectionCard({
               </div>
             ) : null}
 
-            <Button
-              variant="ghost"
-              size="sm"
-              className="h-7 px-2 text-[12px]"
-              onClick={() => handleAddBullet(entry.id)}
-            >
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              Add bullet
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-7 px-2 text-[12px]"
+                onClick={() => handleAddBullet(entry.id)}
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                Add bullet
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                className="h-7 px-2.5 text-[11px]"
+                onClick={() =>
+                  onOpenMasterBulletPicker(
+                    section.id,
+                    entry.id,
+                    `${entry.heading}${entry.subheading ? ` (${entry.subheading})` : ""}`
+                  )
+                }
+              >
+                <Sparkles className="h-3 w-3 text-[#416653]" aria-hidden="true" />
+                Add bullet from Master Resume
+              </Button>
+            </div>
           </div>
         ))}
       </div>
@@ -697,6 +789,52 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
   const [selectedFactKey, setSelectedFactKey] = React.useState<string>("");
   const [savingClaim, setSavingClaim] = React.useState(false);
 
+  // V2 Studio state: Editor tabs, Personas, ATS, Master Bullet Picker, PDF Preview
+  const [editorTab, setEditorTab] = React.useState<"manual" | "ai">("manual");
+  const [previewMode, setPreviewMode] = React.useState<"live" | "pdf">("live");
+  const [highlightKeywordsEnabled, setHighlightKeywordsEnabled] =
+    React.useState(false);
+  const [showHeaderEditor, setShowHeaderEditor] = React.useState(false);
+
+  const [personas, setPersonas] = React.useState<PersonaSummary[]>([]);
+  const [selectedPersonaId, setSelectedPersonaId] = React.useState<string>("");
+  const [retailoringPersona, setRetailoringPersona] = React.useState(false);
+
+  const [atsEvaluation, setAtsEvaluation] =
+    React.useState<AtsEvaluationRecord | null>(null);
+  const [atsHistory, setAtsHistory] = React.useState<AtsEvaluationRecord[]>([]);
+  const [evaluatingAts, setEvaluatingAts] = React.useState(false);
+  const [refiningAts, setRefiningAts] = React.useState(false);
+  const [aiPrefillRequest, setAiPrefillRequest] = React.useState<{
+    nonce: number;
+    scope: AiUpdateScope;
+    keywords: string[];
+  } | null>(null);
+
+  const [masterPickerTarget, setMasterPickerTarget] = React.useState<{
+    sectionId: string;
+    entryId: string;
+    entryLabel: string;
+  } | null>(null);
+  const [careerProfilePayload, setCareerProfilePayload] =
+    React.useState<CareerProfilePayload | null>(null);
+  const [bulletVariants, setBulletVariants] = React.useState<
+    BulletVariantItem[]
+  >([]);
+  const [loadingMasterBullets, setLoadingMasterBullets] = React.useState(false);
+
+  const [pdfPreviewBytes, setPdfPreviewBytes] =
+    React.useState<Uint8Array | null>(null);
+  const [pdfPreviewLoading, setPdfPreviewLoading] = React.useState(false);
+  const [pdfPreviewError, setPdfPreviewError] =
+    React.useState<PdfPreviewViewerError | null>(null);
+  const [pdfPreviewMeta, setPdfPreviewMeta] = React.useState<{
+    pageCount?: number;
+    charCount?: number;
+    warnings: string[];
+  }>({ warnings: [] });
+  const [pdfPreviewNonce, setPdfPreviewNonce] = React.useState(0);
+
   const autosaveTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(
     null
   );
@@ -708,6 +846,15 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
     setStructuredContent(loaded.structuredContent);
     setTemplateSettings(loaded.templateSettings);
     setServerPreviewHtml(loaded.renderedPreviewHtml);
+    if (loaded.personaId) {
+      setSelectedPersonaId(loaded.personaId);
+    }
+    if (loaded.atsEvaluations.length > 0) {
+      setAtsHistory(loaded.atsEvaluations);
+    }
+    if (loaded.latestEvaluation) {
+      setAtsEvaluation(loaded.latestEvaluation);
+    }
     latestSnapshotRef.current = {
       structuredContent: loaded.structuredContent,
       templateSettings: loaded.templateSettings,
@@ -785,7 +932,9 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
             Accept: "application/json",
           },
           body: JSON.stringify({
-            structuredContent: reindexStructuredContent(snap.structuredContent),
+            structuredContent: sanitizeStructuredContentForApi(
+              snap.structuredContent
+            ),
             templateSettings: snap.templateSettings,
           }),
           keepalive: true,
@@ -799,15 +948,19 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
       setSaveStatus("saving");
       try {
         const updated = await updateResumeDraft(draftId, {
-          structuredContent: reindexStructuredContent(snapshot.structuredContent),
+          structuredContent: sanitizeStructuredContentForApi(
+            snapshot.structuredContent
+          ),
           templateSettings: snapshot.templateSettings,
         });
         setDraft(updated);
         setServerPreviewHtml(updated.renderedPreviewHtml);
-        if (!isDirtyRef.current) {
+        if (latestSnapshotRef.current === snapshot) {
+          isDirtyRef.current = false;
           setSaveStatus("saved");
         }
       } catch (err) {
+        isDirtyRef.current = true;
         setSaveStatus("error");
         toast({
           title: "Autosave failed",
@@ -834,7 +987,7 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
         clearTimeout(autosaveTimerRef.current);
       }
       autosaveTimerRef.current = setTimeout(() => {
-        isDirtyRef.current = false;
+        autosaveTimerRef.current = null;
         void persistSnapshot(nextSnapshot);
       }, 500);
     },
@@ -846,20 +999,19 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
       updater: (prev: StructuredResumeContent) => StructuredResumeContent,
       recordUndo = true
     ) => {
-      setStructuredContent((prev) => {
-        if (!prev || !templateSettings) return prev;
-        const nextContent = reindexStructuredContent(updater(prev));
-        scheduleAutosave(
-          {
-            structuredContent: nextContent,
-            templateSettings,
-          },
-          recordUndo
-        );
-        return nextContent;
-      });
+      const currentSnapshot = latestSnapshotRef.current;
+      if (!currentSnapshot) return;
+      const nextContent = reindexStructuredContent(
+        updater(currentSnapshot.structuredContent)
+      );
+      const nextSnapshot: StudioSnapshot = {
+        structuredContent: nextContent,
+        templateSettings: currentSnapshot.templateSettings,
+      };
+      setStructuredContent(nextContent);
+      scheduleAutosave(nextSnapshot, recordUndo);
     },
-    [scheduleAutosave, templateSettings]
+    [scheduleAutosave]
   );
 
   const updateSettings = React.useCallback(
@@ -867,20 +1019,17 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
       updater: (prev: ResumeTemplateSettings) => ResumeTemplateSettings,
       recordUndo = true
     ) => {
-      setTemplateSettings((prev) => {
-        if (!prev || !structuredContent) return prev;
-        const nextSettings = updater(prev);
-        scheduleAutosave(
-          {
-            structuredContent,
-            templateSettings: nextSettings,
-          },
-          recordUndo
-        );
-        return nextSettings;
-      });
+      const currentSnapshot = latestSnapshotRef.current;
+      if (!currentSnapshot) return;
+      const nextSettings = updater(currentSnapshot.templateSettings);
+      const nextSnapshot: StudioSnapshot = {
+        structuredContent: currentSnapshot.structuredContent,
+        templateSettings: nextSettings,
+      };
+      setTemplateSettings(nextSettings);
+      scheduleAutosave(nextSnapshot, recordUndo);
     },
-    [scheduleAutosave, structuredContent]
+    [scheduleAutosave]
   );
 
   const handleUndo = () => {
@@ -1012,12 +1161,14 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
     if (!evidenceTarget || !structuredContent || !templateSettings) return;
     setSavingClaim(true);
     try {
-      if (autosaveTimerRef.current) {
-        clearTimeout(autosaveTimerRef.current);
-        autosaveTimerRef.current = null;
+      if (autosaveTimerRef.current || isDirtyRef.current) {
+        if (autosaveTimerRef.current) {
+          clearTimeout(autosaveTimerRef.current);
+          autosaveTimerRef.current = null;
+        }
         isDirtyRef.current = false;
         await updateResumeDraft(draftId, {
-          structuredContent: reindexStructuredContent(structuredContent),
+          structuredContent: sanitizeStructuredContentForApi(structuredContent),
           templateSettings,
         });
       }
@@ -1116,7 +1267,7 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
         isDirtyRef.current = false;
       }
       await updateResumeDraft(draftId, {
-        structuredContent: reindexStructuredContent(structuredContent),
+        structuredContent: sanitizeStructuredContentForApi(structuredContent),
         templateSettings,
       });
       const res = await createResumeVersion(draftId);
@@ -1162,7 +1313,7 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
         isDirtyRef.current = false;
       }
       await updateResumeDraft(draftId, {
-        structuredContent: reindexStructuredContent(structuredContent),
+        structuredContent: sanitizeStructuredContentForApi(structuredContent),
         templateSettings,
       });
 
@@ -1202,13 +1353,363 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
     }
   };
 
+  // Load Role Personas on mount
+  React.useEffect(() => {
+    let active = true;
+    void listPersonas()
+      .then((items) => {
+        if (!active) return;
+        const enabled = items.filter((p) => p.enabled);
+        setPersonas(enabled);
+        setSelectedPersonaId((prev) => {
+          if (prev && enabled.some((p) => p.id === prev)) return prev;
+          const def = enabled.find((p) => p.isDefault) ?? enabled[0];
+          return def?.id ?? "";
+        });
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Debounced Generated PDF Preview fetch whenever in PDF mode
+  React.useEffect(() => {
+    if (previewMode !== "pdf" || !structuredContent || !templateSettings) {
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      setPdfPreviewLoading(true);
+      setPdfPreviewError(null);
+      void fetchResumePdfPreview(
+        draftId,
+        {
+          structuredContent: sanitizeStructuredContentForApi(structuredContent),
+          templateSettings,
+        },
+        controller.signal
+      )
+        .then((res) => {
+          if (controller.signal.aborted) return;
+          setPdfPreviewBytes(res.pdfBytes);
+          setPdfPreviewMeta({
+            pageCount: res.pageCount,
+            charCount: res.charCount,
+            warnings: res.warnings,
+          });
+        })
+        .catch((err) => {
+          if (controller.signal.aborted) return;
+          const installCommand =
+            err instanceof ResumeApiError &&
+            typeof err.details?.installCommand === "string"
+              ? err.details.installCommand
+              : err instanceof ResumeApiError &&
+                  err.code === "PDF_BROWSER_MISSING"
+                ? "npm run setup:pdf-browser"
+                : undefined;
+          setPdfPreviewError({
+            message:
+              err instanceof Error
+                ? err.message
+                : "Failed to render PDF preview.",
+            installCommand,
+          });
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) {
+            setPdfPreviewLoading(false);
+          }
+        });
+    }, 450);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [
+    draftId,
+    pdfPreviewNonce,
+    previewMode,
+    structuredContent,
+    templateSettings,
+  ]);
+
+  const flushPendingSave = React.useCallback(async () => {
+    const snapshot = latestSnapshotRef.current;
+    if (!snapshot) return;
+    if (autosaveTimerRef.current || isDirtyRef.current) {
+      if (autosaveTimerRef.current) {
+        clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
+      await updateResumeDraft(draftId, {
+        structuredContent: sanitizeStructuredContentForApi(
+          snapshot.structuredContent
+        ),
+        templateSettings: snapshot.templateSettings,
+      });
+      if (latestSnapshotRef.current === snapshot) {
+        isDirtyRef.current = false;
+        setSaveStatus("saved");
+      }
+    }
+  }, [draftId]);
+
+  const handleEvaluateAts = async () => {
+    setEvaluatingAts(true);
+    try {
+      await flushPendingSave();
+      const res = await evaluateResumeAts(draftId, { includePdfCheck: true });
+      setAtsEvaluation(res.evaluation);
+      setAtsHistory((prev) => {
+        const filtered = prev.filter((item) => item.id !== res.evaluation.id);
+        return [...filtered, res.evaluation].sort(
+          (a, b) => a.passNumber - b.passNumber
+        );
+      });
+      if (res.draft) {
+        setDraft(res.draft);
+      }
+      toast({
+        title: `ATS score: ${Math.round(res.evaluation.compositeScore)} / ${Math.round(res.evaluation.thresholdTarget)}`,
+        description:
+          res.evaluation.status === "threshold_met"
+            ? "Threshold met for this role."
+            : "Review mismatch diagnostics or run Refine to Threshold.",
+        tone: res.evaluation.status === "threshold_met" ? "accent" : "warning",
+      });
+    } catch (err) {
+      toast({
+        title: "ATS evaluation failed",
+        description: err instanceof Error ? err.message : "Request failed.",
+        tone: "danger",
+      });
+    } finally {
+      setEvaluatingAts(false);
+    }
+  };
+
+  const handleRefineToThreshold = async () => {
+    if (!structuredContent || !templateSettings) return;
+    setRefiningAts(true);
+    try {
+      await flushPendingSave();
+      setUndoStack((stack) => [
+        ...stack.slice(-24),
+        { structuredContent, templateSettings },
+      ]);
+      const res = await refineResumeToThreshold(draftId, {});
+      applyDraftPayload(res.draft);
+      if (res.evaluations.length > 0) {
+        setAtsHistory(res.evaluations);
+      }
+      if (res.latestEvaluation) {
+        setAtsEvaluation(res.latestEvaluation);
+      }
+      toast({
+        title:
+          res.latestEvaluation?.status === "threshold_met"
+            ? `Refined to ${Math.round(res.latestEvaluation.compositeScore)} (Threshold Met)`
+            : `Refinement ran ${res.passesRun} ${res.passesRun === 1 ? "pass" : "passes"}`,
+        description: res.improved
+          ? "Grounded resume improvements applied."
+          : "No further grounded ATS gains found with current verified facts.",
+        tone: res.improved ? "accent" : "neutral",
+      });
+    } catch (err) {
+      toast({
+        title: "Refinement failed",
+        description: err instanceof Error ? err.message : "Request failed.",
+        tone: "danger",
+      });
+    } finally {
+      setRefiningAts(false);
+    }
+  };
+
+  const handleApplyProposedContent = async (
+    nextContent: StructuredResumeContent
+  ) => {
+    const currentSnapshot = latestSnapshotRef.current;
+    if (!currentSnapshot) return;
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+      isDirtyRef.current = false;
+    }
+    setUndoStack((stack) => [...stack.slice(-24), currentSnapshot]);
+    const normalized = reindexStructuredContent(nextContent);
+    const nextSnapshot: StudioSnapshot = {
+      structuredContent: normalized,
+      templateSettings: currentSnapshot.templateSettings,
+    };
+    latestSnapshotRef.current = nextSnapshot;
+    setStructuredContent(normalized);
+    await persistSnapshot(nextSnapshot);
+  };
+
+  const handleOpenMasterBulletPicker = async (
+    sectionId: string,
+    entryId: string,
+    entryLabel: string
+  ) => {
+    setMasterPickerTarget({ sectionId, entryId, entryLabel });
+    if (careerProfilePayload && bulletVariants.length > 0) return;
+    setLoadingMasterBullets(true);
+    try {
+      const [profileRes, variantsRes] = await Promise.all([
+        careerProfilePayload
+          ? Promise.resolve(careerProfilePayload)
+          : getCareerProfile(),
+        listBulletVariants().catch(() => [] as BulletVariantItem[]),
+      ]);
+      setCareerProfilePayload(profileRes);
+      setBulletVariants(variantsRes);
+    } catch (err) {
+      toast({
+        title: "Could not load Master Resume bullets",
+        description: err instanceof Error ? err.message : "Request failed.",
+        tone: "danger",
+      });
+    } finally {
+      setLoadingMasterBullets(false);
+    }
+  };
+
+  const handleInsertMasterBullet = (
+    text: string,
+    evidenceRefs: ResumeEvidenceRef[]
+  ) => {
+    if (!masterPickerTarget) return;
+    const { sectionId, entryId } = masterPickerTarget;
+    updateContent((prev) => ({
+      ...prev,
+      sections: prev.sections.map((sec) =>
+        sec.id === sectionId
+          ? {
+              ...sec,
+              entries: sec.entries.map((ent) =>
+                ent.id === entryId
+                  ? {
+                      ...ent,
+                      bullets: [
+                        ...ent.bullets,
+                        {
+                          id: createStableClaimId(ent.bullets.length + 1),
+                          sectionId: sec.id,
+                          stableEntryId: ent.id,
+                          text,
+                          sortOrder: ent.bullets.length,
+                          evidenceRefs,
+                          userEditedState: "user_verified",
+                          verificationStatus:
+                            evidenceRefs.length > 0
+                              ? "verified"
+                              : "needs_review",
+                        },
+                      ],
+                    }
+                  : ent
+              ),
+            }
+          : sec
+      ),
+    }));
+    toast({
+      title: "Inserted verified Master Resume bullet",
+      tone: "accent",
+    });
+  };
+
+  const handleApplyPersonaToHeaderAndSummary = (persona: PersonaSummary) => {
+    updateContent((prev) => {
+      const hasSummary = prev.sections.some((s) => s.type === "summary");
+      return {
+        ...prev,
+        header: {
+          ...prev.header,
+          headline: persona.customHeadline ?? prev.header.headline,
+        },
+        sections: hasSummary
+          ? prev.sections.map((sec) =>
+              sec.type === "summary" && persona.customSummary
+                ? {
+                    ...sec,
+                    summaryText: persona.customSummary,
+                    summaryUserEditedState: "user_edited",
+                  }
+                : sec
+            )
+          : prev.sections,
+      };
+    });
+    toast({
+      title: `Applied "${persona.name}" headline & summary`,
+      tone: "accent",
+    });
+  };
+
+  const handleRetailorWithPersona = async () => {
+    if (!draft?.jobId || !selectedPersonaId) return;
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    isDirtyRef.current = false;
+    setRetailoringPersona(true);
+    try {
+      const updated = await tailorResumeForJob(draft.jobId, {
+        searchProfileId: draft.searchProfileId,
+        personaId: selectedPersonaId,
+        regenerate: true,
+      });
+      applyDraftPayload(updated);
+      toast({
+        title: "Re-tailored resume with selected persona",
+        tone: "accent",
+      });
+    } catch (err) {
+      toast({
+        title: "Could not re-tailor with persona",
+        description: err instanceof Error ? err.message : "Request failed.",
+        tone: "danger",
+      });
+    } finally {
+      setRetailoringPersona(false);
+    }
+  };
+
+  const matchedKeywordSet = React.useMemo(() => {
+    return new Set(
+      (atsEvaluation?.matchedKeywords ?? []).map((kw) => kw.toLowerCase())
+    );
+  }, [atsEvaluation]);
+
   const previewHtml = React.useMemo(() => {
     if (!structuredContent || !templateSettings) return "";
-    if (serverPreviewHtml && saveStatus === "saved") {
+    if (
+      !highlightKeywordsEnabled &&
+      serverPreviewHtml &&
+      saveStatus === "saved"
+    ) {
       return serverPreviewHtml;
     }
-    return buildClientResumePreviewHtml(structuredContent, templateSettings);
-  }, [saveStatus, serverPreviewHtml, structuredContent, templateSettings]);
+    return buildClientResumePreviewHtml(structuredContent, templateSettings, {
+      highlightKeywords: highlightKeywordsEnabled
+        ? atsEvaluation?.matchedKeywords ?? []
+        : undefined,
+    });
+  }, [
+    atsEvaluation?.matchedKeywords,
+    highlightKeywordsEnabled,
+    saveStatus,
+    serverPreviewHtml,
+    structuredContent,
+    templateSettings,
+  ]);
 
   const draftEstimatedPages = draft?.estimatedPages ?? null;
   const estimatedPages = React.useMemo(() => {
@@ -1360,6 +1861,26 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
             </Button>
           </div>
         </div>
+
+        {/* ATS Score Gate Meter & Mismatch Banner */}
+        <AtsMeterBar
+          evaluation={atsEvaluation}
+          latestScore={draft.latestAtsScore}
+          atsStatus={draft.atsStatus}
+          evaluating={evaluatingAts}
+          refining={refiningAts}
+          onEvaluateAts={() => void handleEvaluateAts()}
+          onRefineToThreshold={() => void handleRefineToThreshold()}
+          onAddressGapsWithAi={(keywords) => {
+            setEditorTab("ai");
+            setMobilePane("edit");
+            setAiPrefillRequest((prev) => ({
+              nonce: (prev?.nonce ?? 0) + 1,
+              scope: "address_gaps",
+              keywords,
+            }));
+          }}
+        />
 
         {/* Export & Format Bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-3">
@@ -1588,7 +2109,72 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
 
         {/* Immutable Version History Panel */}
         {showVersionHistory ? (
-          <div className="rounded-[6px] border border-[var(--border)] bg-[var(--surface-raised)] p-3.5">
+          <div className="space-y-4 rounded-[6px] border border-[var(--border)] bg-[var(--surface-raised)] p-3.5">
+            {/* ATS Score Trajectory */}
+            {atsHistory.length > 0 ? (
+              <div className="space-y-2 border-b border-[var(--border)] pb-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-[12px] font-semibold tracking-wide text-[var(--text-tertiary)] uppercase">
+                    ATS Score Trajectory
+                  </h3>
+                  <span className="font-mono text-[11px] tabular-nums text-[var(--text-secondary)]">
+                    {atsHistory.length} {atsHistory.length === 1 ? "pass" : "passes"}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {atsHistory.map((item, idx) => {
+                    const prev = idx > 0 ? atsHistory[idx - 1] : null;
+                    const delta = prev
+                      ? Math.round(item.compositeScore) -
+                        Math.round(prev.compositeScore)
+                      : null;
+                    return (
+                      <div
+                        key={item.id}
+                        className="inline-flex items-center gap-1.5 rounded-[4px] border border-[#DAD9D2] bg-[#F5F4F0] px-2.5 py-1 font-mono text-[11px] tabular-nums"
+                      >
+                        <span className="text-[#55584F]">
+                          Pass {item.passNumber}:
+                        </span>
+                        <span className="font-semibold text-[#22231F]">
+                          {Math.round(item.compositeScore)}
+                        </span>
+                        {delta !== null ? (
+                          <span
+                            className={
+                              delta > 0
+                                ? "text-[#416653]"
+                                : delta < 0
+                                  ? "text-[#A33B32]"
+                                  : "text-[#55584F]"
+                            }
+                          >
+                            ({delta >= 0 ? `+${delta}` : delta})
+                          </span>
+                        ) : null}
+                        <Badge
+                          tone={
+                            item.status === "threshold_met"
+                              ? "accent"
+                              : item.status === "mismatch"
+                                ? "danger"
+                                : "warning"
+                          }
+                          className="text-[10px]"
+                        >
+                          {item.status === "threshold_met"
+                            ? "Met"
+                            : item.status === "mismatch"
+                              ? "Mismatch"
+                              : "Below"}
+                        </Badge>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-[12px] font-semibold tracking-wide text-[var(--text-tertiary)] uppercase">
                 Immutable version history
@@ -1698,147 +2284,460 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
             mobilePane === "preview" ? "hidden min-[1100px]:block" : "block"
           )}
         >
-          {structuredContent.gapAnalysis &&
-          structuredContent.gapAnalysis.length > 0 ? (
-            <div className="rounded-[8px] border border-[#DFC99B] bg-[#F5EFE2] p-3 text-[12px]">
-              <div className="font-semibold text-[var(--warning)]">
-                Unverified JD gaps ({structuredContent.gapAnalysis.length})
-              </div>
-              <p className="mt-0.5 text-[var(--text-secondary)]">
-                These job requirements had no supporting verified profile facts
-                and were intentionally omitted from resume claims:
-              </p>
-              <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-[var(--text-primary)]">
-                {structuredContent.gapAnalysis.slice(0, 4).map((gap, idx) => (
-                  <li key={gap.requirementId ?? idx}>{gap.text}</li>
-                ))}
-              </ul>
-            </div>
-          ) : null}
-
-          {/* Sortable Sections & Bullets via @dnd-kit/react */}
-          <DragDropProvider
-            onDragEnd={(event) => {
-              if (event.canceled) return;
-              const sourceType = event.operation.source?.type;
-              if (sourceType === "section") {
-                updateContent((prev) => ({
-                  ...prev,
-                  sections: move(prev.sections, event),
-                }));
-                return;
-              }
-              if (
-                typeof sourceType === "string" &&
-                sourceType.startsWith("bullet:")
-              ) {
-                const entryId = sourceType.slice("bullet:".length);
-                updateContent((prev) => ({
-                  ...prev,
-                  sections: prev.sections.map((sec) => ({
-                    ...sec,
-                    entries: sec.entries.map((ent) =>
-                      ent.id === entryId
-                        ? { ...ent, bullets: move(ent.bullets, event) }
-                        : ent
-                    ),
-                  })),
-                }));
-              }
-            }}
+          {/* Manual Editor | AI Update Form Segmented Toggle */}
+          <div
+            role="tablist"
+            aria-label="Resume editor mode"
+            className="grid grid-cols-2 rounded-[6px] border border-[#DAD9D2] bg-[#FBFAF7] p-1"
           >
-            <div className="space-y-3">
-              {structuredContent.sections.map((section, sIdx) => (
-                <SortableSectionCard
-                  key={section.id}
-                  section={section}
-                  index={sIdx}
-                  total={structuredContent.sections.length}
-                  onMoveUp={() =>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={editorTab === "manual"}
+              onClick={() => setEditorTab("manual")}
+              className={cn(
+                "h-8 rounded-[4px] text-[12px] font-medium transition-colors",
+                editorTab === "manual"
+                  ? "bg-[#416653] text-white"
+                  : "text-[#55584F] hover:text-[#22231F]"
+              )}
+            >
+              Manual Editor
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={editorTab === "ai"}
+              onClick={() => setEditorTab("ai")}
+              className={cn(
+                "inline-flex h-8 items-center justify-center gap-1.5 rounded-[4px] text-[12px] font-medium transition-colors",
+                editorTab === "ai"
+                  ? "bg-[#416653] text-white"
+                  : "text-[#55584F] hover:text-[#22231F]"
+              )}
+            >
+              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>AI Update Form</span>
+            </button>
+          </div>
+
+          {editorTab === "ai" ? (
+            <AiUpdateForm
+              key={aiPrefillRequest?.nonce ?? 0}
+              draftId={draftId}
+              structuredContent={structuredContent}
+              latestEvaluation={atsEvaluation}
+              prefillRequest={aiPrefillRequest}
+              onBeforePreview={flushPendingSave}
+              onApplyProposedContent={handleApplyProposedContent}
+            />
+          ) : (
+            <>
+              {/* Role Persona Switcher */}
+              {personas.length > 0 ? (
+                <div className="space-y-2 rounded-[8px] border border-[#DAD9D2] bg-[#FBFAF7] p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#22231F]">
+                      <Briefcase
+                        className="h-3.5 w-3.5 text-[#416653]"
+                        aria-hidden="true"
+                      />
+                      <span>Role Persona</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-7 px-2 text-[11px]"
+                        disabled={!selectedPersonaId}
+                        onClick={() => {
+                          const found = personas.find(
+                            (p) => p.id === selectedPersonaId
+                          );
+                          if (found) handleApplyPersonaToHeaderAndSummary(found);
+                        }}
+                      >
+                        <UserCheck className="h-3 w-3" aria-hidden="true" />
+                        <span>Apply Headline &amp; Summary</span>
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        className="h-7 px-2 text-[11px]"
+                        loading={retailoringPersona}
+                        disabled={!selectedPersonaId}
+                        onClick={() => void handleRetailorWithPersona()}
+                      >
+                        <span>Re-tailor</span>
+                      </Button>
+                    </div>
+                  </div>
+                  <Select
+                    value={selectedPersonaId}
+                    onValueChange={setSelectedPersonaId}
+                  >
+                    <SelectTrigger className="h-8 text-[12px]">
+                      <SelectValue placeholder="Choose a career persona..." />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {personas.map((persona) => (
+                        <SelectItem key={persona.id} value={persona.id}>
+                          {persona.name}
+                          {persona.targetRoleFocus
+                            ? ` · ${persona.targetRoleFocus}`
+                            : ""}
+                          {persona.isDefault ? " (Default)" : ""}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              ) : null}
+
+              {/* Collapsible Header Fields Editor */}
+              <div className="rounded-[8px] border border-[#DAD9D2] bg-[#FBFAF7] p-3">
+                <button
+                  type="button"
+                  onClick={() => setShowHeaderEditor((v) => !v)}
+                  aria-expanded={showHeaderEditor}
+                  className="flex w-full items-center justify-between text-left"
+                >
+                  <div>
+                    <div className="text-[12px] font-semibold uppercase tracking-wide text-[#22231F]">
+                      Header &amp; Contact
+                    </div>
+                    <div className="text-[11px] text-[#55584F]">
+                      {structuredContent.header.fullName}
+                      {structuredContent.header.headline
+                        ? ` · ${structuredContent.header.headline}`
+                        : ""}
+                    </div>
+                  </div>
+                  {showHeaderEditor ? (
+                    <ChevronUp className="h-4 w-4 text-[#55584F]" aria-hidden="true" />
+                  ) : (
+                    <ChevronDown className="h-4 w-4 text-[#55584F]" aria-hidden="true" />
+                  )}
+                </button>
+
+                {showHeaderEditor ? (
+                  <div className="mt-3 grid gap-2.5 border-t border-[#DAD9D2] pt-3 sm:grid-cols-2">
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-medium text-[#55584F]">
+                        Full name
+                      </label>
+                      <Input
+                        value={structuredContent.header.fullName}
+                        onChange={(e) =>
+                          updateContent((prev) => ({
+                            ...prev,
+                            header: { ...prev.header, fullName: e.target.value },
+                          }))
+                        }
+                        className="h-8 text-[12px]"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-medium text-[#55584F]">
+                        Headline
+                      </label>
+                      <Input
+                        value={structuredContent.header.headline ?? ""}
+                        onChange={(e) =>
+                          updateContent((prev) => ({
+                            ...prev,
+                            header: {
+                              ...prev.header,
+                              headline: e.target.value || null,
+                            },
+                          }))
+                        }
+                        className="h-8 text-[12px]"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-medium text-[#55584F]">
+                        Email
+                      </label>
+                      <Input
+                        value={structuredContent.header.email ?? ""}
+                        onChange={(e) =>
+                          updateContent((prev) => ({
+                            ...prev,
+                            header: {
+                              ...prev.header,
+                              email: e.target.value || null,
+                            },
+                          }))
+                        }
+                        className="h-8 text-[12px]"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-medium text-[#55584F]">
+                        Phone
+                      </label>
+                      <Input
+                        value={structuredContent.header.phone ?? ""}
+                        onChange={(e) =>
+                          updateContent((prev) => ({
+                            ...prev,
+                            header: {
+                              ...prev.header,
+                              phone: e.target.value || null,
+                            },
+                          }))
+                        }
+                        className="h-8 text-[12px]"
+                      />
+                    </div>
+                    <div className="space-y-1 sm:col-span-2">
+                      <label className="text-[11px] font-medium text-[#55584F]">
+                        Location
+                      </label>
+                      <Input
+                        value={structuredContent.header.location ?? ""}
+                        onChange={(e) =>
+                          updateContent((prev) => ({
+                            ...prev,
+                            header: {
+                              ...prev.header,
+                              location: e.target.value || null,
+                            },
+                          }))
+                        }
+                        className="h-8 text-[12px]"
+                      />
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+
+              {structuredContent.gapAnalysis &&
+              structuredContent.gapAnalysis.length > 0 ? (
+                <div className="rounded-[8px] border border-[#DFC99B] bg-[#F5EFE2] p-3 text-[12px]">
+                  <div className="font-semibold text-[var(--warning)]">
+                    Unverified JD gaps ({structuredContent.gapAnalysis.length})
+                  </div>
+                  <p className="mt-0.5 text-[var(--text-secondary)]">
+                    These job requirements had no supporting verified profile facts
+                    and were intentionally omitted from resume claims:
+                  </p>
+                  <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-[var(--text-primary)]">
+                    {structuredContent.gapAnalysis.slice(0, 4).map((gap, idx) => (
+                      <li key={gap.requirementId ?? idx}>{gap.text}</li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+
+              {/* Sortable Sections & Bullets via @dnd-kit/react */}
+              <DragDropProvider
+                onDragEnd={(event) => {
+                  if (event.canceled) return;
+                  const sourceType = event.operation.source?.type;
+                  if (sourceType === "section") {
                     updateContent((prev) => ({
                       ...prev,
-                      sections: arraySwapItems(prev.sections, sIdx, sIdx - 1),
-                    }))
+                      sections: move(prev.sections, event),
+                    }));
+                    return;
                   }
-                  onMoveDown={() =>
+                  if (
+                    typeof sourceType === "string" &&
+                    sourceType.startsWith("bullet:")
+                  ) {
+                    const entryId = sourceType.slice("bullet:".length);
                     updateContent((prev) => ({
                       ...prev,
-                      sections: arraySwapItems(prev.sections, sIdx, sIdx + 1),
-                    }))
+                      sections: prev.sections.map((sec) => ({
+                        ...sec,
+                        entries: sec.entries.map((ent) =>
+                          ent.id === entryId
+                            ? { ...ent, bullets: move(ent.bullets, event) }
+                            : ent
+                        ),
+                      })),
+                    }));
                   }
-                  onUpdateSection={(updater) =>
-                    updateContent((prev) => ({
-                      ...prev,
-                      sections: prev.sections.map((s) =>
-                        s.id === section.id ? updater(s) : s
-                      ),
-                    }))
-                  }
-                  onOpenEvidence={handleOpenEvidence}
-                />
-              ))}
-            </div>
-          </DragDropProvider>
+                }}
+              >
+                <div className="space-y-3">
+                  {structuredContent.sections.map((section, sIdx) => (
+                    <SortableSectionCard
+                      key={section.id}
+                      section={section}
+                      index={sIdx}
+                      total={structuredContent.sections.length}
+                      matchedKeywords={matchedKeywordSet}
+                      onMoveUp={() =>
+                        updateContent((prev) => ({
+                          ...prev,
+                          sections: arraySwapItems(prev.sections, sIdx, sIdx - 1),
+                        }))
+                      }
+                      onMoveDown={() =>
+                        updateContent((prev) => ({
+                          ...prev,
+                          sections: arraySwapItems(prev.sections, sIdx, sIdx + 1),
+                        }))
+                      }
+                      onUpdateSection={(updater) =>
+                        updateContent((prev) => ({
+                          ...prev,
+                          sections: prev.sections.map((s) =>
+                            s.id === section.id ? updater(s) : s
+                          ),
+                        }))
+                      }
+                      onOpenEvidence={handleOpenEvidence}
+                      onOpenMasterBulletPicker={(secId, entId, entLabel) =>
+                        void handleOpenMasterBulletPicker(secId, entId, entLabel)
+                      }
+                    />
+                  ))}
+                </div>
+              </DragDropProvider>
+            </>
+          )}
         </div>
 
-        {/* Right Live A4 / US Letter Paper Preview */}
+        {/* Right Preview Pane: Fast Live Draft vs Generated PDF Preview */}
         <div
           className={cn(
             "min-[1100px]:sticky min-[1100px]:top-4",
             mobilePane === "edit" ? "hidden min-[1100px]:block" : "block"
           )}
         >
-          <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface-muted)] p-3 sm:p-5">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--text-secondary)]">
-              <span className="font-medium text-[var(--text-primary)]">
-                Live ATS-safe preview (
-                {templateSettings.paperSize === "Letter"
-                  ? "8.5 × 11 in"
-                  : "210 × 297 mm"}
-                )
-              </span>
-              <span className="font-data">
-                Estimated {estimatedPages}{" "}
-                {estimatedPages === 1 ? "page" : "pages"}
-              </span>
-            </div>
-
-            <div className="relative mx-auto w-full max-w-[760px] overflow-hidden rounded-[4px] border border-[var(--border-strong)] bg-white shadow-[0_8px_28px_rgba(34,35,31,0.10)]">
+          <div className="space-y-3 rounded-[8px] border border-[var(--border)] bg-[var(--surface-muted)] p-3 sm:p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div
-                style={{
-                  aspectRatio: paperAspectRatio,
-                  minHeight: estimatedPages > 1 ? "980px" : undefined,
-                }}
-                className="relative w-full bg-white"
+                role="tablist"
+                aria-label="Resume preview mode"
+                className="inline-flex items-center rounded-[6px] border border-[#DAD9D2] bg-[#FBFAF7] p-0.5"
               >
-                <iframe
-                  title="Live resume preview"
-                  srcDoc={previewHtml}
-                  sandbox=""
-                  className="h-full w-full border-0 bg-white"
-                  style={{
-                    minHeight:
-                      estimatedPages > 1
-                        ? `${estimatedPages * 780}px`
-                        : "780px",
-                  }}
-                />
-                {estimatedPages > 1 ? (
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute right-0 left-0 border-t border-dashed border-[var(--warning)]/60"
-                    style={{ top: `${Math.round(100 / estimatedPages)}%` }}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={previewMode === "live"}
+                  onClick={() => setPreviewMode("live")}
+                  className={cn(
+                    "rounded-[4px] px-2.5 py-1 text-[12px] font-medium transition-colors",
+                    previewMode === "live"
+                      ? "bg-[#416653] text-white"
+                      : "text-[#55584F] hover:text-[#22231F]"
+                  )}
+                >
+                  Fast Live Draft
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={previewMode === "pdf"}
+                  onClick={() => setPreviewMode("pdf")}
+                  className={cn(
+                    "rounded-[4px] px-2.5 py-1 text-[12px] font-medium transition-colors",
+                    previewMode === "pdf"
+                      ? "bg-[#416653] text-white"
+                      : "text-[#55584F] hover:text-[#22231F]"
+                  )}
+                >
+                  Generated PDF Preview
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+                {previewMode === "live" ? (
+                  <button
+                    type="button"
+                    aria-pressed={highlightKeywordsEnabled}
+                    onClick={() => setHighlightKeywordsEnabled((v) => !v)}
+                    className={cn(
+                      "inline-flex items-center gap-1.5 rounded-[4px] border px-2 py-1 text-[11px] font-medium transition-colors",
+                      highlightKeywordsEnabled
+                        ? "border-[#416653] bg-[#E9F0EC] text-[#22231F]"
+                        : "border-[#DAD9D2] bg-[#FBFAF7] text-[#55584F] hover:text-[#22231F]"
+                    )}
                   >
-                    <span className="ml-2 inline-block -translate-y-1/2 rounded-[3px] bg-[#F5EFE2] px-1.5 py-0.5 font-data text-[10px] text-[var(--warning)]">
-                      Page 1 / Page 2 guide
-                    </span>
-                  </div>
+                    <Highlighter className="h-3 w-3 text-[#416653]" aria-hidden="true" />
+                    <span>ATS Keyword Highlight</span>
+                  </button>
                 ) : null}
+                <span className="font-data">
+                  {templateSettings.paperSize === "Letter"
+                    ? "8.5 × 11 in"
+                    : "210 × 297 mm"}{" "}
+                  · Est. {estimatedPages} {estimatedPages === 1 ? "page" : "pages"}
+                </span>
               </div>
             </div>
+
+            {previewMode === "pdf" ? (
+              <div className="h-[780px]">
+                <PdfPreviewViewer
+                  pdfBytes={pdfPreviewBytes}
+                  loading={pdfPreviewLoading}
+                  error={pdfPreviewError}
+                  pageCount={pdfPreviewMeta.pageCount}
+                  charCount={pdfPreviewMeta.charCount}
+                  warnings={pdfPreviewMeta.warnings}
+                  onRetry={() => setPdfPreviewNonce((n) => n + 1)}
+                  onDownloadPdf={() => void handleExport("pdf")}
+                  downloading={exportingFormat === "pdf"}
+                  title="Generated PDF Preview"
+                />
+              </div>
+            ) : (
+              <div className="relative mx-auto w-full max-w-[760px] overflow-hidden rounded-[4px] border border-[var(--border-strong)] bg-white shadow-[0_8px_28px_rgba(34,35,31,0.10)]">
+                <div
+                  style={{
+                    aspectRatio: paperAspectRatio,
+                    minHeight: estimatedPages > 1 ? "980px" : undefined,
+                  }}
+                  className="relative w-full bg-white"
+                >
+                  <iframe
+                    title="Live resume preview"
+                    srcDoc={previewHtml}
+                    sandbox=""
+                    className="h-full w-full border-0 bg-white"
+                    style={{
+                      minHeight:
+                        estimatedPages > 1
+                          ? `${estimatedPages * 780}px`
+                          : "780px",
+                    }}
+                  />
+                  {estimatedPages > 1 ? (
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute right-0 left-0 border-t border-dashed border-[var(--warning)]/60"
+                      style={{ top: `${Math.round(100 / estimatedPages)}%` }}
+                    >
+                      <span className="ml-2 inline-block -translate-y-1/2 rounded-[3px] bg-[#F5EFE2] px-1.5 py-0.5 font-data text-[10px] text-[var(--warning)]">
+                        Page 1 / Page 2 guide
+                      </span>
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </div>
+
+      {/* Add Bullet from Master Resume Picker Drawer */}
+      <MasterBulletPickerDrawer
+        open={Boolean(masterPickerTarget)}
+        onOpenChange={(open) => {
+          if (!open) setMasterPickerTarget(null);
+        }}
+        targetEntryLabel={masterPickerTarget?.entryLabel ?? null}
+        profile={careerProfilePayload}
+        bulletVariants={bulletVariants}
+        loading={loadingMasterBullets}
+        onInsertBullet={handleInsertMasterBullet}
+      />
 
       {/* Claim Evidence Inspector Drawer */}
       <Drawer

@@ -20,6 +20,10 @@ export type SourceRunOutcome =
   | "failed"
   | "skipped_not_modified";
 
+export type JobSourceOrigin = "manual" | "discovery_scan";
+
+export type JobSourceApprovalStatus = "approved" | "pending" | "rejected";
+
 export interface JobSourceItem {
   id: string;
   sourceType: JobSourceType;
@@ -37,8 +41,24 @@ export interface JobSourceItem {
   consecutiveFailures: number;
   lastErrorCode: string | null;
   lastErrorDetail: string | null;
+  origin: JobSourceOrigin;
+  discoveredViaScanId: string | null;
+  approvalStatus: JobSourceApprovalStatus;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface DiscoveryScanSummary {
+  id: string;
+  status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
+  regionFilter: string | null;
+  jobsDiscoveredCount: number;
+  sourcesDiscoveredCount: number;
+  sourcesPromotedCount: number;
+  startedAt: string | null;
+  completedAt: string | null;
+  createdAt: string;
+  errorMessage: string | null;
 }
 
 export interface SourceRunItem {
@@ -305,6 +325,18 @@ export function normalizeJobSource(raw: unknown): JobSourceItem | null {
       pickNumber(rec, ["consecutiveFailures", "consecutive_failures"]) ?? 0,
     lastErrorCode: pickString(rec, ["lastErrorCode", "last_error_code"]),
     lastErrorDetail: pickString(rec, ["lastErrorDetail", "last_error_detail"]),
+    origin:
+      pickString(rec, ["origin"]) === "discovery_scan"
+        ? "discovery_scan"
+        : "manual",
+    discoveredViaScanId: pickString(rec, [
+      "discoveredViaScanId",
+      "discovered_via_scan_id",
+    ]),
+    approvalStatus: (() => {
+      const raw = pickString(rec, ["approvalStatus", "approval_status"]);
+      return raw === "pending" || raw === "rejected" ? raw : "approved";
+    })(),
     createdAt: pickString(rec, ["createdAt", "created_at"]) ?? "",
     updatedAt: pickString(rec, ["updatedAt", "updated_at"]) ?? "",
   };

@@ -4,6 +4,7 @@ import {
   normalizeSearchProfile,
   normalizeSearchProfileSkill,
   type SearchProfileFormInput,
+  type SearchProfilePersonaOption,
   type SearchProfileRecord,
   type SearchProfileSkill,
   type SearchProfileSkillInput,
@@ -23,16 +24,35 @@ function serializeProfileInput(input: Partial<SearchProfileFormInput>): Record<s
   const payload: Record<string, unknown> = {};
   if (input.name !== undefined) payload.name = input.name.trim();
   if (input.enabled !== undefined) payload.enabled = input.enabled;
+  if (input.personaId !== undefined) payload.personaId = input.personaId;
   if (input.targetTitles !== undefined) payload.targetTitles = input.targetTitles;
   if (input.titleAliases !== undefined) payload.titleAliases = input.titleAliases;
   if (input.targetSeniority !== undefined) {
     payload.targetSeniority = input.targetSeniority;
+  }
+  if (input.allowedSeniorities !== undefined) {
+    payload.allowedSeniorities = input.allowedSeniorities;
+  }
+  if (input.seniorityHardFilter !== undefined) {
+    payload.seniorityHardFilter = input.seniorityHardFilter;
+  }
+  if (input.treatUnspecifiedSeniorityAs !== undefined) {
+    payload.treatUnspecifiedSeniorityAs = input.treatUnspecifiedSeniorityAs;
   }
   if (input.minYearsExperience !== undefined) {
     payload.minYearsExperience = input.minYearsExperience;
   }
   if (input.maxYearsExperience !== undefined) {
     payload.maxYearsExperience = input.maxYearsExperience;
+  }
+  if (input.experienceMinYears !== undefined) {
+    payload.experienceMinYears = input.experienceMinYears;
+  }
+  if (input.experienceMaxYears !== undefined) {
+    payload.experienceMaxYears = input.experienceMaxYears;
+  }
+  if (input.experienceHardFilter !== undefined) {
+    payload.experienceHardFilter = input.experienceHardFilter;
   }
   if (input.locations !== undefined) payload.locations = input.locations;
   if (input.excludedLocations !== undefined) {
@@ -99,6 +119,41 @@ function serializeProfileInput(input: Partial<SearchProfileFormInput>): Record<s
     payload.resumePreferences = input.resumePreferences;
   }
   return payload;
+}
+
+export async function listCareerPersonas(): Promise<SearchProfilePersonaOption[]> {
+  const response = await fetch("/api/personas", {
+    method: "GET",
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiErrorMessage(
+        data,
+        `Failed to load career personas (HTTP ${response.status}).`
+      )
+    );
+  }
+  const root = asRecord(data);
+  const items = Array.isArray(root?.items) ? root.items : [];
+  return items
+    .map((item) => {
+      const rec = asRecord(item);
+      if (!rec || typeof rec.id !== "string" || typeof rec.name !== "string") {
+        return null;
+      }
+      return {
+        id: rec.id,
+        name: rec.name,
+        slug: typeof rec.slug === "string" ? rec.slug : rec.id,
+        isDefault: Boolean(rec.isDefault),
+        targetRoleFocus:
+          typeof rec.targetRoleFocus === "string" ? rec.targetRoleFocus : null,
+      };
+    })
+    .filter((p): p is SearchProfilePersonaOption => p !== null);
 }
 
 export async function listSearchProfiles(): Promise<SearchProfileRecord[]> {

@@ -59,7 +59,9 @@ export interface NeedsAttentionItem {
     | "ready_application"
     | "source_failure"
     | "duplicate_candidate"
-    | "profile_review";
+    | "profile_review"
+    | "due_followup"
+    | "stale_application";
   title: string;
   detail: string;
   href: string;
@@ -67,11 +69,26 @@ export interface NeedsAttentionItem {
   count?: number;
 }
 
+export interface OverviewDiscoveryScanSummary {
+  id: string;
+  status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
+  regionFilter: string | null;
+  jobsDiscoveredCount: number;
+  sourcesDiscoveredCount: number;
+  sourcesPromotedCount: number;
+  startedAt: string | null;
+  completedAt: string | null;
+  createdAt: string;
+  errorMessage: string | null;
+}
+
 export interface OverviewScanStatus {
   lastSuccessfulScanAt: string | null;
   nextScheduledScanAt: string | null;
   activeSourcesCount: number;
   failingSourcesCount: number;
+  pendingApprovalSourcesCount: number;
+  latestDiscoveryScan: OverviewDiscoveryScanSummary | null;
 }
 
 export interface OverviewPayload {
@@ -245,7 +262,8 @@ export function normalizeRecommendationItem(
   const userState: UserJobDiscoveryState | null =
     rawUserState === "saved" ||
     rawUserState === "dismissed" ||
-    rawUserState === "hidden"
+    rawUserState === "hidden" ||
+    rawUserState === "rejected_fit"
       ? rawUserState
       : null;
 
@@ -379,7 +397,9 @@ export function normalizeOverviewPayload(raw: unknown): OverviewPayload {
         kindRaw === "ready_application" ||
         kindRaw === "source_failure" ||
         kindRaw === "duplicate_candidate" ||
-        kindRaw === "profile_review"
+        kindRaw === "profile_review" ||
+        kindRaw === "due_followup" ||
+        kindRaw === "stale_application"
           ? kindRaw
           : "draft_review";
       needsAttention.push({
@@ -488,6 +508,40 @@ export function normalizeOverviewPayload(raw: unknown): OverviewPayload {
           count: profileReviewCount,
         });
       }
+
+      const dueFollowupsCount =
+        (countsRec ? pickNumber(countsRec, ["dueFollowups"]) : null) ??
+        pickNumber(attRec, ["dueFollowupsCount"]) ??
+        (Array.isArray(attRec.dueFollowups) ? attRec.dueFollowups.length : 0);
+      if (dueFollowupsCount > 0) {
+        needsAttention.push({
+          id: "due-followups",
+          kind: "due_followup",
+          title: `${dueFollowupsCount} application follow-up${dueFollowupsCount === 1 ? "" : "s"} due`,
+          detail: "Review scheduled outreach reminders on your pipeline.",
+          href: "/applications",
+          severity: "warning",
+          count: dueFollowupsCount,
+        });
+      }
+
+      const staleApplicationsCount =
+        (countsRec ? pickNumber(countsRec, ["staleApplications"]) : null) ??
+        pickNumber(attRec, ["staleApplicationsCount"]) ??
+        (Array.isArray(attRec.staleApplications)
+          ? attRec.staleApplications.length
+          : 0);
+      if (staleApplicationsCount > 0) {
+        needsAttention.push({
+          id: "stale-applications",
+          kind: "stale_application",
+          title: `${staleApplicationsCount} stale application${staleApplicationsCount === 1 ? "" : "s"}`,
+          detail: "Applications waiting beyond your stale threshold.",
+          href: "/applications",
+          severity: "warning",
+          count: staleApplicationsCount,
+        });
+      }
     }
   }
 
@@ -517,6 +571,48 @@ export function normalizeOverviewPayload(raw: unknown): OverviewPayload {
       "totalEligible",
       "total",
     ]) ?? recommendations.length;
+
+  const rawLatestScan = asRecord(scanRec.latestDiscoveryScan);
+  const rawScanStatus = rawLatestScan
+    ? pickString(rawLatestScan, ["status"])
+    : null;
+  const latestDiscoveryScan: OverviewDiscoveryScanSummary | null =
+    rawLatestScan && pickString(rawLatestScan, ["id"])
+      ? {
+          id: pickString(rawLatestScan, ["id"])!,
+          status:
+            rawScanStatus === "queued" ||
+            rawScanStatus === "running" ||
+            rawScanStatus === "succeeded" ||
+            rawScanStatus === "failed" ||
+            rawScanStatus === "cancelled"
+              ? rawScanStatus
+              : "queued",
+          regionFilter: pickString(rawLatestScan, ["regionFilter", "region_filter"]),
+          jobsDiscoveredCount:
+            pickNumber(rawLatestScan, [
+              "jobsDiscoveredCount",
+              "jobs_discovered_count",
+            ]) ?? 0,
+          sourcesDiscoveredCount:
+            pickNumber(rawLatestScan, [
+              "sourcesDiscoveredCount",
+              "sources_discovered_count",
+            ]) ?? 0,
+          sourcesPromotedCount:
+            pickNumber(rawLatestScan, [
+              "sourcesPromotedCount",
+              "sources_promoted_count",
+            ]) ?? 0,
+          startedAt: pickString(rawLatestScan, ["startedAt", "started_at"]),
+          completedAt: pickString(rawLatestScan, ["completedAt", "completed_at"]),
+          createdAt: pickString(rawLatestScan, ["createdAt", "created_at"]) ?? "",
+          errorMessage: pickString(rawLatestScan, [
+            "errorMessage",
+            "error_message",
+          ]),
+        }
+      : null;
 
   return {
     activeProfileId:
@@ -554,6 +650,9 @@ export function normalizeOverviewPayload(raw: unknown): OverviewPayload {
         pickNumber(scanRec, ["enabledSourcesCount", "activeSourcesCount"]) ?? 0,
       failingSourcesCount:
         pickNumber(scanRec, ["failingSourcesCount"]) ?? 0,
+      pendingApprovalSourcesCount:
+        pickNumber(scanRec, ["pendingApprovalSourcesCount"]) ?? 0,
+      latestDiscoveryScan,
     },
     hasProfileFacts:
       typeof root.hasProfileFacts === "boolean" ? root.hasProfileFacts : true,

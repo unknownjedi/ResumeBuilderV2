@@ -1,7 +1,12 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  serverExternalPackages: ["better-sqlite3", "playwright", "pdfjs-dist"],
+  serverExternalPackages: [
+    "better-sqlite3",
+    "playwright",
+    "pdfjs-dist",
+    "@huggingface/transformers",
+  ],
   poweredByHeader: false,
 };
 

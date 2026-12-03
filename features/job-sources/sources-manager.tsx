@@ -4,6 +4,7 @@ import * as React from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -13,8 +14,10 @@ import {
   Pause,
   Play,
   Plus,
+  Radar,
   RefreshCw,
   Trash2,
+  X,
   XCircle,
 } from "lucide-react";
 import { Badge, type BadgeTone } from "@/components/ui/badge";
@@ -38,23 +41,30 @@ import {
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useToast } from "@/components/ui/toast";
 import { useSse } from "@/components/shell/sse-provider";
 import {
   createSource,
   deleteSource,
+  getDiscoveryScanStatus,
+  getLatestDiscoveryScan,
   getTaskProgress,
   listSourceRuns,
   listSources,
   runSourceScan,
+  startDiscoveryScan,
   testSource,
   updateSource,
+  updateSourceApproval,
 } from "./api";
 import {
   SOURCE_TYPE_META,
   getMinIntervalMinutes,
   getSourceTypeLabel,
   type ConnectorSourceType,
+  type DiscoveryScanSummary,
+  type JobSourceApprovalStatus,
   type JobSourceItem,
   type SourceFormInput,
   type SourceHealthState,
@@ -177,6 +187,17 @@ export function SourcesManager() {
   const [sources, setSources] = React.useState<JobSourceItem[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [loadError, setLoadError] = React.useState<string | null>(null);
+  const [sourceFilterTab, setSourceFilterTab] = React.useState<
+    "all" | "auto_discovered" | "pending_approval"
+  >("all");
+  const [approvingId, setApprovingId] = React.useState<string | null>(null);
+  const [scanningNow, setScanningNow] = React.useState(false);
+  const [latestDiscoveryScan, setLatestDiscoveryScan] =
+    React.useState<DiscoveryScanSummary | null>(null);
+  const [discoveryProgress, setDiscoveryProgress] = React.useState<{
+    stage: string | null;
+    percent: number | null;
+  } | null>(null);
 
   // Add/Edit dialog state
   const [dialogOpen, setDialogOpen] = React.useState(false);
@@ -252,10 +273,11 @@ export function SourcesManager() {
 
   React.useEffect(() => {
     let active = true;
-    listSources()
-      .then((list) => {
+    Promise.all([listSources(), getLatestDiscoveryScan()])
+      .then(([list, scan]) => {
         if (!active) return;
         setSources(list);
+        if (scan) setLatestDiscoveryScan(scan);
         setLoadError(null);
       })
       .catch((error) => {
@@ -313,6 +335,37 @@ export function SourcesManager() {
       }
 
       const ev = msg.event;
+      if (
+        String(ev.resourceType ?? "") === "discovery" ||
+        ev.taskType === "discovery.scan"
+      ) {
+        if (ev.eventType === "task.progress" || ev.eventType === "task.started") {
+          setScanningNow(true);
+          setDiscoveryProgress({
+            stage: ev.progressStage ?? "scanning",
+            percent: ev.progressPercent ?? null,
+          });
+        } else if (
+          ev.eventType === "task.succeeded" ||
+          ev.eventType === "task.failed" ||
+          ev.eventType === "task.cancelled" ||
+          ev.eventType === "resource.updated"
+        ) {
+          setScanningNow(false);
+          setDiscoveryProgress(null);
+          if (ev.resourceId) {
+            void getDiscoveryScanStatus(ev.resourceId).then((s) => {
+              if (s) setLatestDiscoveryScan(s);
+            });
+          } else {
+            void getLatestDiscoveryScan().then((s) => {
+              if (s) setLatestDiscoveryScan(s);
+            });
+          }
+          void refreshSources(true);
+        }
+      }
+
       const isSourceEvent =
         ev.resourceType === "source" || ev.taskType.includes("source");
       if (!isSourceEvent) return;
@@ -562,6 +615,83 @@ export function SourcesManager() {
     }
   };
 
+  const handleScanNow = async () => {
+    setScanningNow(true);
+    setDiscoveryProgress({ stage: "queued", percent: 5 });
+    try {
+      const res = await startDiscoveryScan();
+      if (res.scan) {
+        setLatestDiscoveryScan(res.scan);
+      }
+      toast({
+        title: res.deduplicated
+          ? "Discovery scan already running"
+          : "Discovery scan started",
+        description:
+          "Discovering matching roles and resolving company career portals for daily 24h scans.",
+        tone: "accent",
+      });
+    } catch (error) {
+      setScanningNow(false);
+      setDiscoveryProgress(null);
+      toast({
+        title: "Could not start discovery scan",
+        description: error instanceof Error ? error.message : "Request failed.",
+        tone: "danger",
+      });
+    }
+  };
+
+  const handleUpdateApproval = async (
+    source: JobSourceItem,
+    approvalStatus: JobSourceApprovalStatus
+  ) => {
+    setApprovingId(source.id);
+    try {
+      const updated = await updateSourceApproval(source.id, {
+        approvalStatus,
+        enabled: approvalStatus === "approved",
+      });
+      setSources((prev) =>
+        prev.map((item) => (item.id === updated.id ? updated : item))
+      );
+      toast({
+        title:
+          approvalStatus === "approved"
+            ? "Portal approved & enabled"
+            : "Portal rejected",
+        description: updated.displayName,
+        tone: approvalStatus === "approved" ? "accent" : "neutral",
+      });
+    } catch (error) {
+      toast({
+        title: "Could not update approval status",
+        description: error instanceof Error ? error.message : "Request failed.",
+        tone: "danger",
+      });
+    } finally {
+      setApprovingId(null);
+    }
+  };
+
+  const autoDiscoveredCount = React.useMemo(
+    () => sources.filter((s) => s.origin === "discovery_scan").length,
+    [sources]
+  );
+  const pendingApprovalCount = React.useMemo(
+    () => sources.filter((s) => s.approvalStatus === "pending").length,
+    [sources]
+  );
+  const filteredSources = React.useMemo(() => {
+    if (sourceFilterTab === "auto_discovered") {
+      return sources.filter((s) => s.origin === "discovery_scan");
+    }
+    if (sourceFilterTab === "pending_approval") {
+      return sources.filter((s) => s.approvalStatus === "pending");
+    }
+    return sources;
+  }, [sourceFilterTab, sources]);
+
   const activeFormMeta = SOURCE_TYPE_META[form.sourceType];
 
   return (
@@ -577,7 +707,20 @@ export function SourcesManager() {
           </p>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <Button
+            variant="secondary"
+            size="sm"
+            loading={
+              scanningNow ||
+              latestDiscoveryScan?.status === "queued" ||
+              latestDiscoveryScan?.status === "running"
+            }
+            onClick={() => void handleScanNow()}
+          >
+            <Radar className="h-3.5 w-3.5" aria-hidden="true" />
+            Scan Now
+          </Button>
           <Button
             variant="secondary"
             size="sm"
@@ -593,6 +736,72 @@ export function SourcesManager() {
           </Button>
         </div>
       </div>
+
+      {/* Discovery scan progress / summary bar */}
+      {(() => {
+        const isScanRunning =
+          scanningNow ||
+          latestDiscoveryScan?.status === "queued" ||
+          latestDiscoveryScan?.status === "running";
+        if (!latestDiscoveryScan && !isScanRunning) return null;
+
+        return (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-[12px]"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge
+                tone={
+                  isScanRunning
+                    ? "accent"
+                    : latestDiscoveryScan?.status === "failed"
+                      ? "danger"
+                      : "neutral"
+                }
+              >
+                {isScanRunning
+                  ? "Discovering"
+                  : latestDiscoveryScan?.status === "succeeded"
+                    ? "Discovery scan complete"
+                    : latestDiscoveryScan?.status ?? "Scan"}
+              </Badge>
+              {isScanRunning ? (
+                <span className="text-[var(--text-primary)]">
+                  {discoveryProgress?.stage
+                    ? `Stage: ${discoveryProgress.stage.replace(/_/g, " ")}`
+                    : "Querying public feeds and resolving original company career portals..."}
+                  {typeof discoveryProgress?.percent === "number"
+                    ? ` (${discoveryProgress.percent}%)`
+                    : ""}
+                </span>
+              ) : latestDiscoveryScan?.status === "succeeded" ? (
+                <span className="text-[var(--text-secondary)]">
+                  Discovered{" "}
+                  <span className="font-data font-medium text-[var(--text-primary)]">
+                    {latestDiscoveryScan.jobsDiscoveredCount}
+                  </span>{" "}
+                  jobs · promoted{" "}
+                  <span className="font-data font-medium text-[var(--text-primary)]">
+                    {latestDiscoveryScan.sourcesPromotedCount}
+                  </span>{" "}
+                  original career portal{latestDiscoveryScan.sourcesPromotedCount === 1 ? "" : "s"} (24h cadence)
+                </span>
+              ) : latestDiscoveryScan?.errorMessage ? (
+                <span className="text-[var(--danger)]">
+                  {latestDiscoveryScan.errorMessage}
+                </span>
+              ) : null}
+            </div>
+            {latestDiscoveryScan?.completedAt ? (
+              <span className="font-data text-[var(--text-tertiary)]">
+                {formatShortTimestamp(latestDiscoveryScan.completedAt)}
+              </span>
+            ) : null}
+          </div>
+        );
+      })()}
 
       {/* Explicit LinkedIn / Naukri manual import policy callout */}
       <div className="flex flex-col justify-between gap-2 rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-[13px] text-[var(--text-secondary)] sm:flex-row sm:items-center">
@@ -612,6 +821,31 @@ export function SourcesManager() {
           <ExternalLink className="h-3.5 w-3.5 text-[var(--text-secondary)]" aria-hidden="true" />
         </Link>
       </div>
+
+      {/* Filter tabs: All / Auto-Discovered / Pending Approval */}
+      {!loading && sources.length > 0 ? (
+        <Tabs
+          value={sourceFilterTab}
+          onValueChange={(val) =>
+            setSourceFilterTab(
+              val as "all" | "auto_discovered" | "pending_approval"
+            )
+          }
+          indicatorId="sources-origin-tabs"
+        >
+          <TabsList aria-label="Filter sources by origin or approval">
+            <TabsTrigger value="all">
+              All ({sources.length})
+            </TabsTrigger>
+            <TabsTrigger value="auto_discovered">
+              Auto-Discovered ({autoDiscoveredCount})
+            </TabsTrigger>
+            <TabsTrigger value="pending_approval">
+              Pending Approval ({pendingApprovalCount})
+            </TabsTrigger>
+          </TabsList>
+        </Tabs>
+      ) : null}
 
       {/* Source list */}
       {loading ? (
@@ -641,18 +875,31 @@ export function SourcesManager() {
             No job sources configured yet
           </p>
           <p className="mx-auto mt-1 max-w-md text-[13px] text-[var(--text-secondary)]">
-            Add a public Greenhouse, Lever, Ashby board, or structured career page to begin discovering jobs locally.
+            Add a public Greenhouse, Lever, Ashby board, or structured career page, or click Scan Now to auto-discover company portals.
           </p>
-          <div className="mt-4">
+          <div className="mt-4 flex justify-center gap-2">
+            <Button variant="secondary" size="sm" onClick={() => void handleScanNow()}>
+              <Radar className="h-4 w-4" aria-hidden="true" />
+              Scan Now
+            </Button>
             <Button variant="primary" size="sm" onClick={openAddDialog}>
               <Plus className="h-4 w-4" aria-hidden="true" />
               Add first source
             </Button>
           </div>
         </div>
+      ) : filteredSources.length === 0 ? (
+        <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] px-5 py-8 text-center">
+          <p className="text-[14px] font-medium text-[var(--text-primary)]">
+            No sources match this filter
+          </p>
+          <p className="mt-1 text-[13px] text-[var(--text-secondary)]">
+            Switch tabs or run Scan Now to discover new company career portals.
+          </p>
+        </div>
       ) : (
         <div className="divide-y divide-[var(--border)] overflow-hidden rounded-[8px] border border-[var(--border)] bg-[var(--surface)]">
-          {sources.map((source) => {
+          {filteredSources.map((source) => {
             const isManualSynthetic = source.sourceType === "manual";
             const activeTask = activeTasks[source.id];
             const isTaskActive =
@@ -677,6 +924,14 @@ export function SourcesManager() {
                       <Badge tone={healthTone(source.healthState, source.enabled)}>
                         {healthLabel(source.healthState, source.enabled)}
                       </Badge>
+                      {source.origin === "discovery_scan" ? (
+                        <Badge tone="neutral">Auto-discovered</Badge>
+                      ) : null}
+                      {source.approvalStatus === "pending" ? (
+                        <Badge tone="warning">Pending approval</Badge>
+                      ) : source.approvalStatus === "rejected" ? (
+                        <Badge tone="danger">Rejected</Badge>
+                      ) : null}
                       {source.consecutiveFailures > 0 ? (
                         <span className="font-data text-[11px] text-[var(--warning)]">
                           {source.consecutiveFailures} consecutive failure
@@ -804,6 +1059,31 @@ export function SourcesManager() {
 
                   {/* Right action controls */}
                   <div className="flex flex-wrap items-center gap-1.5 lg:shrink-0">
+                    {!isManualSynthetic && source.approvalStatus !== "approved" ? (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        loading={approvingId === source.id}
+                        onClick={() => void handleUpdateApproval(source, "approved")}
+                      >
+                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                        Approve
+                      </Button>
+                    ) : null}
+                    {!isManualSynthetic &&
+                    (source.approvalStatus === "pending" ||
+                      (source.origin === "discovery_scan" &&
+                        source.approvalStatus !== "rejected")) ? (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        loading={approvingId === source.id}
+                        onClick={() => void handleUpdateApproval(source, "rejected")}
+                      >
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                        Reject
+                      </Button>
+                    ) : null}
                     {!isManualSynthetic ? (
                       <>
                         <Button

@@ -17,6 +17,7 @@ import {
 } from "../../db/schema/jobs";
 import { aiRuns } from "../../db/schema/system";
 import { logger } from "../../logging/logger";
+import { classifyJobSeniority } from "../../services/seniority";
 import { getSettings } from "../../services/settings";
 import { generateStructuredWithTracking } from "../providers/index";
 import {
@@ -736,6 +737,10 @@ function buildDeterministicAnalysis(
   }
 
   const years = extractExplicitYearsFromText(job.descriptionText);
+  const seniorityClassification = classifyJobSeniority(
+    job.title,
+    job.descriptionText
+  );
   const workplaceType =
     job.workplaceType !== "unspecified"
       ? job.workplaceType
@@ -744,16 +749,26 @@ function buildDeterministicAnalysis(
     job.descriptionText
   );
 
+  const resolvedMinYears =
+    years.minYears ?? seniorityClassification.minYears ?? job.seniorityMinYears ?? undefined;
+  const resolvedMaxYears =
+    years.maxYears ?? seniorityClassification.maxYears ?? job.seniorityMaxYears ?? undefined;
+  const resolvedLevel =
+    job.seniorityLevel ??
+    (seniorityClassification.detectedSeniority !== "unspecified"
+      ? seniorityClassification.detectedSeniority
+      : undefined);
+
   const analysis: JobAnalysis = {
     roleTitle: job.title,
     seniority:
-      years.minYears !== undefined ||
-      years.maxYears !== undefined ||
-      job.seniorityLevel
+      resolvedMinYears !== undefined ||
+      resolvedMaxYears !== undefined ||
+      resolvedLevel
         ? {
-            minYears: years.minYears ?? job.seniorityMinYears ?? undefined,
-            maxYears: years.maxYears ?? job.seniorityMaxYears ?? undefined,
-            level: job.seniorityLevel ?? undefined,
+            minYears: resolvedMinYears,
+            maxYears: resolvedMaxYears,
+            level: resolvedLevel,
           }
         : undefined,
     locations: job.locationText ? [job.locationText] : [],
@@ -926,24 +941,43 @@ function persistJobAnalysis(params: {
     }
 
     // Safely enrich missing job metadata without ever overwriting source-disclosed fields or compensation.
+    const seniorityClassification = classifyJobSeniority(
+      job.title,
+      job.descriptionText
+    );
+    const detectedSeniority = seniorityClassification.detectedSeniority;
+    const detectedMinYears =
+      seniorityClassification.minYears ??
+      (typeof analysis.seniority?.minYears === "number"
+        ? analysis.seniority.minYears
+        : null);
+    const detectedMaxYears =
+      seniorityClassification.maxYears ??
+      (typeof analysis.seniority?.maxYears === "number"
+        ? analysis.seniority.maxYears
+        : null);
+
     const nextWorkplaceType =
       job.workplaceType === "unspecified" &&
       analysis.workplaceType !== "unspecified"
         ? analysis.workplaceType
         : job.workplaceType;
     const nextSeniorityLevel =
-      !job.seniorityLevel && analysis.seniority?.level
-        ? analysis.seniority.level
+      !job.seniorityLevel
+        ? (analysis.seniority?.level ??
+            (detectedSeniority !== "unspecified" ? detectedSeniority : null))
         : job.seniorityLevel;
     const nextSeniorityMinYears =
-      job.seniorityMinYears === null &&
-      typeof analysis.seniority?.minYears === "number"
-        ? analysis.seniority.minYears
+      job.seniorityMinYears === null
+        ? (typeof analysis.seniority?.minYears === "number"
+            ? analysis.seniority.minYears
+            : detectedMinYears)
         : job.seniorityMinYears;
     const nextSeniorityMaxYears =
-      job.seniorityMaxYears === null &&
-      typeof analysis.seniority?.maxYears === "number"
-        ? analysis.seniority.maxYears
+      job.seniorityMaxYears === null
+        ? (typeof analysis.seniority?.maxYears === "number"
+            ? analysis.seniority.maxYears
+            : detectedMaxYears)
         : job.seniorityMaxYears;
     const nextEmploymentType =
       !job.employmentType &&
@@ -958,6 +992,9 @@ function persistJobAnalysis(params: {
         seniorityLevel: nextSeniorityLevel,
         seniorityMinYears: nextSeniorityMinYears,
         seniorityMaxYears: nextSeniorityMaxYears,
+        detectedSeniority,
+        detectedMinYears,
+        detectedMaxYears,
         employmentType: nextEmploymentType,
         analysisStatus: analysisSource,
         analysisVersion: JOB_ANALYSIS_VERSION,

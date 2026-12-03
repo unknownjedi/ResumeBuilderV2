@@ -8,6 +8,7 @@ import {
 import type { ApplicationStatus } from "../db/schema/applications";
 import {
   jobSources,
+  type DiscoveryScanStatus,
   type SalaryPeriod,
   type SourceHealthState,
   type SourceType,
@@ -20,7 +21,7 @@ import {
   listSearchProfiles,
   type SearchProfileRecord,
 } from "./search-profiles";
-import { getSettings } from "./settings";
+import { getSettings, type AppSettingsRecord } from "./settings";
 
 export class OverviewServiceError extends Error {
   readonly code: string;
@@ -96,11 +97,15 @@ export interface OverviewNeedsAttention {
   applicationsReadyCount: number;
   sourceFailuresCount: number;
   duplicateCandidatesCount: number;
+  dueFollowupsCount: number;
+  staleApplicationsCount: number;
   counts: {
     draftsAwaitingReview: number;
     applicationsReadyToSubmit: number;
     sourceFailures: number;
     pendingDuplicates: number;
+    dueFollowups: number;
+    staleApplications: number;
   };
   draftsAwaitingReview: Array<{
     draftId: string;
@@ -130,6 +135,38 @@ export interface OverviewNeedsAttention {
     lastErrorDetail: string | null;
     lastAttemptAt: string | null;
   }>;
+  dueFollowups: Array<{
+    followupId: string;
+    applicationId: string;
+    jobId: string;
+    jobTitle: string;
+    companyName: string;
+    reminderType: string;
+    dueAt: string;
+    note: string | null;
+  }>;
+  staleApplications: Array<{
+    applicationId: string;
+    jobId: string;
+    jobTitle: string;
+    companyName: string;
+    status: ApplicationStatus;
+    staleDays: number;
+    updatedAt: string;
+  }>;
+}
+
+export interface OverviewDiscoveryScanSummary {
+  id: string;
+  status: DiscoveryScanStatus;
+  regionFilter: string | null;
+  jobsDiscoveredCount: number;
+  sourcesDiscoveredCount: number;
+  sourcesPromotedCount: number;
+  startedAt: string | null;
+  completedAt: string | null;
+  createdAt: string;
+  errorMessage: string | null;
 }
 
 export interface OverviewScanSummary {
@@ -147,7 +184,9 @@ export interface OverviewScanSummary {
   enabledSourcesCount: number;
   schedulableSourcesCount: number;
   failingSourcesCount: number;
+  pendingApprovalSourcesCount: number;
   activeScanTaskCount: number;
+  latestDiscoveryScan: OverviewDiscoveryScanSummary | null;
 }
 
 export interface OverviewData {
@@ -184,6 +223,8 @@ export interface OverviewData {
     nextScheduledScanAt: string | null;
     activeSourcesCount: number;
     failingSourcesCount: number;
+    pendingApprovalSourcesCount: number;
+    latestDiscoveryScan: OverviewDiscoveryScanSummary | null;
   };
 }
 
@@ -533,7 +574,11 @@ function buildSalaryDisplay(row: OpenJobRow): OverviewRecommendationItem["salary
   };
 }
 
-function computeNeedsAttention(sqlite: SqliteDatabase): OverviewNeedsAttention {
+function computeNeedsAttention(
+  sqlite: SqliteDatabase,
+  settings: AppSettingsRecord,
+  now: Date
+): OverviewNeedsAttention {
   const draftCountRow = sqlite
     .prepare(
       `SELECT COUNT(*) AS cnt
@@ -651,22 +696,131 @@ function computeNeedsAttention(sqlite: SqliteDatabase): OverviewNeedsAttention {
     )
     .get() as { cnt: number };
 
+  const nowIso = now.toISOString();
+  const nowMs = now.getTime();
+
+  const dueFollowupCountRow = sqlite
+    .prepare(
+      `SELECT COUNT(*) AS cnt
+       FROM application_followups af
+       JOIN applications a ON a.id = af.application_id
+       JOIN jobs j ON j.id = a.job_id
+       WHERE af.completed_at IS NULL
+         AND af.dismissed_at IS NULL
+         AND af.due_at <= ?
+         AND j.merged_into_job_id IS NULL`
+    )
+    .get(nowIso) as { cnt: number };
+
+  const dueFollowupRows = sqlite
+    .prepare(
+      `SELECT
+        af.id AS followup_id,
+        af.application_id,
+        a.job_id,
+        j.title AS job_title,
+        j.company_name,
+        af.reminder_type,
+        af.due_at,
+        af.note
+       FROM application_followups af
+       JOIN applications a ON a.id = af.application_id
+       JOIN jobs j ON j.id = a.job_id
+       WHERE af.completed_at IS NULL
+         AND af.dismissed_at IS NULL
+         AND af.due_at <= ?
+         AND j.merged_into_job_id IS NULL
+       ORDER BY af.due_at ASC
+       LIMIT ?`
+    )
+    .all(nowIso, MAX_ATTENTION_ITEMS) as Array<{
+    followup_id: string;
+    application_id: string;
+    job_id: string;
+    job_title: string;
+    company_name: string;
+    reminder_type: string;
+    due_at: string;
+    note: string | null;
+  }>;
+
+  const appliedCutoffIso = new Date(
+    nowMs - settings.followup.appliedStaleDays * 86_400_000
+  ).toISOString();
+  const readyCutoffIso = new Date(
+    nowMs - settings.followup.readyStaleDays * 86_400_000
+  ).toISOString();
+
+  const staleAppCountRow = sqlite
+    .prepare(
+      `SELECT COUNT(*) AS cnt
+       FROM applications a
+       JOIN jobs j ON j.id = a.job_id
+       WHERE j.merged_into_job_id IS NULL
+         AND (
+           (a.status = 'applied' AND COALESCE(a.applied_at, a.updated_at) <= ?)
+           OR
+           (a.status = 'ready_to_apply' AND a.updated_at <= ?)
+         )`
+    )
+    .get(appliedCutoffIso, readyCutoffIso) as { cnt: number };
+
+  const staleAppRows = sqlite
+    .prepare(
+      `SELECT
+        a.id AS application_id,
+        a.job_id,
+        j.title AS job_title,
+        j.company_name,
+        a.status,
+        COALESCE(a.applied_at, a.updated_at) AS ref_at
+       FROM applications a
+       JOIN jobs j ON j.id = a.job_id
+       WHERE j.merged_into_job_id IS NULL
+         AND (
+           (a.status = 'applied' AND COALESCE(a.applied_at, a.updated_at) <= ?)
+           OR
+           (a.status = 'ready_to_apply' AND a.updated_at <= ?)
+         )
+       ORDER BY ref_at ASC
+       LIMIT ?`
+    )
+    .all(appliedCutoffIso, readyCutoffIso, MAX_ATTENTION_ITEMS) as Array<{
+    application_id: string;
+    job_id: string;
+    job_title: string;
+    company_name: string;
+    status: ApplicationStatus;
+    ref_at: string;
+  }>;
+
   const draftsCount = draftCountRow?.cnt ?? 0;
   const readyAppsCount = readyAppCountRow?.cnt ?? 0;
   const sourceFailuresCount = nonArchivedFailures.length;
   const duplicatesCount = duplicateCountRow?.cnt ?? 0;
+  const dueFollowupsCount = dueFollowupCountRow?.cnt ?? 0;
+  const staleApplicationsCount = staleAppCountRow?.cnt ?? 0;
 
   return {
-    totalCount: draftsCount + readyAppsCount + sourceFailuresCount,
+    totalCount:
+      draftsCount +
+      readyAppsCount +
+      sourceFailuresCount +
+      dueFollowupsCount +
+      staleApplicationsCount,
     draftsAwaitingReviewCount: draftsCount,
     applicationsReadyCount: readyAppsCount,
     sourceFailuresCount,
     duplicateCandidatesCount: duplicatesCount,
+    dueFollowupsCount,
+    staleApplicationsCount,
     counts: {
       draftsAwaitingReview: draftsCount,
       applicationsReadyToSubmit: readyAppsCount,
       sourceFailures: sourceFailuresCount,
       pendingDuplicates: duplicatesCount,
+      dueFollowups: dueFollowupsCount,
+      staleApplications: staleApplicationsCount,
     },
     draftsAwaitingReview: draftRows.map((r) => ({
       draftId: r.draft_id,
@@ -698,6 +852,31 @@ function computeNeedsAttention(sqlite: SqliteDatabase): OverviewNeedsAttention {
         : null,
       lastAttemptAt: r.last_attempt_at,
     })),
+    dueFollowups: dueFollowupRows.map((r) => ({
+      followupId: r.followup_id,
+      applicationId: r.application_id,
+      jobId: r.job_id,
+      jobTitle: r.job_title,
+      companyName: r.company_name,
+      reminderType: r.reminder_type,
+      dueAt: r.due_at,
+      note: r.note,
+    })),
+    staleApplications: staleAppRows.map((r) => {
+      const refMs = Date.parse(r.ref_at);
+      const staleDays = Number.isFinite(refMs)
+        ? Math.max(0, Math.floor((nowMs - refMs) / 86_400_000))
+        : 0;
+      return {
+        applicationId: r.application_id,
+        jobId: r.job_id,
+        jobTitle: r.job_title,
+        companyName: r.company_name,
+        status: r.status,
+        staleDays,
+        updatedAt: r.ref_at,
+      };
+    }),
   };
 }
 
@@ -794,13 +973,71 @@ function computeScanSummary(
     .prepare(
       `SELECT COUNT(*) AS cnt
        FROM background_tasks
-       WHERE task_type = 'source.fetch'
+       WHERE task_type IN ('source.fetch', 'discovery.scan')
          AND status IN ('queued', 'running')`
     )
     .get() as { cnt: number };
 
+  const pendingApprovalSourcesCount = allSources.filter(
+    (s) => s.approvalStatus === "pending"
+  ).length;
+
+  const latestDiscoveryRow = sqlite
+    .prepare(
+      `SELECT
+        id, status, region_filter, jobs_discovered_count,
+        sources_discovered_count, sources_promoted_count,
+        started_at, completed_at, created_at, error_message
+       FROM discovery_scans
+       ORDER BY created_at DESC
+       LIMIT 1`
+    )
+    .get() as
+    | {
+        id: string;
+        status: DiscoveryScanStatus;
+        region_filter: string | null;
+        jobs_discovered_count: number;
+        sources_discovered_count: number;
+        sources_promoted_count: number;
+        started_at: string | null;
+        completed_at: string | null;
+        created_at: string;
+        error_message: string | null;
+      }
+    | undefined;
+
+  const latestDiscoveryScan: OverviewDiscoveryScanSummary | null =
+    latestDiscoveryRow
+      ? {
+          id: latestDiscoveryRow.id,
+          status: latestDiscoveryRow.status,
+          regionFilter: latestDiscoveryRow.region_filter,
+          jobsDiscoveredCount: latestDiscoveryRow.jobs_discovered_count,
+          sourcesDiscoveredCount: latestDiscoveryRow.sources_discovered_count,
+          sourcesPromotedCount: latestDiscoveryRow.sources_promoted_count,
+          startedAt: latestDiscoveryRow.started_at,
+          completedAt: latestDiscoveryRow.completed_at,
+          createdAt: latestDiscoveryRow.created_at,
+          errorMessage: latestDiscoveryRow.error_message
+            ? redactPaths(redactString(latestDiscoveryRow.error_message))
+            : null,
+        }
+      : null;
+
+  const lastScanCompletion = [
+    lastRunRow?.completed_at ?? null,
+    lastSuccessFromSource,
+    latestDiscoveryScan?.status === "succeeded"
+      ? latestDiscoveryScan.completedAt
+      : null,
+  ]
+    .filter((v): v is string => Boolean(v))
+    .sort()
+    .pop() ?? null;
+
   return {
-    lastSuccessfulScanAt: lastRunRow?.completed_at ?? lastSuccessFromSource,
+    lastSuccessfulScanAt: lastScanCompletion,
     nextScheduledScanAt:
       earliestNextMs !== null ? new Date(earliestNextMs).toISOString() : null,
     lastSuccessfulRun: lastRunRow
@@ -817,7 +1054,9 @@ function computeScanSummary(
     enabledSourcesCount,
     schedulableSourcesCount,
     failingSourcesCount,
+    pendingApprovalSourcesCount,
     activeScanTaskCount: activeTaskRow?.cnt ?? 0,
+    latestDiscoveryScan,
   };
 }
 
@@ -906,7 +1145,7 @@ export function getOverviewData(options?: {
              ON app.job_id = j.id AND app.search_profile_id = ?
            WHERE j.status = 'open'
              AND j.merged_into_job_id IS NULL
-             AND (ujs.discovery_state IS NULL OR ujs.discovery_state NOT IN ('dismissed', 'hidden'))
+             AND (ujs.discovery_state IS NULL OR ujs.discovery_state NOT IN ('dismissed', 'hidden', 'rejected_fit'))
              AND (mr.hard_filter_status IS NULL OR mr.hard_filter_status = 'eligible')
              AND (mr.hard_filter_passed IS NULL OR mr.hard_filter_passed = 1)
            ORDER BY j.first_seen_at DESC`
@@ -1192,13 +1431,15 @@ export function getOverviewData(options?: {
     hasProfileFacts: (profileFactCountRow?.cnt ?? 0) > 0,
     hasSearchProfiles: profiles.length > 0,
     hasAnyJobs: (anyJobsRow?.cnt ?? 0) > 0,
-    needsAttention: computeNeedsAttention(sqlite),
+    needsAttention: computeNeedsAttention(sqlite, settings, now),
     scanSummary,
     scanStatus: {
       lastSuccessfulScanAt: scanSummary.lastSuccessfulScanAt,
       nextScheduledScanAt: scanSummary.nextScheduledScanAt,
       activeSourcesCount: scanSummary.enabledSourcesCount,
       failingSourcesCount: scanSummary.failingSourcesCount,
+      pendingApprovalSourcesCount: scanSummary.pendingApprovalSourcesCount,
+      latestDiscoveryScan: scanSummary.latestDiscoveryScan,
     },
   };
 }

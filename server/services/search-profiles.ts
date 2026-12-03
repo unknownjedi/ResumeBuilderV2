@@ -3,6 +3,7 @@ import { and, asc, eq, ne } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, type AppDatabase } from "../db/client";
 import { applications, resumeVersions } from "../db/schema/applications";
+import { careerPersonas } from "../db/schema/career";
 import {
   SALARY_PERIODS,
   searchProfiles,
@@ -17,6 +18,12 @@ import {
 } from "../db/schema/jobs";
 import { recomputeMatchesForSearchProfile } from "./matching";
 import { normalizeSkillKey } from "./profile";
+import {
+  CANONICAL_SENIORITIES,
+  CanonicalSenioritySchema,
+  DEFAULT_ALLOWED_SENIORITIES,
+  type CanonicalSeniority,
+} from "./seniority";
 
 export class SearchProfileServiceError extends Error {
   readonly code: string;
@@ -64,12 +71,31 @@ export interface HardFiltersConfig {
   includeUnknownPostedDate: boolean;
 }
 
+export const TREAT_UNSPECIFIED_SENIORITY_OPTIONS = [
+  "allow_soft_review",
+  "exclude",
+] as const;
+
+export type TreatUnspecifiedSeniorityAs =
+  (typeof TREAT_UNSPECIFIED_SENIORITY_OPTIONS)[number];
+
+export const DEFAULT_SEARCH_PROFILE_LOCATIONS: readonly string[] = [
+  "India",
+  "Remote",
+] as const;
+
+export const DEFAULT_SEARCH_PROFILE_WORKPLACE_TYPES: readonly WorkplaceType[] = [
+  "remote",
+  "hybrid",
+  "onsite",
+] as const;
+
 export const DEFAULT_HARD_FILTERS: HardFiltersConfig = {
   workplaceTypesHard: false,
   locationsHard: false,
   remoteCountriesHard: false,
   employmentTypesHard: false,
-  seniorityHard: false,
+  seniorityHard: true,
   yearsExperienceHard: false,
   compensationHard: false,
   excludeMissingSalary: false,
@@ -151,11 +177,18 @@ export interface SearchProfileRecord {
   id: string;
   name: string;
   isDefault: boolean;
+  personaId: string | null;
   targetTitles: string[];
   titleAliases: string[];
   targetSeniority: string[];
+  allowedSeniorities: CanonicalSeniority[];
+  seniorityHardFilter: boolean;
+  treatUnspecifiedSeniorityAs: TreatUnspecifiedSeniorityAs;
   minYearsExperience: number | null;
   maxYearsExperience: number | null;
+  experienceMinYears: number | null;
+  experienceMaxYears: number | null;
+  experienceHardFilter: boolean;
   locations: string[];
   excludedLocations: string[];
   remoteEligibleCountries: string[];
@@ -301,15 +334,36 @@ export type UpdateSearchProfileSkillInput = z.input<
 export const CreateSearchProfileSchema = z
   .object({
     name: z.string().trim().min(1, "Profile name is required.").max(200),
+    personaId: z.union([z.string().trim().min(1).max(128), z.null()]).optional(),
     targetTitles: StringArraySchema.optional().default([]),
     titleAliases: StringArraySchema.optional().default([]),
     targetSeniority: StringArraySchema.optional().default([]),
+    allowedSeniorities: z
+      .array(CanonicalSenioritySchema)
+      .max(20)
+      .optional()
+      .default([...DEFAULT_ALLOWED_SENIORITIES])
+      .transform((arr) => Array.from(new Set(arr))),
+    seniorityHardFilter: z.boolean().optional(),
+    treatUnspecifiedSeniorityAs: z
+      .enum(TREAT_UNSPECIFIED_SENIORITY_OPTIONS)
+      .optional()
+      .default("allow_soft_review"),
     minYearsExperience: z.number().int().min(0).max(80).nullable().optional(),
     maxYearsExperience: z.number().int().min(0).max(80).nullable().optional(),
-    locations: StringArraySchema.optional().default([]),
+    experienceMinYears: z.number().finite().min(0).max(80).nullable().optional(),
+    experienceMaxYears: z.number().finite().min(0).max(80).nullable().optional(),
+    experienceHardFilter: z.boolean().optional(),
+    locations: StringArraySchema.optional().default([
+      ...DEFAULT_SEARCH_PROFILE_LOCATIONS,
+    ]),
     excludedLocations: StringArraySchema.optional().default([]),
     remoteEligibleCountries: StringArraySchema.optional().default([]),
-    workplaceTypes: z.array(z.enum(WORKPLACE_TYPES)).max(10).optional().default([]),
+    workplaceTypes: z
+      .array(z.enum(WORKPLACE_TYPES))
+      .max(10)
+      .optional()
+      .default([...DEFAULT_SEARCH_PROFILE_WORKPLACE_TYPES]),
     employmentTypes: StringArraySchema.optional().default([]),
     relocationAllowed: z.boolean().nullable().optional(),
     maxJobAgeDays: z.number().int().min(1).max(3650).nullable().optional(),
@@ -343,11 +397,24 @@ export const UpdateSearchProfileSchema = z
       .min(1, "Profile name cannot be empty.")
       .max(200)
       .optional(),
+    personaId: z.union([z.string().trim().min(1).max(128), z.null()]).optional(),
     targetTitles: StringArraySchema.optional(),
     titleAliases: StringArraySchema.optional(),
     targetSeniority: StringArraySchema.optional(),
+    allowedSeniorities: z
+      .array(CanonicalSenioritySchema)
+      .max(20)
+      .transform((arr) => Array.from(new Set(arr)))
+      .optional(),
+    seniorityHardFilter: z.boolean().optional(),
+    treatUnspecifiedSeniorityAs: z
+      .enum(TREAT_UNSPECIFIED_SENIORITY_OPTIONS)
+      .optional(),
     minYearsExperience: z.number().int().min(0).max(80).nullable().optional(),
     maxYearsExperience: z.number().int().min(0).max(80).nullable().optional(),
+    experienceMinYears: z.number().finite().min(0).max(80).nullable().optional(),
+    experienceMaxYears: z.number().finite().min(0).max(80).nullable().optional(),
+    experienceHardFilter: z.boolean().optional(),
     locations: StringArraySchema.optional(),
     excludedLocations: StringArraySchema.optional(),
     remoteEligibleCountries: StringArraySchema.optional(),
@@ -668,6 +735,36 @@ function serializeSkillRow(
   };
 }
 
+function parseAllowedSeniorities(
+  raw: string | null | undefined
+): CanonicalSeniority[] {
+  const parsed = safeParseJsonArray(raw).filter((s): s is CanonicalSeniority =>
+    (CANONICAL_SENIORITIES as readonly string[]).includes(s)
+  );
+  return parsed.length > 0
+    ? Array.from(new Set(parsed))
+    : [...DEFAULT_ALLOWED_SENIORITIES];
+}
+
+function assertPersonaExists(
+  db: AppDatabase,
+  personaId: string | null | undefined
+): void {
+  if (!personaId) return;
+  const found = db
+    .select({ id: careerPersonas.id })
+    .from(careerPersonas)
+    .where(eq(careerPersonas.id, personaId))
+    .get();
+  if (!found) {
+    throw new SearchProfileServiceError(
+      "PERSONA_NOT_FOUND",
+      404,
+      `Career persona not found: ${personaId}`
+    );
+  }
+}
+
 function serializeSearchProfileRow(
   row: typeof searchProfiles.$inferSelect,
   skills: SearchProfileSkillRecord[],
@@ -694,16 +791,34 @@ function serializeSearchProfileRow(
   const workplaceTypes = safeParseJsonArray(row.workplaceTypesJson).filter(
     (w): w is WorkplaceType => (WORKPLACE_TYPES as readonly string[]).includes(w)
   );
+  const seniorityHardFilter = Boolean(row.seniorityHardFilter);
+  const experienceHardFilter = Boolean(
+    row.experienceHardFilter || hardFilters.yearsExperienceHard
+  );
+  const experienceMinYears =
+    row.experienceMinYears ?? row.minYearsExperience ?? null;
+  const experienceMaxYears =
+    row.experienceMaxYears ?? row.maxYearsExperience ?? null;
 
   return {
     id: row.id,
     name: row.name,
     isDefault,
+    personaId: row.personaId ?? null,
     targetTitles: safeParseJsonArray(row.targetTitlesJson),
     titleAliases,
     targetSeniority: safeParseJsonArray(row.targetSeniorityJson),
+    allowedSeniorities: parseAllowedSeniorities(row.allowedSenioritiesJson),
+    seniorityHardFilter,
+    treatUnspecifiedSeniorityAs:
+      row.treatUnspecifiedSeniorityAs === "exclude"
+        ? "exclude"
+        : "allow_soft_review",
     minYearsExperience: row.minYearsExperience ?? null,
     maxYearsExperience: row.maxYearsExperience ?? null,
+    experienceMinYears,
+    experienceMaxYears,
+    experienceHardFilter,
     locations: safeParseJsonArray(row.locationsJson),
     excludedLocations,
     remoteEligibleCountries: safeParseJsonArray(row.remoteEligibleCountriesJson),
@@ -725,7 +840,11 @@ function serializeSearchProfileRow(
     excludedIndustries,
     includedSources,
     excludedSources,
-    hardFilters,
+    hardFilters: {
+      ...hardFilters,
+      seniorityHard: seniorityHardFilter,
+      yearsExperienceHard: experienceHardFilter,
+    },
     rankingWeights: parseRankingWeights(row.rankingWeightsJson),
     resumePreferences: parseResumePreferences(row.resumePreferencesJson),
     failClosedOnUnknown: Boolean(row.failClosedOnUnknown),
@@ -870,6 +989,7 @@ export function createSearchProfile(
   db: AppDatabase = getDb()
 ): SearchProfileRecord {
   const parsed = CreateSearchProfileSchema.parse(input);
+  assertPersonaExists(db, parsed.personaId);
 
   const weights: RankingWeights = parsed.rankingWeights
     ? { ...parsed.rankingWeights }
@@ -880,14 +1000,49 @@ export function createSearchProfile(
   const targetCompensation = parsed.targetCompensation ?? null;
   validateCompensationRange(minCompensation, targetCompensation);
 
-  const minYearsExperience = parsed.minYearsExperience ?? null;
-  const maxYearsExperience = parsed.maxYearsExperience ?? null;
-  validateExperienceRange(minYearsExperience, maxYearsExperience);
+  const experienceMinYears =
+    parsed.experienceMinYears !== undefined
+      ? parsed.experienceMinYears
+      : (parsed.minYearsExperience ?? null);
+  const experienceMaxYears =
+    parsed.experienceMaxYears !== undefined
+      ? parsed.experienceMaxYears
+      : (parsed.maxYearsExperience ?? null);
+  validateExperienceRange(experienceMinYears, experienceMaxYears);
+
+  const minYearsExperience =
+    parsed.minYearsExperience !== undefined
+      ? parsed.minYearsExperience
+      : experienceMinYears !== null
+        ? Math.round(experienceMinYears)
+        : null;
+  const maxYearsExperience =
+    parsed.maxYearsExperience !== undefined
+      ? parsed.maxYearsExperience
+      : experienceMaxYears !== null
+        ? Math.round(experienceMaxYears)
+        : null;
+
+  const seniorityHardFilter =
+    parsed.seniorityHardFilter ??
+    parsed.hardFilters?.seniorityHard ??
+    true;
+  const experienceHardFilter =
+    parsed.experienceHardFilter ??
+    parsed.hardFilters?.yearsExperienceHard ??
+    false;
+
+  const allowedSeniorities =
+    parsed.allowedSeniorities.length > 0
+      ? parsed.allowedSeniorities
+      : [...DEFAULT_ALLOWED_SENIORITIES];
 
   const hardFiltersBlob = buildStoredHardFiltersBlob({
     hardFilters: {
       ...DEFAULT_HARD_FILTERS,
       ...(parsed.hardFilters ?? {}),
+      seniorityHard: seniorityHardFilter,
+      yearsExperienceHard: experienceHardFilter,
     },
     titleAliases: parsed.titleAliases,
     excludedLocations: parsed.excludedLocations,
@@ -952,10 +1107,17 @@ export function createSearchProfile(
       .values({
         id: profileId,
         name: parsed.name,
+        personaId: parsed.personaId ?? null,
         targetTitlesJson: JSON.stringify(parsed.targetTitles),
         targetSeniorityJson: JSON.stringify(parsed.targetSeniority),
+        allowedSenioritiesJson: JSON.stringify(allowedSeniorities),
+        seniorityHardFilter,
+        treatUnspecifiedSeniorityAs: parsed.treatUnspecifiedSeniorityAs,
         minYearsExperience,
         maxYearsExperience,
+        experienceMinYears,
+        experienceMaxYears,
+        experienceHardFilter,
         locationsJson: JSON.stringify(parsed.locations),
         remoteEligibleCountriesJson: JSON.stringify(
           parsed.remoteEligibleCountries
@@ -1014,6 +1176,10 @@ export function updateSearchProfile(
     );
   }
 
+  if (parsed.personaId !== undefined) {
+    assertPersonaExists(db, parsed.personaId);
+  }
+
   const nextWeights: RankingWeights = parsed.rankingWeights
     ? {
         ...existing.rankingWeights,
@@ -1032,20 +1198,64 @@ export function updateSearchProfile(
       : existing.targetCompensation;
   validateCompensationRange(nextMinComp, nextTargetComp);
 
+  const nextExpMinYears =
+    parsed.experienceMinYears !== undefined
+      ? parsed.experienceMinYears
+      : parsed.minYearsExperience !== undefined
+        ? parsed.minYearsExperience
+        : existing.experienceMinYears;
+  const nextExpMaxYears =
+    parsed.experienceMaxYears !== undefined
+      ? parsed.experienceMaxYears
+      : parsed.maxYearsExperience !== undefined
+        ? parsed.maxYearsExperience
+        : existing.experienceMaxYears;
+  validateExperienceRange(nextExpMinYears, nextExpMaxYears);
+
   const nextMinYears =
     parsed.minYearsExperience !== undefined
       ? parsed.minYearsExperience
-      : existing.minYearsExperience;
+      : parsed.experienceMinYears !== undefined
+        ? parsed.experienceMinYears !== null
+          ? Math.round(parsed.experienceMinYears)
+          : null
+        : existing.minYearsExperience;
   const nextMaxYears =
     parsed.maxYearsExperience !== undefined
       ? parsed.maxYearsExperience
-      : existing.maxYearsExperience;
-  validateExperienceRange(nextMinYears, nextMaxYears);
+      : parsed.experienceMaxYears !== undefined
+        ? parsed.experienceMaxYears !== null
+          ? Math.round(parsed.experienceMaxYears)
+          : null
+        : existing.maxYearsExperience;
+
+  const nextSeniorityHardFilter =
+    parsed.seniorityHardFilter !== undefined
+      ? parsed.seniorityHardFilter
+      : parsed.hardFilters?.seniorityHard !== undefined
+        ? parsed.hardFilters.seniorityHard
+        : existing.seniorityHardFilter;
+
+  const nextExperienceHardFilter =
+    parsed.experienceHardFilter !== undefined
+      ? parsed.experienceHardFilter
+      : parsed.hardFilters?.yearsExperienceHard !== undefined
+        ? parsed.hardFilters.yearsExperienceHard
+        : existing.experienceHardFilter;
+
+  const nextAllowedSeniorities =
+    parsed.allowedSeniorities !== undefined
+      ? parsed.allowedSeniorities.length > 0
+        ? parsed.allowedSeniorities
+        : [...DEFAULT_ALLOWED_SENIORITIES]
+      : existing.allowedSeniorities;
 
   const nextHardFiltersBlob = buildStoredHardFiltersBlob({
     hardFilters: {
       ...existing.hardFilters,
       ...(parsed.hardFilters ?? {}),
+      seniorityHard: nextSeniorityHardFilter,
+      yearsExperienceHard: nextExperienceHardFilter,
     },
     titleAliases: parsed.titleAliases ?? existing.titleAliases,
     excludedLocations: parsed.excludedLocations ?? existing.excludedLocations,
@@ -1089,14 +1299,24 @@ export function updateSearchProfile(
   db.update(searchProfiles)
     .set({
       name: parsed.name ?? existing.name,
+      personaId:
+        parsed.personaId !== undefined ? parsed.personaId : existing.personaId,
       targetTitlesJson: JSON.stringify(
         parsed.targetTitles ?? existing.targetTitles
       ),
       targetSeniorityJson: JSON.stringify(
         parsed.targetSeniority ?? existing.targetSeniority
       ),
+      allowedSenioritiesJson: JSON.stringify(nextAllowedSeniorities),
+      seniorityHardFilter: nextSeniorityHardFilter,
+      treatUnspecifiedSeniorityAs:
+        parsed.treatUnspecifiedSeniorityAs ??
+        existing.treatUnspecifiedSeniorityAs,
       minYearsExperience: nextMinYears,
       maxYearsExperience: nextMaxYears,
+      experienceMinYears: nextExpMinYears,
+      experienceMaxYears: nextExpMaxYears,
+      experienceHardFilter: nextExperienceHardFilter,
       locationsJson: JSON.stringify(parsed.locations ?? existing.locations),
       remoteEligibleCountriesJson: JSON.stringify(
         parsed.remoteEligibleCountries ?? existing.remoteEligibleCountries

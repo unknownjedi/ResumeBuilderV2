@@ -200,14 +200,59 @@ CREATE TABLE IF NOT EXISTS evidence_links (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS bullet_variants (
+  id TEXT PRIMARY KEY,
+  parent_type TEXT NOT NULL,
+  parent_id TEXT NOT NULL,
+  variant_label TEXT NOT NULL,
+  text TEXT NOT NULL,
+  focus_tags_json TEXT NOT NULL DEFAULT '[]',
+  verification_status TEXT NOT NULL DEFAULT 'needs_review',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS career_personas (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL,
+  name TEXT NOT NULL,
+  is_default INTEGER NOT NULL DEFAULT 0,
+  custom_headline TEXT,
+  custom_summary TEXT,
+  target_role_focus TEXT,
+  preferred_section_order_json TEXT NOT NULL DEFAULT '[]',
+  default_template_settings_json TEXT NOT NULL DEFAULT '{}',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS career_persona_items (
+  id TEXT PRIMARY KEY,
+  persona_id TEXT NOT NULL REFERENCES career_personas(id) ON DELETE CASCADE,
+  item_type TEXT NOT NULL,
+  item_id TEXT NOT NULL,
+  included INTEGER NOT NULL DEFAULT 1,
+  preferred_variant_id TEXT REFERENCES bullet_variants(id) ON DELETE SET NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  priority_boost REAL NOT NULL DEFAULT 0
+);
+
 -- 14.2 Search and job data
 CREATE TABLE IF NOT EXISTS search_profiles (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
+  persona_id TEXT REFERENCES career_personas(id) ON DELETE SET NULL,
   target_titles_json TEXT NOT NULL DEFAULT '[]',
   target_seniority_json TEXT NOT NULL DEFAULT '[]',
+  allowed_seniorities_json TEXT NOT NULL DEFAULT '["sde2","sde3","senior_sde"]',
+  seniority_hard_filter INTEGER NOT NULL DEFAULT 1,
+  treat_unspecified_seniority_as TEXT NOT NULL DEFAULT 'allow_soft_review',
   min_years_experience INTEGER,
   max_years_experience INTEGER,
+  experience_min_years REAL,
+  experience_max_years REAL,
+  experience_hard_filter INTEGER NOT NULL DEFAULT 0,
   locations_json TEXT NOT NULL DEFAULT '[]',
   remote_eligible_countries_json TEXT NOT NULL DEFAULT '[]',
   workplace_types_json TEXT NOT NULL DEFAULT '[]',
@@ -267,6 +312,9 @@ CREATE TABLE IF NOT EXISTS job_sources (
   last_error_detail TEXT,
   last_etag TEXT,
   last_modified TEXT,
+  origin TEXT NOT NULL DEFAULT 'manual',
+  discovered_via_scan_id TEXT,
+  approval_status TEXT NOT NULL DEFAULT 'approved',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -304,6 +352,10 @@ CREATE TABLE IF NOT EXISTS jobs (
   seniority_level TEXT,
   seniority_min_years REAL,
   seniority_max_years REAL,
+  detected_seniority TEXT,
+  detected_min_years REAL,
+  detected_max_years REAL,
+  discovery_scan_id TEXT,
   salary_min REAL,
   salary_max REAL,
   salary_currency TEXT,
@@ -431,9 +483,28 @@ CREATE TABLE IF NOT EXISTS user_job_states (
   job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
   search_profile_id TEXT NOT NULL REFERENCES search_profiles(id) ON DELETE CASCADE,
   discovery_state TEXT NOT NULL,
+  mismatch_reason TEXT,
   notes TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS discovery_scans (
+  id TEXT PRIMARY KEY,
+  task_id TEXT,
+  search_profile_id TEXT REFERENCES search_profiles(id) ON DELETE SET NULL,
+  persona_id TEXT REFERENCES career_personas(id) ON DELETE SET NULL,
+  status TEXT NOT NULL DEFAULT 'queued',
+  region_filter TEXT,
+  queries_run_json TEXT NOT NULL DEFAULT '[]',
+  jobs_discovered_count INTEGER NOT NULL DEFAULT 0,
+  sources_discovered_count INTEGER NOT NULL DEFAULT 0,
+  sources_promoted_count INTEGER NOT NULL DEFAULT 0,
+  summary_json TEXT NOT NULL DEFAULT '{}',
+  error_message TEXT,
+  started_at TEXT,
+  completed_at TEXT,
+  created_at TEXT NOT NULL
 );
 
 -- 14.3 Application and document data
@@ -441,6 +512,7 @@ CREATE TABLE IF NOT EXISTS resume_drafts (
   id TEXT PRIMARY KEY,
   job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
   search_profile_id TEXT NOT NULL REFERENCES search_profiles(id) ON DELETE CASCADE,
+  persona_id TEXT REFERENCES career_personas(id) ON DELETE SET NULL,
   career_profile_snapshot_json TEXT NOT NULL,
   career_profile_hash TEXT NOT NULL,
   job_snapshot_json TEXT NOT NULL,
@@ -451,6 +523,9 @@ CREATE TABLE IF NOT EXISTS resume_drafts (
   model_name TEXT,
   prompt_version TEXT,
   state TEXT NOT NULL DEFAULT 'draft',
+  latest_ats_score REAL,
+  ats_status TEXT NOT NULL DEFAULT 'pending',
+  ats_evaluation_id TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -571,6 +646,42 @@ CREATE TABLE IF NOT EXISTS application_answers (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS ats_evaluations (
+  id TEXT PRIMARY KEY,
+  resume_draft_id TEXT NOT NULL REFERENCES resume_drafts(id) ON DELETE CASCADE,
+  resume_version_id TEXT REFERENCES resume_versions(id) ON DELETE SET NULL,
+  job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  pass_number INTEGER NOT NULL DEFAULT 1,
+  composite_score REAL NOT NULL,
+  threshold_target REAL NOT NULL,
+  status TEXT NOT NULL,
+  parse_integrity_score REAL NOT NULL,
+  lexical_bm25_score REAL NOT NULL,
+  semantic_seniority_score REAL NOT NULL,
+  preferred_skills_score REAL NOT NULL,
+  engineering_quality_score REAL NOT NULL,
+  hiring_agent_score_120 REAL,
+  matched_keywords_json TEXT NOT NULL DEFAULT '[]',
+  missing_required_json TEXT NOT NULL DEFAULT '[]',
+  missing_preferred_json TEXT NOT NULL DEFAULT '[]',
+  parse_warnings_json TEXT NOT NULL DEFAULT '[]',
+  mismatch_diagnosis_json TEXT,
+  evidence_used_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS application_followups (
+  id TEXT PRIMARY KEY,
+  application_id TEXT NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+  due_at TEXT NOT NULL,
+  reminder_type TEXT NOT NULL,
+  note TEXT,
+  completed_at TEXT,
+  dismissed_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 -- 14.4 System data
 CREATE TABLE IF NOT EXISTS app_settings (
   key TEXT PRIMARY KEY,
@@ -670,6 +781,17 @@ CREATE TABLE IF NOT EXISTS system_maintenance (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS mcp_tool_runs (
+  id TEXT PRIMARY KEY,
+  tool_name TEXT NOT NULL,
+  transport TEXT NOT NULL DEFAULT 'stdio',
+  status TEXT NOT NULL,
+  request_summary_json TEXT NOT NULL DEFAULT '{}',
+  error_code TEXT,
+  duration_ms INTEGER,
+  created_at TEXT NOT NULL
+);
+
 -- Indexes & Uniqueness Constraints
 CREATE INDEX IF NOT EXISTS experiences_verification_idx ON experiences (verification_status);
 CREATE INDEX IF NOT EXISTS projects_experience_idx ON projects (experience_id);
@@ -681,6 +803,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS skills_normalized_key_uidx ON skills (normaliz
 CREATE INDEX IF NOT EXISTS skills_verification_idx ON skills (verification_status);
 CREATE INDEX IF NOT EXISTS evidence_links_target_idx ON evidence_links (target_type, target_id);
 CREATE INDEX IF NOT EXISTS evidence_links_source_doc_idx ON evidence_links (source_document_id);
+CREATE INDEX IF NOT EXISTS bullet_variants_parent_idx ON bullet_variants (parent_type, parent_id);
+CREATE INDEX IF NOT EXISTS bullet_variants_verification_idx ON bullet_variants (verification_status);
+CREATE UNIQUE INDEX IF NOT EXISTS career_personas_slug_uidx ON career_personas (slug);
+CREATE INDEX IF NOT EXISTS career_personas_default_idx ON career_personas (is_default);
+CREATE UNIQUE INDEX IF NOT EXISTS career_persona_items_persona_item_uidx ON career_persona_items (persona_id, item_type, item_id);
+CREATE INDEX IF NOT EXISTS career_persona_items_persona_idx ON career_persona_items (persona_id);
 
 CREATE UNIQUE INDEX IF NOT EXISTS search_profile_skills_profile_key_uidx ON search_profile_skills (search_profile_id, normalized_skill_key);
 CREATE INDEX IF NOT EXISTS companies_normalized_name_idx ON companies (normalized_name);
@@ -707,6 +835,8 @@ CREATE INDEX IF NOT EXISTS match_runs_profile_priority_idx ON match_runs (search
 CREATE INDEX IF NOT EXISTS match_evidence_run_idx ON match_evidence (match_run_id);
 CREATE UNIQUE INDEX IF NOT EXISTS user_job_states_job_profile_uidx ON user_job_states (job_id, search_profile_id);
 CREATE INDEX IF NOT EXISTS user_job_states_profile_state_idx ON user_job_states (search_profile_id, discovery_state);
+CREATE INDEX IF NOT EXISTS discovery_scans_status_idx ON discovery_scans (status);
+CREATE INDEX IF NOT EXISTS discovery_scans_created_at_idx ON discovery_scans (created_at);
 
 CREATE INDEX IF NOT EXISTS resume_drafts_job_profile_idx ON resume_drafts (job_id, search_profile_id);
 CREATE UNIQUE INDEX IF NOT EXISTS resume_claims_draft_claim_uidx ON resume_claims (resume_draft_id, stable_claim_id);
@@ -720,6 +850,10 @@ CREATE INDEX IF NOT EXISTS applications_status_idx ON applications (status);
 CREATE INDEX IF NOT EXISTS application_events_app_idx ON application_events (application_id);
 CREATE INDEX IF NOT EXISTS cover_letters_job_profile_idx ON cover_letters (job_id, search_profile_id);
 CREATE INDEX IF NOT EXISTS application_answers_job_profile_idx ON application_answers (job_id, search_profile_id);
+CREATE INDEX IF NOT EXISTS ats_evaluations_draft_idx ON ats_evaluations (resume_draft_id, pass_number);
+CREATE INDEX IF NOT EXISTS ats_evaluations_job_idx ON ats_evaluations (job_id);
+CREATE INDEX IF NOT EXISTS application_followups_app_idx ON application_followups (application_id);
+CREATE INDEX IF NOT EXISTS application_followups_due_idx ON application_followups (due_at);
 
 CREATE UNIQUE INDEX IF NOT EXISTS background_tasks_active_idempotency_uidx ON background_tasks (task_type, idempotency_key) WHERE idempotency_key IS NOT NULL AND status IN ('queued', 'running');
 CREATE INDEX IF NOT EXISTS background_tasks_claim_idx ON background_tasks (status, run_after, priority);
@@ -728,6 +862,7 @@ CREATE INDEX IF NOT EXISTS task_events_occurred_at_idx ON task_events (occurred_
 CREATE INDEX IF NOT EXISTS ai_runs_task_id_idx ON ai_runs (task_id);
 CREATE INDEX IF NOT EXISTS ai_runs_created_at_idx ON ai_runs (created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS integration_tokens_provider_uidx ON integration_tokens (provider);
+CREATE INDEX IF NOT EXISTS mcp_tool_runs_tool_created_idx ON mcp_tool_runs (tool_name, created_at);
 
 -- FTS5 virtual table and sync triggers for jobs
 CREATE VIRTUAL TABLE IF NOT EXISTS job_fts USING fts5(
@@ -758,6 +893,168 @@ CREATE TRIGGER IF NOT EXISTS jobs_fts_au AFTER UPDATE ON jobs BEGIN
 END;
 `;
 
+const V2_ADDITIVE_COLUMN_MIGRATIONS: ReadonlyArray<{
+  table: string;
+  column: string;
+  definition: string;
+}> = [
+  // search_profiles V2 extensions
+  {
+    table: "search_profiles",
+    column: "persona_id",
+    definition: "TEXT REFERENCES career_personas(id) ON DELETE SET NULL",
+  },
+  {
+    table: "search_profiles",
+    column: "allowed_seniorities_json",
+    definition: `TEXT NOT NULL DEFAULT '["sde2","sde3","senior_sde"]'`,
+  },
+  {
+    table: "search_profiles",
+    column: "seniority_hard_filter",
+    definition: "INTEGER NOT NULL DEFAULT 1",
+  },
+  {
+    table: "search_profiles",
+    column: "treat_unspecified_seniority_as",
+    definition: "TEXT NOT NULL DEFAULT 'allow_soft_review'",
+  },
+  {
+    table: "search_profiles",
+    column: "experience_min_years",
+    definition: "REAL",
+  },
+  {
+    table: "search_profiles",
+    column: "experience_max_years",
+    definition: "REAL",
+  },
+  {
+    table: "search_profiles",
+    column: "experience_hard_filter",
+    definition: "INTEGER NOT NULL DEFAULT 0",
+  },
+  // job_sources V2 extensions
+  {
+    table: "job_sources",
+    column: "origin",
+    definition: "TEXT NOT NULL DEFAULT 'manual'",
+  },
+  {
+    table: "job_sources",
+    column: "discovered_via_scan_id",
+    definition: "TEXT",
+  },
+  {
+    table: "job_sources",
+    column: "approval_status",
+    definition: "TEXT NOT NULL DEFAULT 'approved'",
+  },
+  // jobs V2 extensions
+  {
+    table: "jobs",
+    column: "detected_seniority",
+    definition: "TEXT",
+  },
+  {
+    table: "jobs",
+    column: "detected_min_years",
+    definition: "REAL",
+  },
+  {
+    table: "jobs",
+    column: "detected_max_years",
+    definition: "REAL",
+  },
+  {
+    table: "jobs",
+    column: "discovery_scan_id",
+    definition: "TEXT",
+  },
+  // user_job_states V2 extension
+  {
+    table: "user_job_states",
+    column: "mismatch_reason",
+    definition: "TEXT",
+  },
+  // resume_drafts V2 extensions
+  {
+    table: "resume_drafts",
+    column: "persona_id",
+    definition: "TEXT REFERENCES career_personas(id) ON DELETE SET NULL",
+  },
+  {
+    table: "resume_drafts",
+    column: "latest_ats_score",
+    definition: "REAL",
+  },
+  {
+    table: "resume_drafts",
+    column: "ats_status",
+    definition: "TEXT NOT NULL DEFAULT 'pending'",
+  },
+  {
+    table: "resume_drafts",
+    column: "ats_evaluation_id",
+    definition: "TEXT",
+  },
+];
+
+const V2_ADDITIVE_INDEXES_DDL = `
+CREATE INDEX IF NOT EXISTS search_profiles_persona_idx ON search_profiles (persona_id);
+CREATE INDEX IF NOT EXISTS job_sources_approval_idx ON job_sources (approval_status);
+CREATE INDEX IF NOT EXISTS jobs_discovery_scan_idx ON jobs (discovery_scan_id);
+CREATE INDEX IF NOT EXISTS resume_drafts_persona_idx ON resume_drafts (persona_id);
+`;
+
+function getTableColumns(sqlite: SqliteDatabase, table: string): Set<string> {
+  const rows = sqlite
+    .prepare(`PRAGMA table_info(${table})`)
+    .all() as Array<{ name: string }>;
+  return new Set(rows.map((r) => r.name));
+}
+
+/**
+ * Idempotently upgrades existing v1.4 SQLite databases in place with V2 columns,
+ * indexes, and the default Career Persona row without disturbing existing data.
+ */
+export function runAdditiveMigrations(sqlite: SqliteDatabase): void {
+  const nowIso = new Date().toISOString();
+  sqlite.transaction(() => {
+    const columnCache = new Map<string, Set<string>>();
+
+    for (const migration of V2_ADDITIVE_COLUMN_MIGRATIONS) {
+      let cols = columnCache.get(migration.table);
+      if (!cols) {
+        cols = getTableColumns(sqlite, migration.table);
+        columnCache.set(migration.table, cols);
+      }
+      if (!cols.has(migration.column)) {
+        sqlite.exec(
+          `ALTER TABLE ${migration.table} ADD COLUMN ${migration.column} ${migration.definition}`
+        );
+        cols.add(migration.column);
+      }
+    }
+
+    sqlite.exec(V2_ADDITIVE_INDEXES_DDL);
+
+    const personaCountRow = sqlite
+      .prepare(`SELECT COUNT(*) AS count FROM career_personas`)
+      .get() as { count: number };
+    if (personaCountRow.count === 0) {
+      sqlite
+        .prepare(
+          `INSERT INTO career_personas (
+            id, slug, name, is_default, preferred_section_order_json,
+            default_template_settings_json, enabled, created_at, updated_at
+          ) VALUES ('default', 'default', 'Default Profile', 1, '[]', '{}', 1, ?, ?)`
+        )
+        .run(nowIso, nowIso);
+    }
+  })();
+}
+
 function applyConnectionPragmas(sqlite: SqliteDatabase, isMemory: boolean): void {
   sqlite.pragma("foreign_keys = ON");
   if (!isMemory) {
@@ -768,10 +1065,11 @@ function applyConnectionPragmas(sqlite: SqliteDatabase, isMemory: boolean): void
 
 /**
  * Idempotently creates all tables, unique/query indexes, FTS5 table + triggers,
- * and the default system_maintenance singleton row.
+ * additive V2 migrations, and default singleton/seed rows.
  */
 export function ensureDatabaseInitialized(sqlite: SqliteDatabase): void {
   sqlite.exec(SCHEMA_DDL);
+  runAdditiveMigrations(sqlite);
   const nowIso = new Date().toISOString();
   sqlite
     .prepare(

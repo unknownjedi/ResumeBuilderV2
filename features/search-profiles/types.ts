@@ -10,6 +10,59 @@ export type ProfileWorkplaceType = (typeof PROFILE_WORKPLACE_TYPES)[number];
 export const SALARY_PERIOD_OPTIONS = ["year", "month", "hour"] as const;
 export type SalaryPeriodOption = (typeof SALARY_PERIOD_OPTIONS)[number];
 
+export const CANONICAL_SENIORITIES = [
+  "intern",
+  "entry_sde1",
+  "sde2",
+  "sde3",
+  "senior_sde",
+  "staff",
+  "principal",
+  "lead_architect",
+  "manager_plus",
+] as const;
+export type CanonicalSeniority = (typeof CANONICAL_SENIORITIES)[number];
+
+export const CANONICAL_SENIORITY_LABELS: Record<CanonicalSeniority, string> = {
+  intern: "Intern",
+  entry_sde1: "Entry / SDE-1",
+  sde2: "SDE2",
+  sde3: "SDE3",
+  senior_sde: "Senior SDE",
+  staff: "Staff",
+  principal: "Principal",
+  lead_architect: "Lead / Architect",
+  manager_plus: "Manager+",
+};
+
+export const DEFAULT_ALLOWED_SENIORITIES: CanonicalSeniority[] = [
+  "sde2",
+  "sde3",
+  "senior_sde",
+];
+
+export const TREAT_UNSPECIFIED_SENIORITY_OPTIONS = [
+  "allow_soft_review",
+  "exclude",
+] as const;
+export type TreatUnspecifiedSeniorityAs =
+  (typeof TREAT_UNSPECIFIED_SENIORITY_OPTIONS)[number];
+
+export const DEFAULT_SEARCH_PROFILE_LOCATIONS: string[] = ["India", "Remote"];
+export const DEFAULT_SEARCH_PROFILE_WORKPLACE_TYPES: ProfileWorkplaceType[] = [
+  "remote",
+  "hybrid",
+  "onsite",
+];
+
+export interface SearchProfilePersonaOption {
+  id: string;
+  name: string;
+  slug: string;
+  isDefault: boolean;
+  targetRoleFocus: string | null;
+}
+
 export interface SearchProfileSkill {
   id: string;
   searchProfileId: string;
@@ -65,11 +118,18 @@ export interface SearchProfileRecord {
   name: string;
   enabled: boolean;
   isDefault?: boolean;
+  personaId: string | null;
   targetTitles: string[];
   titleAliases: string[];
   targetSeniority: string[];
+  allowedSeniorities: CanonicalSeniority[];
+  seniorityHardFilter: boolean;
+  treatUnspecifiedSeniorityAs: TreatUnspecifiedSeniorityAs;
   minYearsExperience: number | null;
   maxYearsExperience: number | null;
+  experienceMinYears: number | null;
+  experienceMaxYears: number | null;
+  experienceHardFilter: boolean;
   locations: string[];
   excludedLocations: string[];
   remoteEligibleCountries: string[];
@@ -100,11 +160,18 @@ export interface SearchProfileRecord {
 export interface SearchProfileFormInput {
   name: string;
   enabled: boolean;
+  personaId: string | null;
   targetTitles: string[];
   titleAliases: string[];
   targetSeniority: string[];
+  allowedSeniorities: CanonicalSeniority[];
+  seniorityHardFilter: boolean;
+  treatUnspecifiedSeniorityAs: TreatUnspecifiedSeniorityAs;
   minYearsExperience: number | null;
   maxYearsExperience: number | null;
+  experienceMinYears: number | null;
+  experienceMaxYears: number | null;
+  experienceHardFilter: boolean;
   locations: string[];
   excludedLocations: string[];
   remoteEligibleCountries: string[];
@@ -161,7 +228,7 @@ export const DEFAULT_HARD_FILTERS: SearchProfileHardFilters = {
   locationsHard: false,
   remoteCountriesHard: false,
   employmentTypesHard: false,
-  seniorityHard: false,
+  seniorityHard: true,
   yearsExperienceHard: false,
   compensationHard: false,
   excludeMissingSalary: false,
@@ -188,15 +255,22 @@ export function createEmptyProfileFormInput(name = ""): SearchProfileFormInput {
   return {
     name,
     enabled: true,
+    personaId: null,
     targetTitles: [],
     titleAliases: [],
     targetSeniority: [],
+    allowedSeniorities: [...DEFAULT_ALLOWED_SENIORITIES],
+    seniorityHardFilter: true,
+    treatUnspecifiedSeniorityAs: "allow_soft_review",
     minYearsExperience: null,
     maxYearsExperience: null,
-    locations: [],
+    experienceMinYears: null,
+    experienceMaxYears: null,
+    experienceHardFilter: false,
+    locations: [...DEFAULT_SEARCH_PROFILE_LOCATIONS],
     excludedLocations: [],
     remoteEligibleCountries: [],
-    workplaceTypes: [],
+    workplaceTypes: [...DEFAULT_SEARCH_PROFILE_WORKPLACE_TYPES],
     employmentTypes: [],
     relocationAllowed: null,
     maxJobAgeDays: null,
@@ -468,11 +542,57 @@ export function normalizeSearchProfile(raw: unknown): SearchProfileRecord | null
     pickString(rec, ["compensationCurrency"]) ??
     (hardRaw ? pickString(hardRaw, ["compensationCurrency", "salaryCurrency"]) : null);
 
+  const rawAllowedSeniorities = toStringArray(
+    rec.allowedSeniorities ??
+      rec.allowedSenioritiesJson ??
+      rec.allowed_seniorities_json
+  ).filter((s): s is CanonicalSeniority =>
+    (CANONICAL_SENIORITIES as readonly string[]).includes(s)
+  );
+  const allowedSeniorities =
+    rawAllowedSeniorities.length > 0
+      ? rawAllowedSeniorities
+      : [...DEFAULT_ALLOWED_SENIORITIES];
+
+  const hardFilters = normalizeHardFilters(
+    rec.hardFilters ?? rec.hardFiltersJson ?? rec.hard_filters_json
+  );
+  const seniorityHardFilter =
+    pickBoolean(rec, ["seniorityHardFilter", "seniority_hard_filter"]) ??
+    hardFilters.seniorityHard ??
+    true;
+  const experienceHardFilter =
+    pickBoolean(rec, ["experienceHardFilter", "experience_hard_filter"]) ??
+    hardFilters.yearsExperienceHard ??
+    false;
+  const rawUnspecifiedPolicy = pickString(rec, [
+    "treatUnspecifiedSeniorityAs",
+    "treat_unspecified_seniority_as",
+  ]);
+  const treatUnspecifiedSeniorityAs: TreatUnspecifiedSeniorityAs =
+    rawUnspecifiedPolicy === "exclude" ? "exclude" : "allow_soft_review";
+
+  const minYearsExperience = pickNumber(rec, [
+    "minYearsExperience",
+    "min_years_experience",
+  ]);
+  const maxYearsExperience = pickNumber(rec, [
+    "maxYearsExperience",
+    "max_years_experience",
+  ]);
+  const experienceMinYears =
+    pickNumber(rec, ["experienceMinYears", "experience_min_years"]) ??
+    minYearsExperience;
+  const experienceMaxYears =
+    pickNumber(rec, ["experienceMaxYears", "experience_max_years"]) ??
+    maxYearsExperience;
+
   return {
     id,
     name,
     enabled: pickBoolean(rec, ["enabled"]) ?? true,
     isDefault: pickBoolean(rec, ["isDefault", "is_default"]) ?? undefined,
+    personaId: pickString(rec, ["personaId", "persona_id"]),
     targetTitles: toStringArray(
       rec.targetTitles ?? rec.targetTitlesJson ?? rec.target_titles_json
     ),
@@ -484,14 +604,14 @@ export function normalizeSearchProfile(raw: unknown): SearchProfileRecord | null
         rec.targetSeniorityJson ??
         rec.target_seniority_json
     ),
-    minYearsExperience: pickNumber(rec, [
-      "minYearsExperience",
-      "min_years_experience",
-    ]),
-    maxYearsExperience: pickNumber(rec, [
-      "maxYearsExperience",
-      "max_years_experience",
-    ]),
+    allowedSeniorities,
+    seniorityHardFilter,
+    treatUnspecifiedSeniorityAs,
+    minYearsExperience,
+    maxYearsExperience,
+    experienceMinYears,
+    experienceMaxYears,
+    experienceHardFilter,
     locations: toStringArray(
       rec.locations ?? rec.locationsJson ?? rec.locations_json
     ),
@@ -546,9 +666,11 @@ export function normalizeSearchProfile(raw: unknown): SearchProfileRecord | null
     failClosedOnUnknown:
       pickBoolean(rec, ["failClosedOnUnknown", "fail_closed_on_unknown"]) ??
       false,
-    hardFilters: normalizeHardFilters(
-      rec.hardFilters ?? rec.hardFiltersJson ?? rec.hard_filters_json
-    ),
+    hardFilters: {
+      ...hardFilters,
+      seniorityHard: seniorityHardFilter,
+      yearsExperienceHard: experienceHardFilter,
+    },
     rankingWeights: normalizeRankingWeights(
       rec.rankingWeights ?? rec.rankingWeightsJson ?? rec.ranking_weights_json
     ),

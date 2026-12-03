@@ -6,17 +6,23 @@ import { motion, useReducedMotion } from "motion/react";
 import {
   ArrowRight,
   ArrowUpRight,
+  Bell,
+  CalendarPlus,
+  Check,
   CheckCircle2,
   Clock,
   ExternalLink,
+  FileArchive,
   FileText,
   Lock,
   RefreshCw,
   ShieldCheck,
+  X,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
+import { Input } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
@@ -34,15 +40,21 @@ import {
   isSafeExternalHttpUrl,
 } from "@/features/job-discovery/types";
 import {
+  createApplicationFollowup,
+  exportApplicationPacket,
+  getApplication,
+  listApplicationFollowups,
   listApplications,
   transitionApplicationStatus,
   updateApplication,
+  updateApplicationFollowup,
 } from "./api";
 import { ConfirmAppliedDialog } from "./confirm-applied-dialog";
 import { CoverLetterAnswersPanel } from "./cover-letter-answers-panel";
 import {
   APPLICATION_STATUSES,
   APPLICATION_STATUS_META,
+  type ApplicationFollowupRecord,
   type ApplicationRecord,
   type ApplicationStatus,
 } from "./types";
@@ -73,12 +85,30 @@ export function ApplicationsWorkbench({
   const [savingMeta, setSavingMeta] = React.useState(false);
   const [transitioningStatus, setTransitioningStatus] = React.useState(false);
   const [confirmAppliedOpen, setConfirmAppliedOpen] = React.useState(false);
+  const [exportingPacket, setExportingPacket] = React.useState(false);
+
+  const [followupsState, setFollowupsState] = React.useState<{
+    appId: string;
+    items: ApplicationFollowupRecord[];
+  }>({ appId: "", items: [] });
+  const [detailRefreshNonce, setDetailRefreshNonce] = React.useState(0);
+  const [creatingFollowup, setCreatingFollowup] = React.useState(false);
+  const [updatingFollowupId, setUpdatingFollowupId] = React.useState<
+    string | null
+  >(null);
+  const [followupDate, setFollowupDate] = React.useState<string>(() => {
+    const d = new Date(Date.now() + 7 * 86_400_000);
+    return d.toISOString().slice(0, 10);
+  });
+  const [followupType, setFollowupType] = React.useState<string>("check_in");
+  const [followupNote, setFollowupNote] = React.useState<string>("");
 
   const loadApplications = React.useCallback(async () => {
     try {
       const list = await listApplications();
       setError(null);
       setApplications(list);
+      setDetailRefreshNonce((n) => n + 1);
       setSelectedId((prev) => {
         if (prev && list.some((a) => a.id === prev)) return prev;
         if (
@@ -279,6 +309,172 @@ export function ApplicationsWorkbench({
   const safeApplyUrl = selectedApplication
     ? isSafeExternalHttpUrl(selectedApplication.originalApplyUrl)
     : null;
+
+  const selectedApplicationId = selectedApplication?.id ?? null;
+
+  React.useEffect(() => {
+    if (!selectedApplicationId) return;
+    let active = true;
+    void getApplication(selectedApplicationId)
+      .then((detail) => {
+        if (!active) return;
+        setApplications((prev) =>
+          prev.map((a) => (a.id === detail.id ? detail : a))
+        );
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [detailRefreshNonce, selectedApplicationId]);
+
+  React.useEffect(() => {
+    if (!selectedApplicationId) return;
+    let active = true;
+    void listApplicationFollowups(selectedApplicationId)
+      .then((items) => {
+        if (!active) return;
+        setFollowupsState({ appId: selectedApplicationId, items });
+      })
+      .catch(() => {
+        if (!active) return;
+        setFollowupsState({ appId: selectedApplicationId, items: [] });
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedApplicationId]);
+
+  const followupsLoading = Boolean(
+    selectedApplicationId && followupsState.appId !== selectedApplicationId
+  );
+  const followups = React.useMemo(
+    () =>
+      selectedApplicationId && followupsState.appId === selectedApplicationId
+        ? followupsState.items
+        : [],
+    [followupsState, selectedApplicationId]
+  );
+
+  const handleExportPacket = async () => {
+    if (!selectedApplication) return;
+    setExportingPacket(true);
+    try {
+      const { blob, filename } = await exportApplicationPacket(
+        selectedApplication.id,
+        {
+          resumeVersionId: selectedApplication.resumeVersionId ?? undefined,
+          coverLetterId: selectedApplication.coverLetter?.id ?? undefined,
+        }
+      );
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast({
+        title: "Application packet exported",
+        description: `Downloaded ${filename}`,
+        tone: "accent",
+      });
+    } catch (err) {
+      toast({
+        title: "Could not export application packet",
+        description: err instanceof Error ? err.message : "Export failed.",
+        tone: "danger",
+      });
+    } finally {
+      setExportingPacket(false);
+    }
+  };
+
+  const handleScheduleFollowup = async (daysFromNow?: number) => {
+    if (!selectedApplication) return;
+    setCreatingFollowup(true);
+    try {
+      let dueIso: string;
+      if (typeof daysFromNow === "number") {
+        dueIso = new Date(Date.now() + daysFromNow * 86_400_000).toISOString();
+      } else {
+        if (!followupDate.trim()) {
+          throw new Error("Select a valid follow-up date first.");
+        }
+        const parsed = new Date(`${followupDate}T09:00:00.000Z`);
+        if (Number.isNaN(parsed.getTime())) {
+          throw new Error("Invalid follow-up date.");
+        }
+        dueIso = parsed.toISOString();
+      }
+      const created = await createApplicationFollowup(selectedApplication.id, {
+        dueAt: dueIso,
+        reminderType: followupType,
+        note: followupNote.trim() || null,
+      });
+      setFollowupsState((prev) => ({
+        appId: selectedApplication.id,
+        items:
+          prev.appId === selectedApplication.id
+            ? [created, ...prev.items]
+            : [created],
+      }));
+      setFollowupNote("");
+      toast({
+        title: "Follow-up reminder scheduled",
+        tone: "accent",
+      });
+    } catch (err) {
+      toast({
+        title: "Could not schedule follow-up",
+        description: err instanceof Error ? err.message : "Request failed.",
+        tone: "danger",
+      });
+    } finally {
+      setCreatingFollowup(false);
+    }
+  };
+
+  const handleUpdateFollowupState = async (
+    followupId: string,
+    action: "complete" | "dismiss"
+  ) => {
+    if (!selectedApplication) return;
+    setUpdatingFollowupId(followupId);
+    const nowIso = new Date().toISOString();
+    try {
+      const updated = await updateApplicationFollowup(selectedApplication.id, {
+        followupId,
+        status: action === "complete" ? "completed" : "dismissed",
+        ...(action === "complete"
+          ? { completedAt: nowIso }
+          : { dismissedAt: nowIso }),
+      });
+      setFollowupsState((prev) => ({
+        appId: selectedApplication.id,
+        items:
+          prev.appId === selectedApplication.id
+            ? prev.items.map((item) => (item.id === followupId ? updated : item))
+            : [updated],
+      }));
+      toast({
+        title:
+          action === "complete"
+            ? "Follow-up marked complete"
+            : "Follow-up dismissed",
+        tone: "accent",
+      });
+    } catch (err) {
+      toast({
+        title: "Could not update follow-up",
+        description: err instanceof Error ? err.message : "Request failed.",
+        tone: "danger",
+      });
+    } finally {
+      setUpdatingFollowupId(null);
+    }
+  };
 
   return (
     <div className="space-y-5 pb-10">
@@ -543,6 +739,15 @@ export function ApplicationsWorkbench({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        loading={exportingPacket}
+                        onClick={() => void handleExportPacket()}
+                      >
+                        <FileArchive className="h-3.5 w-3.5 text-[#416653]" aria-hidden="true" />
+                        <span>Export Packet (.zip)</span>
+                      </Button>
                       <Link
                         href={`/jobs/${encodeURIComponent(selectedApplication.jobId)}`}
                         className="inline-flex h-8 items-center gap-1 rounded-[4px] border border-[var(--control-border)] bg-[var(--surface)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-muted)]"
@@ -747,6 +952,8 @@ export function ApplicationsWorkbench({
                   jobId={selectedApplication.jobId}
                   searchProfileId={selectedApplication.searchProfileId}
                   applicationId={selectedApplication.id}
+                  companyName={selectedApplication.companyName}
+                  roleTitle={selectedApplication.jobTitle}
                   coverLetter={selectedApplication.coverLetter}
                   answers={selectedApplication.answers}
                   onCoverLetterUpdated={(nextLetter) =>
@@ -762,6 +969,169 @@ export function ApplicationsWorkbench({
                     })
                   }
                 />
+
+                {/* Follow-Up Cadence Reminders */}
+                <section className="space-y-3 rounded-[8px] border border-[#DAD9D2] bg-[#FBFAF7] p-4">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <div className="flex items-center gap-1.5">
+                        <Bell className="h-4 w-4 text-[#416653]" aria-hidden="true" />
+                        <h4 className="text-[14px] font-semibold text-[#22231F]">
+                          Follow-Up Cadence
+                        </h4>
+                      </div>
+                      <p className="mt-0.5 text-[12px] text-[#55584F]">
+                        Schedule post-submission check-ins and track active reminders.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-7 px-2 text-[11px]"
+                        loading={creatingFollowup}
+                        onClick={() => void handleScheduleFollowup(3)}
+                      >
+                        <CalendarPlus className="h-3 w-3" aria-hidden="true" />
+                        <span>+3 days</span>
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-7 px-2 text-[11px]"
+                        loading={creatingFollowup}
+                        onClick={() => void handleScheduleFollowup(7)}
+                      >
+                        <CalendarPlus className="h-3 w-3" aria-hidden="true" />
+                        <span>+7 days</span>
+                      </Button>
+                    </div>
+                  </div>
+
+                  <div className="grid gap-2 rounded-[6px] border border-[#DAD9D2] bg-[#F5F4F0] p-2.5 sm:grid-cols-[140px_140px_minmax(0,1fr)_auto]">
+                    <Input
+                      type="date"
+                      value={followupDate}
+                      onChange={(e) => setFollowupDate(e.target.value)}
+                      aria-label="Follow-up due date"
+                      className="h-8 bg-white font-mono text-[12px]"
+                    />
+                    <Select value={followupType} onValueChange={setFollowupType}>
+                      <SelectTrigger className="h-8 bg-white text-[12px]">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="check_in">Recruiter check-in</SelectItem>
+                        <SelectItem value="thank_you">Thank-you note</SelectItem>
+                        <SelectItem value="status_ping">Status ping</SelectItem>
+                      </SelectContent>
+                    </Select>
+                    <Input
+                      value={followupNote}
+                      onChange={(e) => setFollowupNote(e.target.value)}
+                      placeholder="Optional note (e.g., Ping hiring manager on LinkedIn)..."
+                      className="h-8 bg-white text-[12px]"
+                    />
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={!followupDate.trim()}
+                      loading={creatingFollowup}
+                      onClick={() => void handleScheduleFollowup()}
+                    >
+                      Schedule
+                    </Button>
+                  </div>
+
+                  {followupsLoading ? (
+                    <Skeleton className="h-12 w-full rounded-[6px]" />
+                  ) : followups.length === 0 ? (
+                    <p className="text-[12px] text-[#55584F]">
+                      No follow-up reminders scheduled for this application yet.
+                    </p>
+                  ) : (
+                    <div className="space-y-2">
+                      {followups.map((item) => {
+                        const isDone = Boolean(item.completedAt);
+                        const isDismissed = Boolean(item.dismissedAt);
+                        const isClosed = isDone || isDismissed;
+                        const isUpdating = updatingFollowupId === item.id;
+                        return (
+                          <div
+                            key={item.id}
+                            className={cn(
+                              "flex flex-wrap items-center justify-between gap-2 rounded-[6px] border px-3 py-2 text-[12px]",
+                              isClosed
+                                ? "border-[#DAD9D2] bg-[#F5F4F0] opacity-70"
+                                : "border-[#DAD9D2] bg-white"
+                            )}
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <Badge
+                                  tone={
+                                    isDone
+                                      ? "accent"
+                                      : isDismissed
+                                        ? "neutral"
+                                        : "warning"
+                                  }
+                                >
+                                  {isDone
+                                    ? "Completed"
+                                    : isDismissed
+                                      ? "Dismissed"
+                                      : item.reminderType.replaceAll("_", " ")}
+                                </Badge>
+                                <span className="font-mono text-[11px] tabular-nums text-[#22231F]">
+                                  Due {formatShortDate(item.dueAt)}
+                                </span>
+                              </div>
+                              {item.note ? (
+                                <p className="text-[#55584F]">{item.note}</p>
+                              ) : null}
+                            </div>
+
+                            {!isClosed ? (
+                              <div className="flex items-center gap-1.5">
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  className="h-7 px-2 text-[11px]"
+                                  loading={isUpdating}
+                                  onClick={() =>
+                                    void handleUpdateFollowupState(
+                                      item.id,
+                                      "complete"
+                                    )
+                                  }
+                                >
+                                  <Check className="h-3 w-3" aria-hidden="true" />
+                                  <span>Done</span>
+                                </Button>
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  className="h-7 px-2 text-[11px]"
+                                  disabled={isUpdating}
+                                  onClick={() =>
+                                    void handleUpdateFollowupState(
+                                      item.id,
+                                      "dismiss"
+                                    )
+                                  }
+                                >
+                                  <X className="h-3 w-3" aria-hidden="true" />
+                                  <span>Dismiss</span>
+                                </Button>
+                              </div>
+                            ) : null}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
 
                 {/* Status Event Timeline */}
                 <section className="space-y-2.5 border-t border-[var(--border)] pt-4">

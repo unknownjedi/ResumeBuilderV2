@@ -17,6 +17,7 @@ export const dynamic = "force-dynamic";
 const TailorResumeBodySchema = z
   .object({
     searchProfileId: z.string().trim().min(1).max(128).nullable().optional(),
+    personaId: z.string().trim().min(1).max(128).nullable().optional(),
     mode: MaterialModeSchema.optional(),
     regenerate: z.boolean().optional().default(false),
     templateSettings: z.record(z.string(), z.unknown()).optional(),
@@ -48,13 +49,14 @@ export async function POST(
         payload: {
           jobId: canonicalJob.id,
           searchProfileId: input.searchProfileId ?? undefined,
+          personaId: input.personaId ?? undefined,
           mode: input.mode ?? "auto_or_ai",
           regenerate: input.regenerate,
           materialType: "resume",
         },
         idempotencyKey: input.regenerate
           ? null
-          : `resume.generate:${canonicalJob.id}:${input.searchProfileId ?? "default"}`,
+          : `resume.generate:${canonicalJob.id}:${input.searchProfileId ?? "default"}:${input.personaId ?? "default"}`,
         resourceType: "resume",
         resourceId: null,
       });
@@ -73,6 +75,7 @@ export async function POST(
     const draft = await createOrTailorResumeDraft({
       jobId: id,
       searchProfileId: input.searchProfileId,
+      personaId: input.personaId,
       mode: input.mode,
       regenerate: input.regenerate,
       templateSettings: input.templateSettings as Record<string, never> | undefined,

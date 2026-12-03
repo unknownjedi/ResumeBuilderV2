@@ -22,7 +22,9 @@ import * as schema from "../../server/db/schema/index";
 import {
   jobSources,
   sourceRuns,
+  WORKPLACE_TYPES,
   type SourceHealthState,
+  type WorkplaceType,
 } from "../../server/db/schema/jobs";
 import type { TaskResourceType } from "../../server/db/schema/system";
 import { PdfBrowserMissingError } from "../../server/documents/resume-renderer";
@@ -61,7 +63,12 @@ import {
   getSettings,
 } from "../../server/services/settings";
 import {
+  DiscoveryServiceError,
+  runActiveJobDiscoveryScan,
+} from "../../server/services/discovery";
+import {
   buildSourceConfigFromRow,
+  computeSourceFailureTransition,
   sanitizeSourceErrorText,
   testSource,
 } from "../../server/services/sources";
@@ -155,12 +162,14 @@ interface JobMatchPayload {
 interface ResumeGeneratePayload {
   jobId?: string;
   searchProfileId?: string;
+  personaId?: string;
   applicationId?: string;
   mode?: string;
   regenerate?: boolean;
   materialType?: "resume" | "cover_letter" | "application_answers";
   tone?: string;
   length?: "short" | "medium" | "long" | "detailed";
+  storyFactIds?: string[];
   prompts?: Array<{ promptKey: string; promptText: string }>;
   promptKeys?: string[];
   customPrompt?: string;
@@ -554,6 +563,13 @@ export async function handleSourceFetch(
     if (isNotModified) {
       ctx.sqlite
         .transaction(() => {
+          const latestSource =
+            db
+              .select({ enabled: jobSources.enabled })
+              .from(jobSources)
+              .where(eq(jobSources.id, sourceId))
+              .get() ?? sourceRow;
+
           db.update(sourceRuns)
             .set({
               completedAt,
@@ -571,7 +587,7 @@ export async function handleSourceFetch(
             .set({
               lastSuccessAt: completedAt,
               consecutiveFailures: 0,
-              healthState: sourceRow.enabled ? "healthy" : "paused",
+              healthState: latestSource.enabled ? "healthy" : "paused",
               lastErrorCode: null,
               lastErrorDetail: null,
               lastEtag: latestEtag,
@@ -678,14 +694,25 @@ export async function handleSourceFetch(
     }
 
     const runOutcome = allPagesCompleteSnapshot ? "succeeded" : "partial";
-    const nextHealthState: SourceHealthState = !sourceRow.enabled
-      ? "paused"
-      : allPagesCompleteSnapshot
-        ? "healthy"
-        : "degraded";
 
     ctx.sqlite
       .transaction(() => {
+        const latestSource =
+          db
+            .select({
+              enabled: jobSources.enabled,
+              lastSuccessfulFullScanAt: jobSources.lastSuccessfulFullScanAt,
+            })
+            .from(jobSources)
+            .where(eq(jobSources.id, sourceId))
+            .get() ?? sourceRow;
+
+        const nextHealthState: SourceHealthState = !latestSource.enabled
+          ? "paused"
+          : allPagesCompleteSnapshot
+            ? "healthy"
+            : "degraded";
+
         db.update(sourceRuns)
           .set({
             completedAt,
@@ -704,7 +731,7 @@ export async function handleSourceFetch(
             lastSuccessAt: completedAt,
             lastSuccessfulFullScanAt: allPagesCompleteSnapshot
               ? completedAt
-              : sourceRow.lastSuccessfulFullScanAt,
+              : latestSource.lastSuccessfulFullScanAt,
             consecutiveFailures: 0,
             healthState: nextHealthState,
             lastErrorCode: null,
@@ -812,15 +839,29 @@ export async function handleSourceFetch(
     }
 
     const classified = classifySourceFetchError(err);
-    const nextFailures = sourceRow.consecutiveFailures + 1;
-    const nextHealth: SourceHealthState = !sourceRow.enabled
-      ? "paused"
-      : !classified.retryable || nextFailures >= 3
-        ? "failing"
-        : "degraded";
+    const settings = getSettings(db);
+    let nextFailures = 0;
 
     ctx.sqlite
       .transaction(() => {
+        const latestSource =
+          db
+            .select({
+              enabled: jobSources.enabled,
+              consecutiveFailures: jobSources.consecutiveFailures,
+            })
+            .from(jobSources)
+            .where(eq(jobSources.id, sourceId))
+            .get() ?? sourceRow;
+
+        nextFailures = latestSource.consecutiveFailures + 1;
+        const transition = computeSourceFailureTransition(
+          Boolean(latestSource.enabled),
+          nextFailures,
+          settings.discovery.autoDisableAfterFailures,
+          classified.retryable
+        );
+
         db.update(sourceRuns)
           .set({
             completedAt: failedAt,
@@ -835,8 +876,9 @@ export async function handleSourceFetch(
 
         db.update(jobSources)
           .set({
+            enabled: transition.enabled,
             consecutiveFailures: nextFailures,
-            healthState: nextHealth,
+            healthState: transition.healthState,
             lastErrorCode: classified.errorCode,
             lastErrorDetail: classified.errorMessage,
             updatedAt: failedAt,
@@ -1288,6 +1330,11 @@ export async function handleResumeGenerate(
 
   try {
     if (materialType === "cover_letter") {
+      const storyFactIds = Array.isArray(payload?.storyFactIds)
+        ? payload.storyFactIds.filter(
+            (id): id is string => typeof id === "string" && id.trim().length > 0
+          )
+        : undefined;
       const detail = await generateAndSaveCoverLetter({
         jobId,
         searchProfileId,
@@ -1295,6 +1342,7 @@ export async function handleResumeGenerate(
         mode,
         tone: payload?.tone,
         length: payload?.length,
+        storyFactIds,
         regenerate: Boolean(payload?.regenerate),
         taskId: ctx.task.id,
         db,
@@ -1328,9 +1376,14 @@ export async function handleResumeGenerate(
         answerIds: res.items.map((a) => a.id),
       };
     } else {
+      const personaId =
+        typeof payload?.personaId === "string" && payload.personaId.trim().length > 0
+          ? payload.personaId.trim()
+          : undefined;
       const detail = await createOrTailorResumeDraft({
         jobId,
         searchProfileId,
+        personaId,
         mode,
         regenerate: Boolean(payload?.regenerate),
         taskId: ctx.task.id,
@@ -1600,6 +1653,104 @@ export async function handleBackupCreate(
   };
 }
 
+interface DiscoveryScanTaskPayload {
+  scanId?: string;
+  searchProfileId?: string;
+  personaId?: string;
+  regionFilter?: string;
+  workplaceTypes?: unknown[];
+  queries?: unknown[];
+}
+
+/**
+ * Executes an active job discovery scan across public non-login aggregators,
+ * promotes discovered company career portals, and emits live SSE progress.
+ */
+export async function handleDiscoveryScan(
+  ctx: TaskHandlerContext
+): Promise<TaskHandlerResult> {
+  const payload =
+    parseJsonPayload<DiscoveryScanTaskPayload>(ctx.task.payloadJson) ?? {};
+
+  if (ctx.isCancelled()) {
+    throw new TaskCancelledError();
+  }
+
+  const db = drizzle(ctx.sqlite, { schema });
+  const workplaceTypes = Array.isArray(payload.workplaceTypes)
+    ? payload.workplaceTypes.filter((w): w is WorkplaceType =>
+        typeof w === "string" && (WORKPLACE_TYPES as readonly string[]).includes(w)
+      )
+    : undefined;
+  const queries = Array.isArray(payload.queries)
+    ? payload.queries.filter(
+        (q): q is string => typeof q === "string" && q.trim().length > 0
+      )
+    : undefined;
+
+  let result;
+  try {
+    result = await runActiveJobDiscoveryScan({
+      scanId: typeof payload.scanId === "string" ? payload.scanId : undefined,
+      taskId: ctx.task.id,
+      searchProfileId:
+        typeof payload.searchProfileId === "string"
+          ? payload.searchProfileId
+          : undefined,
+      personaId:
+        typeof payload.personaId === "string" ? payload.personaId : undefined,
+      regionFilter:
+        typeof payload.regionFilter === "string"
+          ? payload.regionFilter
+          : undefined,
+      workplaceTypes:
+        workplaceTypes && workplaceTypes.length > 0 ? workplaceTypes : undefined,
+      queries: queries && queries.length > 0 ? queries : undefined,
+      isCancelled: ctx.isCancelled,
+      onProgress: ({ stage, percent }) => {
+        ctx.reportProgress({
+          stage,
+          percent,
+          resourceType: "discovery",
+          resourceId:
+            typeof payload.scanId === "string" ? payload.scanId : null,
+        });
+      },
+      db,
+      sqlite: ctx.sqlite,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.message === "SCAN_CANCELLED") {
+      throw new TaskCancelledError();
+    }
+    if (err instanceof DiscoveryServiceError) {
+      throw new NonRetryableTaskError(err.code, err.message);
+    }
+    throw err;
+  }
+
+  const completedAt = new Date().toISOString();
+  emitResourceUpdatedSync(
+    ctx.sqlite,
+    ctx.task,
+    "discovery",
+    result.scan.id,
+    completedAt
+  );
+  if (result.summary.promotedSourceIds.length > 0) {
+    emitResourceUpdatedSync(ctx.sqlite, ctx.task, "source", null, completedAt);
+  }
+  if (result.summary.touchedJobIds.length > 0) {
+    emitResourceUpdatedSync(ctx.sqlite, ctx.task, "job", null, completedAt);
+  }
+
+  return {
+    resourceType: "discovery",
+    resourceId: result.scan.id,
+    resultSummary: result.summary,
+  };
+}
+
 /**
  * Builds the task handler registry for Slice 1–6 and future custom handlers.
  */
@@ -1610,6 +1761,7 @@ export function createTaskHandlerRegistry(
   registry.set("system.ping", handleSystemPing);
   registry.set("source.validate", handleSourceValidate);
   registry.set("source.fetch", handleSourceFetch);
+  registry.set("discovery.scan", handleDiscoveryScan);
   registry.set("job.normalize", handleJobNormalize);
   registry.set("job.deduplicate", handleJobDeduplicate);
   registry.set("job.analyze", handleJobAnalyze);

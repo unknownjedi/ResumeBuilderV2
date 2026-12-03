@@ -11,6 +11,7 @@ import {
   BookmarkCheck,
   CheckCircle2,
   Circle,
+  Radar,
   RefreshCw,
   SlidersHorizontal,
   XCircle,
@@ -37,10 +38,16 @@ import {
   formatWorkplaceLabel,
   isSafeExternalHttpUrl,
 } from "@/features/job-discovery/types";
-import { analyzeTopCandidates, getOverview } from "./api";
+import {
+  analyzeTopCandidates,
+  getDiscoveryScanStatus,
+  getOverview,
+  startDiscoveryScan,
+} from "./api";
 import {
   getOverviewSalaryDisplay,
   type NeedsAttentionItem,
+  type OverviewDiscoveryScanSummary,
   type OverviewPayload,
   type OverviewRecommendationItem,
 } from "./types";
@@ -202,6 +209,13 @@ export function OverviewWorkbench() {
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
   const [analyzingBatch, setAnalyzingBatch] = React.useState(false);
+  const [scanningNow, setScanningNow] = React.useState(false);
+  const [activeScan, setActiveScan] =
+    React.useState<OverviewDiscoveryScanSummary | null>(null);
+  const [scanProgress, setScanProgress] = React.useState<{
+    stage: string | null;
+    percent: number | null;
+  } | null>(null);
   const [pendingStateIds, setPendingStateIds] = React.useState<
     Record<string, boolean>
   >({});
@@ -254,6 +268,47 @@ export function OverviewWorkbench() {
       }
       const ev = msg.event;
       if (
+        String(ev.resourceType ?? "") === "discovery" ||
+        ev.taskType === "discovery.scan"
+      ) {
+        if (ev.eventType === "task.progress" || ev.eventType === "task.started") {
+          setScanningNow(true);
+          setScanProgress({
+            stage: ev.progressStage ?? "scanning",
+            percent: ev.progressPercent ?? null,
+          });
+          if (ev.resourceId) {
+            void getDiscoveryScanStatus(ev.resourceId).then((s) => {
+              if (s) setActiveScan(s);
+            });
+          }
+        } else if (
+          ev.eventType === "task.succeeded" ||
+          ev.eventType === "resource.updated"
+        ) {
+          setScanningNow(false);
+          setScanProgress(null);
+          if (ev.resourceId) {
+            void getDiscoveryScanStatus(ev.resourceId).then((s) => {
+              if (s) setActiveScan(s);
+            });
+          }
+          void fetchOverview(true);
+        } else if (
+          ev.eventType === "task.failed" ||
+          ev.eventType === "task.cancelled"
+        ) {
+          setScanningNow(false);
+          setScanProgress(null);
+          if (ev.resourceId) {
+            void getDiscoveryScanStatus(ev.resourceId).then((s) => {
+              if (s) setActiveScan(s);
+            });
+          }
+          void fetchOverview(true);
+        }
+      }
+      if (
         ev.resourceType === "job" ||
         ev.resourceType === "source" ||
         ev.resourceType === "resume" ||
@@ -278,6 +333,35 @@ export function OverviewWorkbench() {
       }
     });
   }, [fetchOverview, subscribe]);
+
+  const handleScanNow = async () => {
+    setScanningNow(true);
+    setScanProgress({ stage: "queued", percent: 5 });
+    try {
+      const res = await startDiscoveryScan({
+        searchProfileId: activeProfileId ?? overview?.activeProfileId,
+      });
+      if (res.scan) {
+        setActiveScan(res.scan);
+      }
+      toast({
+        title: res.deduplicated
+          ? "Discovery scan already running"
+          : "Discovery scan started",
+        description:
+          "Scanning safe public job feeds and resolving company career portals.",
+        tone: "accent",
+      });
+    } catch (err) {
+      setScanningNow(false);
+      setScanProgress(null);
+      toast({
+        title: "Could not start discovery scan",
+        description: err instanceof Error ? err.message : "Request failed.",
+        tone: "danger",
+      });
+    }
+  };
 
   const handleAnalyzeTopCandidates = async () => {
     if (!overview) return;
@@ -457,8 +541,83 @@ export function OverviewWorkbench() {
                 : "Manual"}
             </span>
           </div>
+
+          <Button
+            variant="primary"
+            size="sm"
+            loading={
+              scanningNow ||
+              overview?.scanStatus.latestDiscoveryScan?.status === "queued" ||
+              overview?.scanStatus.latestDiscoveryScan?.status === "running"
+            }
+            onClick={() => void handleScanNow()}
+          >
+            <Radar className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Scan Now</span>
+          </Button>
         </div>
       </div>
+
+      {/* Active or latest discovery scan status bar */}
+      {(() => {
+        const displayScan =
+          activeScan ?? overview?.scanStatus.latestDiscoveryScan ?? null;
+        const isRunning =
+          scanningNow ||
+          displayScan?.status === "queued" ||
+          displayScan?.status === "running";
+        if (!displayScan && !isRunning) return null;
+
+        return (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-[8px] border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-[12px]"
+          >
+            <div className="flex flex-wrap items-center gap-2.5">
+              <Badge tone={isRunning ? "accent" : displayScan?.status === "failed" ? "danger" : "neutral"}>
+                {isRunning
+                  ? "Scanning"
+                  : displayScan?.status === "succeeded"
+                    ? "Latest scan"
+                    : displayScan?.status ?? "Scan"}
+              </Badge>
+              {isRunning ? (
+                <span className="text-[var(--text-primary)]">
+                  {scanProgress?.stage
+                    ? `Stage: ${scanProgress.stage.replace(/_/g, " ")}`
+                    : "Discovering roles and resolving original company career portals..."}
+                  {typeof scanProgress?.percent === "number"
+                    ? ` (${scanProgress.percent}%)`
+                    : ""}
+                </span>
+              ) : displayScan?.status === "succeeded" ? (
+                <span className="text-[var(--text-secondary)]">
+                  Found{" "}
+                  <span className="font-data font-medium text-[var(--text-primary)]">
+                    {displayScan.jobsDiscoveredCount}
+                  </span>{" "}
+                  new job{displayScan.jobsDiscoveredCount === 1 ? "" : "s"} ·{" "}
+                  <span className="font-data font-medium text-[var(--text-primary)]">
+                    {displayScan.sourcesPromotedCount}
+                  </span>{" "}
+                  career portal{displayScan.sourcesPromotedCount === 1 ? "" : "s"} promoted (24h cadence)
+                </span>
+              ) : displayScan?.errorMessage ? (
+                <span className="text-[var(--danger)]">
+                  {displayScan.errorMessage}
+                </span>
+              ) : null}
+            </div>
+            <Link
+              href="/settings?tab=sources"
+              className="font-medium text-[var(--accent)] hover:underline"
+            >
+              View promoted sources
+            </Link>
+          </div>
+        );
+      })()}
 
       {/* Main Actionable Grid */}
       <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]">
@@ -857,6 +1016,14 @@ export function OverviewWorkbench() {
                     {overview.scanStatus.failingSourcesCount}
                   </dd>
                 </div>
+                {overview.scanStatus.pendingApprovalSourcesCount > 0 ? (
+                  <div className="flex items-center justify-between">
+                    <dt>Pending approval</dt>
+                    <dd className="font-data font-semibold text-[var(--warning)]">
+                      {overview.scanStatus.pendingApprovalSourcesCount}
+                    </dd>
+                  </div>
+                ) : null}
               </dl>
             </div>
           ) : null}

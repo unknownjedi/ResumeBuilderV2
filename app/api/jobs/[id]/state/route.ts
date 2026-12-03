@@ -31,6 +31,7 @@ export async function POST(
         jobId: id,
         searchProfileId: input.searchProfileId,
         state: input.state,
+        mismatchReason: input.mismatchReason,
         notes: input.notes,
       },
       getDb()

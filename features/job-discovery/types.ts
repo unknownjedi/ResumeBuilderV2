@@ -9,7 +9,11 @@ export type SalaryProvenance =
   | "user_supplied"
   | "unknown";
 
-export type UserJobDiscoveryState = "saved" | "dismissed" | "hidden";
+export type UserJobDiscoveryState =
+  | "saved"
+  | "dismissed"
+  | "hidden"
+  | "rejected_fit";
 
 export type JobUserStateFilter = "active" | "saved" | "dismissed" | "all";
 
@@ -353,7 +357,12 @@ function isSalaryPeriod(val: string | null): val is SalaryPeriod {
 }
 
 function isUserState(val: string | null): val is UserJobDiscoveryState {
-  return val === "saved" || val === "dismissed" || val === "hidden";
+  return (
+    val === "saved" ||
+    val === "dismissed" ||
+    val === "hidden" ||
+    val === "rejected_fit"
+  );
 }
 
 function parseJsonField(raw: unknown): unknown {

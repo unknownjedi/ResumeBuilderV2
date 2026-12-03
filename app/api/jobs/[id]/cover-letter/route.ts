@@ -40,6 +40,7 @@ export async function POST(
           mode: input.mode ?? "auto_or_ai",
           tone: input.tone ?? undefined,
           length: input.length,
+          storyFactIds: input.storyFactIds,
           regenerate: Boolean(input.regenerate),
           materialType: "cover_letter",
         },
@@ -65,6 +66,7 @@ export async function POST(
       mode: input.mode,
       tone: input.tone,
       length: input.length,
+      storyFactIds: input.storyFactIds,
       regenerate: input.regenerate,
       db,
     });

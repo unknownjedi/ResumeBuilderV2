@@ -13,8 +13,11 @@ export interface AppPaths {
   backups: string;
   logs: string;
   secrets: string;
+  mcpTokenFile: string;
   playwrightBrowsers: string;
+  modelsRuntime: string;
   tmp: string;
+  previewCache: string;
 }
 
 const isPosix = process.platform !== "win32";
@@ -70,8 +73,11 @@ export function ensureAppDirectories(baseDir?: string): AppPaths {
     backups: path.join(base, "backups"),
     logs: path.join(base, "logs"),
     secrets: path.join(base, "secrets"),
+    mcpTokenFile: path.join(base, "secrets", "mcp.token"),
     playwrightBrowsers: path.join(base, "runtime", "playwright-browsers"),
+    modelsRuntime: path.join(base, "runtime", "models"),
     tmp: path.join(base, "tmp"),
+    previewCache: path.join(base, "tmp", "preview-cache"),
   };
 
   ensurePrivateDirectory(paths.base);
@@ -87,7 +93,9 @@ export function ensureAppDirectories(baseDir?: string): AppPaths {
   ensurePrivateDirectory(paths.secrets);
   ensurePrivateDirectory(path.join(base, "runtime"));
   ensurePrivateDirectory(paths.playwrightBrowsers);
+  ensurePrivateDirectory(paths.modelsRuntime);
   ensurePrivateDirectory(paths.tmp);
+  ensurePrivateDirectory(paths.previewCache);
 
   return paths;
 }

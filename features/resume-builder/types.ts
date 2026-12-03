@@ -176,6 +176,96 @@ export interface ResumeVersionRecord {
   exports: DocumentExportRecord[];
 }
 
+export const RESUME_ATS_STATUSES = [
+  "pending",
+  "threshold_met",
+  "below_threshold",
+  "mismatch",
+] as const;
+export type ResumeAtsStatus = (typeof RESUME_ATS_STATUSES)[number];
+
+export interface AtsMismatchDiagnosis {
+  primaryReason: string;
+  plainLanguageSummary: string;
+  unmatchedRequiredKeywords: string[];
+  unverifiedMasterHints: string[];
+  recommendation: string;
+}
+
+export interface AtsEvaluationRecord {
+  id: string;
+  passNumber: number;
+  compositeScore: number;
+  thresholdTarget: number;
+  status: "threshold_met" | "below_threshold" | "mismatch";
+  parseIntegrityScore: number;
+  lexicalBm25Score: number;
+  semanticSeniorityScore: number;
+  preferredSkillsScore: number;
+  engineeringQualityScore: number;
+  hiringAgentScore120: number | null;
+  matchedKeywords: string[];
+  missingRequired: string[];
+  missingPreferred: string[];
+  parseWarnings: string[];
+  mismatchDiagnosis: AtsMismatchDiagnosis | null;
+  createdAt: string | null;
+}
+
+export interface PersonaSummary {
+  id: string;
+  slug: string;
+  name: string;
+  isDefault: boolean;
+  customHeadline: string | null;
+  customSummary: string | null;
+  targetRoleFocus: string | null;
+  enabled: boolean;
+}
+
+export interface BulletVariantItem {
+  id: string;
+  parentType: "experience" | "project" | "achievement";
+  parentId: string;
+  variantLabel: string;
+  text: string;
+  focusTags: string[];
+  verificationStatus: string;
+}
+
+export type AiUpdateScope =
+  | "whole_resume"
+  | "summary_only"
+  | "selected_entry"
+  | "address_gaps";
+
+export interface AiUpdateDiffItem {
+  sectionTitle: string;
+  entryHeading: string | null;
+  claimId: string | null;
+  oldText: string;
+  newText: string;
+  evidenceRefs: ResumeEvidenceRef[];
+}
+
+export interface AiUpdateProposalResult {
+  proposedContent: StructuredResumeContent;
+  diffItems: AiUpdateDiffItem[];
+  currentAtsScore: number | null;
+  projectedAtsScore: number | null;
+  projectedEvaluation: AtsEvaluationRecord | null;
+  factualityPassed: boolean;
+  rejectionReason: string | null;
+}
+
+export interface RefineResumeResult {
+  draft: ResumeDraftDetail;
+  evaluations: AtsEvaluationRecord[];
+  latestEvaluation: AtsEvaluationRecord | null;
+  improved: boolean;
+  passesRun: number;
+}
+
 export interface ResumeDraftSummary {
   id: string;
   jobId: string;
@@ -183,7 +273,11 @@ export interface ResumeDraftSummary {
   companyName: string;
   searchProfileId: string;
   searchProfileName: string | null;
+  personaId: string | null;
   state: ResumeDraftState;
+  latestAtsScore: number | null;
+  atsStatus: ResumeAtsStatus;
+  atsEvaluationId: string | null;
   claimCount: number;
   verifiedClaimCount: number;
   versionCount: number;
@@ -205,6 +299,8 @@ export interface ResumeDraftDetail extends ResumeDraftSummary {
   claims: ResumeClaimRecord[];
   versions: ResumeVersionRecord[];
   exports: DocumentExportRecord[];
+  atsEvaluations: AtsEvaluationRecord[];
+  latestEvaluation: AtsEvaluationRecord | null;
   jobSnapshot: {
     title?: string;
     companyName?: string;
@@ -703,6 +799,174 @@ export function normalizeResumeVersion(raw: unknown): ResumeVersionRecord | null
   };
 }
 
+function asStringArray(value: unknown): string[] {
+  if (typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed)
+        ? parsed.filter((item): item is string => typeof item === "string")
+        : [];
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === "string");
+}
+
+export function normalizeMismatchDiagnosis(
+  raw: unknown
+): AtsMismatchDiagnosis | null {
+  let obj = asRecord(raw);
+  if (!obj && typeof raw === "string") {
+    try {
+      obj = asRecord(JSON.parse(raw));
+    } catch {
+      obj = null;
+    }
+  }
+  if (!obj) return null;
+  const primaryReason = asString(obj.primaryReason);
+  const plainLanguageSummary = asString(obj.plainLanguageSummary);
+  if (!primaryReason && !plainLanguageSummary) return null;
+  return {
+    primaryReason: primaryReason || "ATS threshold not yet met",
+    plainLanguageSummary:
+      plainLanguageSummary || "Review missing keywords and evidence coverage.",
+    unmatchedRequiredKeywords: asStringArray(obj.unmatchedRequiredKeywords),
+    unverifiedMasterHints: asStringArray(obj.unverifiedMasterHints),
+    recommendation: asString(obj.recommendation),
+  };
+}
+
+export function normalizeAtsEvaluation(raw: unknown): AtsEvaluationRecord | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const id = asString(obj.id);
+  const compositeScore = asNumber(obj.compositeScore, Number.NaN);
+  if (!id && !Number.isFinite(compositeScore)) return null;
+
+  const statusRaw = asString(obj.status, "below_threshold");
+  const status: AtsEvaluationRecord["status"] =
+    statusRaw === "threshold_met" ||
+    statusRaw === "below_threshold" ||
+    statusRaw === "mismatch"
+      ? statusRaw
+      : "below_threshold";
+
+  return {
+    id: id || `eval-${asNumber(obj.passNumber, 0)}`,
+    passNumber: asNumber(obj.passNumber, 0),
+    compositeScore: Number.isFinite(compositeScore) ? compositeScore : 0,
+    thresholdTarget: asNumber(obj.thresholdTarget, 78),
+    status,
+    parseIntegrityScore: asNumber(obj.parseIntegrityScore, 0),
+    lexicalBm25Score: asNumber(obj.lexicalBm25Score, 0),
+    semanticSeniorityScore: asNumber(obj.semanticSeniorityScore, 0),
+    preferredSkillsScore: asNumber(obj.preferredSkillsScore, 0),
+    engineeringQualityScore: asNumber(obj.engineeringQualityScore, 0),
+    hiringAgentScore120:
+      typeof obj.hiringAgentScore120 === "number" &&
+      Number.isFinite(obj.hiringAgentScore120)
+        ? obj.hiringAgentScore120
+        : null,
+    matchedKeywords: asStringArray(
+      obj.matchedKeywords ?? obj.matchedKeywordsJson
+    ),
+    missingRequired: asStringArray(
+      obj.missingRequired ?? obj.missingRequiredJson
+    ),
+    missingPreferred: asStringArray(
+      obj.missingPreferred ?? obj.missingPreferredJson
+    ),
+    parseWarnings: asStringArray(obj.parseWarnings ?? obj.parseWarningsJson),
+    mismatchDiagnosis: normalizeMismatchDiagnosis(
+      obj.mismatchDiagnosis ?? obj.diagnosis ?? obj.mismatchDiagnosisJson
+    ),
+    createdAt: asNullableString(obj.createdAt),
+  };
+}
+
+export function normalizePersonaSummary(raw: unknown): PersonaSummary | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const id = asString(obj.id);
+  const name = asString(obj.name);
+  if (!id || !name) return null;
+  return {
+    id,
+    slug: asString(obj.slug, id),
+    name,
+    isDefault: asBoolean(obj.isDefault, false),
+    customHeadline: asNullableString(obj.customHeadline),
+    customSummary: asNullableString(obj.customSummary),
+    targetRoleFocus: asNullableString(obj.targetRoleFocus),
+    enabled: asBoolean(obj.enabled, true),
+  };
+}
+
+export function normalizeBulletVariantItem(
+  raw: unknown
+): BulletVariantItem | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const id = asString(obj.id);
+  const text = asString(obj.text);
+  if (!id || !text) return null;
+  const parentTypeRaw = asString(obj.parentType, "experience");
+  const parentType: BulletVariantItem["parentType"] =
+    parentTypeRaw === "project" || parentTypeRaw === "achievement"
+      ? parentTypeRaw
+      : "experience";
+  return {
+    id,
+    parentType,
+    parentId: asString(obj.parentId),
+    variantLabel: asString(obj.variantLabel, "Variant"),
+    text,
+    focusTags: asStringArray(obj.focusTags ?? obj.focusTagsJson),
+    verificationStatus: asString(obj.verificationStatus, "needs_review"),
+  };
+}
+
+export function normalizeAiUpdateProposal(
+  raw: unknown
+): AiUpdateProposalResult | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const proposedContent = normalizeStructuredContent(obj.proposedContent);
+  const diffRaw = Array.isArray(obj.diffItems) ? obj.diffItems : [];
+  const diffItems: AiUpdateDiffItem[] = diffRaw
+    .map((item): AiUpdateDiffItem | null => {
+      const rec = asRecord(item);
+      if (!rec) return null;
+      const refsRaw = Array.isArray(rec.evidenceRefs) ? rec.evidenceRefs : [];
+      return {
+        sectionTitle: asString(rec.sectionTitle, "Resume"),
+        entryHeading: asNullableString(rec.entryHeading),
+        claimId: asNullableString(rec.claimId),
+        oldText: asString(rec.oldText),
+        newText: asString(rec.newText),
+        evidenceRefs: refsRaw
+          .map(normalizeEvidenceRef)
+          .filter((r): r is ResumeEvidenceRef => r !== null),
+      };
+    })
+    .filter((item): item is AiUpdateDiffItem => item !== null);
+
+  return {
+    proposedContent,
+    diffItems,
+    currentAtsScore:
+      typeof obj.currentAtsScore === "number" ? obj.currentAtsScore : null,
+    projectedAtsScore:
+      typeof obj.projectedAtsScore === "number" ? obj.projectedAtsScore : null,
+    projectedEvaluation: normalizeAtsEvaluation(obj.projectedEvaluation),
+    factualityPassed: asBoolean(obj.factualityPassed, true),
+    rejectionReason: asNullableString(obj.rejectionReason),
+  };
+}
+
 export function normalizeResumeDraftSummary(raw: unknown): ResumeDraftSummary | null {
   const obj = asRecord(raw);
   if (!obj) return null;
@@ -718,6 +982,13 @@ export function normalizeResumeDraftSummary(raw: unknown): ResumeDraftSummary | 
     }
   }
 
+  const atsStatusRaw = asString(obj.atsStatus, "pending");
+  const atsStatus: ResumeAtsStatus = (
+    RESUME_ATS_STATUSES as readonly string[]
+  ).includes(atsStatusRaw)
+    ? (atsStatusRaw as ResumeAtsStatus)
+    : "pending";
+
   return {
     id,
     jobId: asString(obj.jobId),
@@ -728,7 +999,15 @@ export function normalizeResumeDraftSummary(raw: unknown): ResumeDraftSummary | 
     ),
     searchProfileId: asString(obj.searchProfileId),
     searchProfileName: asNullableString(obj.searchProfileName),
+    personaId: asNullableString(obj.personaId),
     state: asString(obj.state, "draft") as ResumeDraftState,
+    latestAtsScore:
+      typeof obj.latestAtsScore === "number" &&
+      Number.isFinite(obj.latestAtsScore)
+        ? obj.latestAtsScore
+        : null,
+    atsStatus,
+    atsEvaluationId: asNullableString(obj.atsEvaluationId),
     claimCount: asNumber(obj.claimCount, 0),
     verifiedClaimCount: asNumber(obj.verifiedClaimCount, 0),
     versionCount: asNumber(obj.versionCount, 0),
@@ -823,8 +1102,26 @@ export function normalizeResumeDraftDetail(raw: unknown): ResumeDraftDetail | nu
     }
   }
 
+  const atsEvaluationsRaw = Array.isArray(obj.atsEvaluations)
+    ? obj.atsEvaluations
+    : Array.isArray(obj.evaluations)
+      ? obj.evaluations
+      : [];
+  const atsEvaluations = atsEvaluationsRaw
+    .map(normalizeAtsEvaluation)
+    .filter((e): e is AtsEvaluationRecord => e !== null);
+  const latestEvaluation =
+    normalizeAtsEvaluation(obj.latestEvaluation) ??
+    (atsEvaluations.length > 0 ? atsEvaluations[atsEvaluations.length - 1] : null);
+
   return {
     ...summary,
+    latestAtsScore: summary.latestAtsScore ?? latestEvaluation?.compositeScore ?? null,
+    atsStatus:
+      summary.atsStatus !== "pending"
+        ? summary.atsStatus
+        : latestEvaluation?.status ?? "pending",
+    atsEvaluationId: summary.atsEvaluationId ?? latestEvaluation?.id ?? null,
     claimCount:
       claims.length > 0 ? claims.length : summary.claimCount || allBulletsCount,
     verifiedClaimCount:
@@ -846,6 +1143,8 @@ export function normalizeResumeDraftDetail(raw: unknown): ResumeDraftDetail | nu
     claims,
     versions,
     exports: exportsList,
+    atsEvaluations,
+    latestEvaluation,
     jobSnapshot: jobSnap,
   };
 }
@@ -857,6 +1156,38 @@ function escapeHtml(value: string): string {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function renderHighlightedHtml(
+  rawText: string,
+  highlightKeywords?: string[]
+): string {
+  const escaped = escapeHtml(rawText);
+  if (!highlightKeywords || highlightKeywords.length === 0) {
+    return escaped;
+  }
+  const cleanTerms = Array.from(
+    new Set(
+      highlightKeywords
+        .map((t) => t.trim())
+        .filter((t) => t.length >= 2)
+        .sort((a, b) => b.length - a.length)
+    )
+  ).slice(0, 40);
+  if (cleanTerms.length === 0) return escaped;
+
+  const pattern = new RegExp(
+    `\\b(${cleanTerms.map((t) => escapeRegExp(escapeHtml(t))).join("|")})\\b`,
+    "gi"
+  );
+  return escaped.replace(
+    pattern,
+    '<mark style="background:#E9F0EC;color:#22231F;padding:0 2px;border-radius:2px;border-bottom:1px solid #416653;">$1</mark>'
+  );
 }
 
 export function isResumeSectionVisible(
@@ -937,8 +1268,10 @@ export function estimateResumePages(
  */
 export function buildClientResumePreviewHtml(
   content: StructuredResumeContent,
-  settings: ResumeTemplateSettings
+  settings: ResumeTemplateSettings,
+  options?: { highlightKeywords?: string[] }
 ): string {
+  const highlightKeywords = options?.highlightKeywords;
   const marginMm =
     settings.marginPreset === "compact"
       ? "12mm 14mm"
@@ -965,7 +1298,7 @@ export function buildClientResumePreviewHtml(
       if (sec.type === "summary" && sec.summaryText?.trim()) {
         return `<section class="section">
           <h2>${escapeHtml(sec.title || "Summary")}</h2>
-          <p class="body-text">${escapeHtml(sec.summaryText.trim())}</p>
+          <p class="body-text">${renderHighlightedHtml(sec.summaryText.trim(), highlightKeywords)}</p>
         </section>`;
       }
 
@@ -974,12 +1307,13 @@ export function buildClientResumePreviewHtml(
           ? `<div class="skills-list">${sec.skillGroups
               .map(
                 (sg) =>
-                  `<div class="skill-row"><strong>${escapeHtml(sg.label)}:</strong> ${escapeHtml(
+                  `<div class="skill-row"><strong>${escapeHtml(sg.label)}:</strong> ${renderHighlightedHtml(
                     sg.items
                       .map((i) =>
                         i.proficiency ? `${i.name} (${i.proficiency})` : i.name
                       )
-                      .join(", ")
+                      .join(", "),
+                    highlightKeywords
                   )}</div>`
               )
               .join("")}</div>`
@@ -991,7 +1325,10 @@ export function buildClientResumePreviewHtml(
             ent.bullets.length > 0
               ? `<ul>${ent.bullets
                   .filter((b) => b.text.trim().length > 0)
-                  .map((b) => `<li>${escapeHtml(b.text.trim())}</li>`)
+                  .map(
+                    (b) =>
+                      `<li>${renderHighlightedHtml(b.text.trim(), highlightKeywords)}</li>`
+                  )
                   .join("")}</ul>`
               : "";
 
@@ -1011,7 +1348,7 @@ export function buildClientResumePreviewHtml(
 
       const textFallback =
         !entriesHtml && !skillGroupsHtml && sec.summaryText?.trim()
-          ? `<p class="body-text">${escapeHtml(sec.summaryText.trim())}</p>`
+          ? `<p class="body-text">${renderHighlightedHtml(sec.summaryText.trim(), highlightKeywords)}</p>`
           : "";
 
       if (!entriesHtml && !skillGroupsHtml && !textFallback) return "";

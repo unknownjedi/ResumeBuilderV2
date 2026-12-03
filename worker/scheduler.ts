@@ -68,7 +68,8 @@ export function runSchedulerTick(
     .prepare(
       `SELECT id, source_type, refresh_interval_minutes, last_attempt_at
        FROM job_sources
-       WHERE enabled = 1`
+       WHERE enabled = 1
+         AND approval_status = 'approved'`
     )
     .all() as SchedulableSourceRow[];
 

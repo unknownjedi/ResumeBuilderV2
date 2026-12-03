@@ -280,8 +280,9 @@ function pruneOldBackups(
 
 /**
  * Creates an atomic local `.tar.gz` backup archive using SQLite's online
- * backup API plus private documents/exports. Never includes `secrets/`, `logs/`,
- * or `runtime/`.
+ * backup API plus private documents/exports. Never includes `secrets/`
+ * (including `secrets/mcp.token`), `logs/`, `tmp/` (including `tmp/preview-cache/`),
+ * or `runtime/` (including `runtime/playwright-browsers/` and `runtime/models/`).
  */
 export async function createBackupArchive(options?: {
   sqlite?: SqliteDatabase;
@@ -1041,12 +1042,22 @@ export async function restoreFromBackupArchive(options: {
   } finally {
     if (maintenanceEntered) {
       try {
-        const recoverSqlite = usingSingleton ? getSqlite() : activeSqlite;
-        if (recoverSqlite.open) {
-          finishMaintenance({
-            sqlite: recoverSqlite,
-            reason: "restore_aborted",
-          });
+        const recoverSqlite = usingSingleton
+          ? getSqlite()
+          : activeSqlite.open
+            ? activeSqlite
+            : createSqliteConnection(paths.databaseFile);
+        try {
+          if (recoverSqlite.open) {
+            finishMaintenance({
+              sqlite: recoverSqlite,
+              reason: "restore_aborted",
+            });
+          }
+        } finally {
+          if (!usingSingleton && recoverSqlite !== activeSqlite && recoverSqlite.open) {
+            recoverSqlite.close();
+          }
         }
       } catch {
         // Best-effort cleanup
@@ -1066,8 +1077,8 @@ export async function restoreFromBackupArchive(options: {
 /**
  * Deletes all local SQLite data, uploaded documents, and generated exports after
  * requiring exact confirmation text `"DELETE ALL LOCAL DATA"`. Never touches
- * `runtime/playwright-browsers` or `backups/` (saving an optional `pre_reset`
- * archive first).
+ * `runtime/playwright-browsers`, `runtime/models`, or `backups/` (saving an
+ * optional `pre_reset` archive first).
  */
 export async function resetAllLocalData(options: {
   confirmationText: string;
@@ -1147,12 +1158,22 @@ export async function resetAllLocalData(options: {
   } finally {
     if (maintenanceEntered) {
       try {
-        const recoverSqlite = usingSingleton ? getSqlite() : activeSqlite;
-        if (recoverSqlite.open) {
-          finishMaintenance({
-            sqlite: recoverSqlite,
-            reason: "reset_aborted",
-          });
+        const recoverSqlite = usingSingleton
+          ? getSqlite()
+          : activeSqlite.open
+            ? activeSqlite
+            : createSqliteConnection(paths.databaseFile);
+        try {
+          if (recoverSqlite.open) {
+            finishMaintenance({
+              sqlite: recoverSqlite,
+              reason: "reset_aborted",
+            });
+          }
+        } finally {
+          if (!usingSingleton && recoverSqlite !== activeSqlite && recoverSqlite.open) {
+            recoverSqlite.close();
+          }
         }
       } catch {
         // Best-effort cleanup

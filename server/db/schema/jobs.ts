@@ -7,7 +7,7 @@ import {
   text,
   uniqueIndex,
 } from "drizzle-orm/sqlite-core";
-import { evidenceLinks } from "./career";
+import { careerPersonas, evidenceLinks } from "./career";
 
 export const SKILL_PREFERENCES = ["must_have", "preferred", "excluded"] as const;
 export type SkillPreference = (typeof SKILL_PREFERENCES)[number];
@@ -102,34 +102,76 @@ export const USER_JOB_DISCOVERY_STATES = [
   "saved",
   "dismissed",
   "hidden",
+  "rejected_fit",
 ] as const;
 export type UserJobDiscoveryState = (typeof USER_JOB_DISCOVERY_STATES)[number];
 
-export const searchProfiles = sqliteTable("search_profiles", {
-  id: text("id").primaryKey(),
-  name: text("name").notNull(),
-  targetTitlesJson: text("target_titles_json").notNull().default("[]"),
-  targetSeniorityJson: text("target_seniority_json").notNull().default("[]"),
-  minYearsExperience: integer("min_years_experience"),
-  maxYearsExperience: integer("max_years_experience"),
-  locationsJson: text("locations_json").notNull().default("[]"),
-  remoteEligibleCountriesJson: text("remote_eligible_countries_json")
-    .notNull()
-    .default("[]"),
-  workplaceTypesJson: text("workplace_types_json").notNull().default("[]"),
-  employmentTypesJson: text("employment_types_json").notNull().default("[]"),
-  relocationAllowed: integer("relocation_allowed", { mode: "boolean" }),
-  maxJobAgeDays: integer("max_job_age_days"),
-  hardFiltersJson: text("hard_filters_json").notNull().default("{}"),
-  rankingWeightsJson: text("ranking_weights_json").notNull().default("{}"),
-  resumePreferencesJson: text("resume_preferences_json").notNull().default("{}"),
-  failClosedOnUnknown: integer("fail_closed_on_unknown", { mode: "boolean" })
-    .notNull()
-    .default(false),
-  enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
-  createdAt: text("created_at").notNull(),
-  updatedAt: text("updated_at").notNull(),
-});
+export const JOB_SOURCE_ORIGINS = ["manual", "discovery_scan"] as const;
+export type JobSourceOrigin = (typeof JOB_SOURCE_ORIGINS)[number];
+
+export const JOB_SOURCE_APPROVAL_STATUSES = [
+  "approved",
+  "pending",
+  "rejected",
+] as const;
+export type JobSourceApprovalStatus =
+  (typeof JOB_SOURCE_APPROVAL_STATUSES)[number];
+
+export const DISCOVERY_SCAN_STATUSES = [
+  "queued",
+  "running",
+  "succeeded",
+  "failed",
+  "cancelled",
+] as const;
+export type DiscoveryScanStatus = (typeof DISCOVERY_SCAN_STATUSES)[number];
+
+export const searchProfiles = sqliteTable(
+  "search_profiles",
+  {
+    id: text("id").primaryKey(),
+    name: text("name").notNull(),
+    personaId: text("persona_id").references(() => careerPersonas.id, {
+      onDelete: "set null",
+    }),
+    targetTitlesJson: text("target_titles_json").notNull().default("[]"),
+    targetSeniorityJson: text("target_seniority_json").notNull().default("[]"),
+    allowedSenioritiesJson: text("allowed_seniorities_json")
+      .notNull()
+      .default('["sde2","sde3","senior_sde"]'),
+    seniorityHardFilter: integer("seniority_hard_filter", { mode: "boolean" })
+      .notNull()
+      .default(true),
+    treatUnspecifiedSeniorityAs: text("treat_unspecified_seniority_as")
+      .notNull()
+      .default("allow_soft_review"),
+    minYearsExperience: integer("min_years_experience"),
+    maxYearsExperience: integer("max_years_experience"),
+    experienceMinYears: real("experience_min_years"),
+    experienceMaxYears: real("experience_max_years"),
+    experienceHardFilter: integer("experience_hard_filter", { mode: "boolean" })
+      .notNull()
+      .default(false),
+    locationsJson: text("locations_json").notNull().default("[]"),
+    remoteEligibleCountriesJson: text("remote_eligible_countries_json")
+      .notNull()
+      .default("[]"),
+    workplaceTypesJson: text("workplace_types_json").notNull().default("[]"),
+    employmentTypesJson: text("employment_types_json").notNull().default("[]"),
+    relocationAllowed: integer("relocation_allowed", { mode: "boolean" }),
+    maxJobAgeDays: integer("max_job_age_days"),
+    hardFiltersJson: text("hard_filters_json").notNull().default("{}"),
+    rankingWeightsJson: text("ranking_weights_json").notNull().default("{}"),
+    resumePreferencesJson: text("resume_preferences_json").notNull().default("{}"),
+    failClosedOnUnknown: integer("fail_closed_on_unknown", { mode: "boolean" })
+      .notNull()
+      .default(false),
+    enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (t) => [index("search_profiles_persona_idx").on(t.personaId)]
+);
 
 /**
  * Intentionally has NO foreign key to candidate `skills.id`.
@@ -201,6 +243,15 @@ export const jobSources = sqliteTable(
     lastErrorDetail: text("last_error_detail"),
     lastEtag: text("last_etag"),
     lastModified: text("last_modified"),
+    origin: text("origin", { enum: JOB_SOURCE_ORIGINS })
+      .notNull()
+      .default("manual"),
+    discoveredViaScanId: text("discovered_via_scan_id"),
+    approvalStatus: text("approval_status", {
+      enum: JOB_SOURCE_APPROVAL_STATUSES,
+    })
+      .notNull()
+      .default("approved"),
     createdAt: text("created_at").notNull(),
     updatedAt: text("updated_at").notNull(),
   },
@@ -209,6 +260,7 @@ export const jobSources = sqliteTable(
       .on(t.sourceType, t.sourceIdentifier)
       .where(sql`${t.sourceIdentifier} IS NOT NULL`),
     index("job_sources_enabled_idx").on(t.enabled),
+    index("job_sources_approval_idx").on(t.approvalStatus),
   ]
 );
 
@@ -263,6 +315,10 @@ export const jobs = sqliteTable(
     seniorityLevel: text("seniority_level"),
     seniorityMinYears: real("seniority_min_years"),
     seniorityMaxYears: real("seniority_max_years"),
+    detectedSeniority: text("detected_seniority"),
+    detectedMinYears: real("detected_min_years"),
+    detectedMaxYears: real("detected_max_years"),
+    discoveryScanId: text("discovery_scan_id"),
     salaryMin: real("salary_min"),
     salaryMax: real("salary_max"),
     salaryCurrency: text("salary_currency"),
@@ -299,6 +355,7 @@ export const jobs = sqliteTable(
     index("jobs_primary_source_id_idx").on(t.primarySourceId),
     index("jobs_company_id_idx").on(t.companyId),
     index("jobs_merged_into_idx").on(t.mergedIntoJobId),
+    index("jobs_discovery_scan_idx").on(t.discoveryScanId),
   ]
 );
 
@@ -509,6 +566,7 @@ export const userJobStates = sqliteTable(
     discoveryState: text("discovery_state", {
       enum: USER_JOB_DISCOVERY_STATES,
     }).notNull(),
+    mismatchReason: text("mismatch_reason"),
     notes: text("notes"),
     createdAt: text("created_at").notNull(),
     updatedAt: text("updated_at").notNull(),
@@ -522,5 +580,41 @@ export const userJobStates = sqliteTable(
       t.searchProfileId,
       t.discoveryState
     ),
+  ]
+);
+
+export const discoveryScans = sqliteTable(
+  "discovery_scans",
+  {
+    id: text("id").primaryKey(),
+    taskId: text("task_id"),
+    searchProfileId: text("search_profile_id").references(
+      () => searchProfiles.id,
+      { onDelete: "set null" }
+    ),
+    personaId: text("persona_id").references(() => careerPersonas.id, {
+      onDelete: "set null",
+    }),
+    status: text("status", { enum: DISCOVERY_SCAN_STATUSES })
+      .notNull()
+      .default("queued"),
+    regionFilter: text("region_filter"),
+    queriesRunJson: text("queries_run_json").notNull().default("[]"),
+    jobsDiscoveredCount: integer("jobs_discovered_count").notNull().default(0),
+    sourcesDiscoveredCount: integer("sources_discovered_count")
+      .notNull()
+      .default(0),
+    sourcesPromotedCount: integer("sources_promoted_count")
+      .notNull()
+      .default(0),
+    summaryJson: text("summary_json").notNull().default("{}"),
+    errorMessage: text("error_message"),
+    startedAt: text("started_at"),
+    completedAt: text("completed_at"),
+    createdAt: text("created_at").notNull(),
+  },
+  (t) => [
+    index("discovery_scans_status_idx").on(t.status),
+    index("discovery_scans_created_at_idx").on(t.createdAt),
   ]
 );

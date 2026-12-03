@@ -15,7 +15,14 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/components/ui/cn";
-import { getCareerProfile } from "./api";
+import { useToast } from "@/components/ui/toast";
+import {
+  getCareerProfile,
+  getPersonaDetail,
+  listBulletVariants,
+  listPersonas,
+  putPersonaItems,
+} from "./api";
 import {
   AchievementsSection,
   ContactSectionEditor,
@@ -24,13 +31,26 @@ import {
   ExperiencesSection,
   ProjectsSection,
   SkillsSection,
+  type PersonaCurationContext,
 } from "./entity-editors";
 import { ImportReviewPanel } from "./import-review-panel";
 import {
+  BulletStrengthBanner,
+  BulletVariantModal,
+  RolePersonaBar,
+  type VariantDraftTarget,
+} from "./persona-variants-panel";
+import {
   createEmptyProfileHeader,
   matchesVerificationFilter,
+  type BulletAuditFinding,
+  type BulletStrengthAuditResult,
+  type BulletVariantRecord,
+  type CareerPersonaRecord,
   type CareerProfilePayload,
   type EvidenceLinkRecord,
+  type PersonaDetailRecord,
+  type PersonaItemType,
   type ProfileTabKey,
   type SourceDocumentRecord,
   type VerificationFilter,
@@ -62,9 +82,20 @@ const EMPTY_PAYLOAD: CareerProfilePayload = {
  * verification filtering, and side-by-side resume import review.
  */
 export function CareerProfileWorkbench() {
+  const { toast } = useToast();
   const [data, setData] = React.useState<CareerProfilePayload>(EMPTY_PAYLOAD);
   const [loading, setLoading] = React.useState(true);
   const [loadError, setLoadError] = React.useState<string | null>(null);
+
+  const [personas, setPersonas] = React.useState<CareerPersonaRecord[]>([]);
+  const [activePersonaId, setActivePersonaId] = React.useState<string>("");
+  const [activePersonaDetail, setActivePersonaDetail] =
+    React.useState<PersonaDetailRecord | null>(null);
+  const [variants, setVariants] = React.useState<BulletVariantRecord[]>([]);
+  const [bulletAudit, setBulletAudit] =
+    React.useState<BulletStrengthAuditResult | null>(null);
+  const [variantModalTarget, setVariantModalTarget] =
+    React.useState<VariantDraftTarget | null>(null);
 
   const [activeTab, setActiveTab] = React.useState<ProfileTabKey>("contact");
   const [filter, setFilter] = React.useState<VerificationFilter>("all");
@@ -75,11 +106,49 @@ export function CareerProfileWorkbench() {
   const [inspectExcerpt, setInspectExcerpt] = React.useState<string>("");
   const importSectionRef = React.useRef<HTMLDivElement | null>(null);
 
+  const refreshVariantsAndAudit = React.useCallback(async () => {
+    try {
+      const res = await listBulletVariants();
+      setVariants(res.items);
+      setBulletAudit(res.audit);
+    } catch {
+      // Non-blocking if bullet variants endpoint is temporarily unavailable.
+    }
+  }, []);
+
+  const refreshPersonas = React.useCallback(
+    async (preferId?: string) => {
+      try {
+        const list = await listPersonas();
+        setPersonas(list);
+        const targetId =
+          (preferId && list.some((p) => p.id === preferId) ? preferId : null) ??
+          (activePersonaId && list.some((p) => p.id === activePersonaId)
+            ? activePersonaId
+            : null) ??
+          list.find((p) => p.isDefault)?.id ??
+          list[0]?.id ??
+          "";
+        setActivePersonaId(targetId);
+        if (targetId) {
+          const detail = await getPersonaDetail(targetId);
+          setActivePersonaDetail(detail);
+        } else {
+          setActivePersonaDetail(null);
+        }
+      } catch {
+        // Non-blocking if personas endpoint is temporarily unavailable.
+      }
+    },
+    [activePersonaId]
+  );
+
   const refreshProfile = React.useCallback(async () => {
     try {
       const next = await getCareerProfile();
       setData(next);
       setLoadError(null);
+      await Promise.all([refreshVariantsAndAudit(), refreshPersonas()]);
     } catch (err) {
       setLoadError(
         err instanceof Error
@@ -89,15 +158,25 @@ export function CareerProfileWorkbench() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [refreshPersonas, refreshVariantsAndAudit]);
 
   React.useEffect(() => {
     let cancelled = false;
-    getCareerProfile()
-      .then((next) => {
+    Promise.all([getCareerProfile(), listPersonas(), listBulletVariants()])
+      .then(async ([nextProfile, personaList, variantRes]) => {
         if (cancelled) return;
-        setData(next);
+        setData(nextProfile);
         setLoadError(null);
+        setPersonas(personaList);
+        setVariants(variantRes.items);
+        setBulletAudit(variantRes.audit);
+        const initialId =
+          personaList.find((p) => p.isDefault)?.id ?? personaList[0]?.id ?? "";
+        setActivePersonaId(initialId);
+        if (initialId) {
+          const detail = await getPersonaDetail(initialId);
+          if (!cancelled) setActivePersonaDetail(detail);
+        }
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -117,6 +196,134 @@ export function CareerProfileWorkbench() {
       cancelled = true;
     };
   }, []);
+
+  const handleSelectPersona = React.useCallback(async (personaId: string) => {
+    setActivePersonaId(personaId);
+    try {
+      const detail = await getPersonaDetail(personaId);
+      setActivePersonaDetail(detail);
+    } catch (err) {
+      toast({
+        title: "Failed to load persona details",
+        description: err instanceof Error ? err.message : "Unknown error.",
+        tone: "danger",
+      });
+    }
+  }, [toast]);
+
+  const handleUpdatePersonaItem = React.useCallback(
+    async (
+      itemType: PersonaItemType,
+      itemId: string,
+      patch: { included?: boolean; preferredVariantId?: string | null }
+    ) => {
+      if (!activePersonaId || !activePersonaDetail) return;
+
+      const currentItems = activePersonaDetail.items.map((item) => ({
+        itemType: item.itemType,
+        itemId: item.itemId,
+        included: item.included,
+        preferredVariantId: item.preferredVariantId,
+        sortOrder: item.sortOrder,
+        priorityBoost: item.priorityBoost,
+      }));
+
+      const idx = currentItems.findIndex(
+        (i) => i.itemType === itemType && i.itemId === itemId
+      );
+      if (idx >= 0) {
+        currentItems[idx] = {
+          ...currentItems[idx],
+          ...(patch.included !== undefined ? { included: patch.included } : {}),
+          ...(patch.preferredVariantId !== undefined
+            ? { preferredVariantId: patch.preferredVariantId }
+            : {}),
+        };
+      } else {
+        currentItems.push({
+          itemType,
+          itemId,
+          included: patch.included ?? true,
+          preferredVariantId: patch.preferredVariantId ?? null,
+          sortOrder: currentItems.length,
+          priorityBoost: 0,
+        });
+      }
+
+      try {
+        const updated = await putPersonaItems(activePersonaId, currentItems);
+        setActivePersonaDetail(updated);
+      } catch (err) {
+        toast({
+          title: "Failed to update persona curation",
+          description: err instanceof Error ? err.message : "Unknown error.",
+          tone: "danger",
+        });
+      }
+    },
+    [activePersonaDetail, activePersonaId, toast]
+  );
+
+  const variantsByParent = React.useMemo(() => {
+    const map = new Map<string, BulletVariantRecord[]>();
+    for (const v of variants) {
+      const key = `${v.parentType}:${v.parentId}`;
+      const list = map.get(key) ?? [];
+      list.push(v);
+      map.set(key, list);
+    }
+    return map;
+  }, [variants]);
+
+  const activePersona = React.useMemo(
+    () => personas.find((p) => p.id === activePersonaId) ?? null,
+    [activePersonaId, personas]
+  );
+
+  const personaContext = React.useMemo<PersonaCurationContext>(
+    () => ({
+      activePersona,
+      activePersonaDetail,
+      variantsByParent,
+      onUpdatePersonaItem: handleUpdatePersonaItem,
+      onVariantsChanged: async () => {
+        await refreshVariantsAndAudit();
+        if (activePersonaId) {
+          const detail = await getPersonaDetail(activePersonaId);
+          setActivePersonaDetail(detail);
+        }
+      },
+    }),
+    [
+      activePersona,
+      activePersonaDetail,
+      activePersonaId,
+      handleUpdatePersonaItem,
+      refreshVariantsAndAudit,
+      variantsByParent,
+    ]
+  );
+
+  const handleQuickAddVariantFromAudit = React.useCallback(
+    (finding: BulletAuditFinding) => {
+      const labelPrefix = activePersona?.name ?? finding.suggestedFocus;
+      setVariantModalTarget({
+        parentType: finding.parentType,
+        parentId: finding.parentId,
+        parentLabel: finding.parentLabel,
+        initialText: finding.bulletText,
+        suggestedLabel: `${labelPrefix} — ${finding.suggestedFocus}`.slice(0, 120),
+        focusTags: activePersona?.targetRoleFocus
+          ? activePersona.targetRoleFocus
+              .split(",")
+              .map((t) => t.trim())
+              .filter(Boolean)
+              .slice(0, 3)
+          : [],
+      });
+    },
+    [activePersona]
+  );
 
   const documentsById = React.useMemo(
     () => new Map<string, SourceDocumentRecord>(data.sourceDocuments.map((d) => [d.id, d])),
@@ -351,6 +558,33 @@ export function CareerProfileWorkbench() {
         </div>
       ) : null}
 
+      {/* Role Persona selector/creator & Bullet Strength suggestions */}
+      {!loading ? (
+        <div className="space-y-3">
+          <RolePersonaBar
+            personas={personas}
+            activePersonaId={activePersonaId}
+            activePersonaDetail={activePersonaDetail}
+            profileData={data}
+            variantsByParent={variantsByParent}
+            onSelectPersona={(id) => void handleSelectPersona(id)}
+            onRefreshPersonas={refreshPersonas}
+            onUpdatePersonaItem={handleUpdatePersonaItem}
+          />
+          <BulletStrengthBanner
+            audit={bulletAudit}
+            activePersonaName={activePersona?.name ?? "Default Profile"}
+            onQuickAddVariant={handleQuickAddVariantFromAudit}
+          />
+        </div>
+      ) : null}
+
+      <BulletVariantModal
+        target={variantModalTarget}
+        onClose={() => setVariantModalTarget(null)}
+        onCreated={personaContext.onVariantsChanged}
+      />
+
       {/* Filter & search bar */}
       <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
         <div
@@ -508,6 +742,7 @@ export function CareerProfileWorkbench() {
               evidenceByTarget={evidenceByTarget}
               onRefresh={refreshProfile}
               onInspectInSource={handleInspectInSource}
+              personaContext={personaContext}
             />
           </TabsContent>
 
@@ -520,6 +755,7 @@ export function CareerProfileWorkbench() {
               evidenceByTarget={evidenceByTarget}
               onRefresh={refreshProfile}
               onInspectInSource={handleInspectInSource}
+              personaContext={personaContext}
             />
           </TabsContent>
 
@@ -532,6 +768,7 @@ export function CareerProfileWorkbench() {
               evidenceByTarget={evidenceByTarget}
               onRefresh={refreshProfile}
               onInspectInSource={handleInspectInSource}
+              personaContext={personaContext}
             />
           </TabsContent>
 

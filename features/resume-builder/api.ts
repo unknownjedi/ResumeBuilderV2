@@ -1,12 +1,23 @@
 import type { EvidenceTargetType, VerificationStatus } from "@/features/career-profile/types";
 import {
   asRecord,
+  normalizeAiUpdateProposal,
+  normalizeAtsEvaluation,
+  normalizeBulletVariantItem,
   normalizeDocumentExport,
+  normalizePersonaSummary,
   normalizeResumeDraftDetail,
   normalizeResumeDraftSummary,
   normalizeResumeVersion,
+  type AiUpdateProposalResult,
+  type AiUpdateScope,
+  type AtsEvaluationRecord,
+  type BulletVariantItem,
   type DocumentExportRecord,
   type ExportFormat,
+  type PaperSize,
+  type PersonaSummary,
+  type RefineResumeResult,
   type ResumeDraftDetail,
   type ResumeDraftState,
   type ResumeDraftSummary,
@@ -68,7 +79,12 @@ function buildApiError(data: unknown, status: number, fallback: string): ResumeA
 
 export async function tailorResumeForJob(
   jobId: string,
-  input: { searchProfileId?: string; emphasizeFactIds?: string[] } = {}
+  input: {
+    searchProfileId?: string;
+    personaId?: string;
+    emphasizeFactIds?: string[];
+    regenerate?: boolean;
+  } = {}
 ): Promise<ResumeDraftDetail> {
   const response = await fetch(
     `/api/jobs/${encodeURIComponent(jobId)}/tailor-resume`,
@@ -327,4 +343,271 @@ export async function exportResumeDraft(
     exportRecord?.downloadUrl ??
     null;
   return { exportRecord, version, downloadUrl };
+}
+
+export async function listPersonas(): Promise<PersonaSummary[]> {
+  const response = await fetch("/api/personas", {
+    method: "GET",
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw buildApiError(
+      data,
+      response.status,
+      `Failed to load role personas (HTTP ${response.status}).`
+    );
+  }
+  const root = asRecord(data);
+  const itemsRaw = Array.isArray(root?.items)
+    ? root.items
+    : Array.isArray(data)
+      ? data
+      : [];
+  return itemsRaw
+    .map(normalizePersonaSummary)
+    .filter((p): p is PersonaSummary => p !== null);
+}
+
+export async function listBulletVariants(): Promise<BulletVariantItem[]> {
+  const response = await fetch("/api/profile/bullet-variants", {
+    method: "GET",
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw buildApiError(
+      data,
+      response.status,
+      `Failed to load bullet variants (HTTP ${response.status}).`
+    );
+  }
+  const root = asRecord(data);
+  const itemsRaw = Array.isArray(root?.items)
+    ? root.items
+    : Array.isArray(data)
+      ? data
+      : [];
+  return itemsRaw
+    .map(normalizeBulletVariantItem)
+    .filter((v): v is BulletVariantItem => v !== null);
+}
+
+export async function evaluateResumeAts(
+  draftId: string,
+  body: { includePdfCheck?: boolean } = {}
+): Promise<{
+  evaluation: AtsEvaluationRecord;
+  draft: ResumeDraftDetail | null;
+}> {
+  const response = await fetch(
+    `/api/resumes/${encodeURIComponent(draftId)}/ats-evaluate`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(body),
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw buildApiError(
+      data,
+      response.status,
+      `Failed to evaluate ATS score (HTTP ${response.status}).`
+    );
+  }
+  const root = asRecord(data);
+  const evaluation = normalizeAtsEvaluation(root?.evaluation ?? root);
+  if (!evaluation) {
+    throw new ResumeApiError(
+      "Server returned an invalid ATS evaluation payload.",
+      response.status
+    );
+  }
+  const draft = root?.draft ? normalizeResumeDraftDetail(root.draft) : null;
+  return { evaluation, draft };
+}
+
+export async function refineResumeToThreshold(
+  draftId: string,
+  body: {
+    targetThreshold?: number;
+    maxPasses?: number;
+    instruction?: string;
+    mode?: "auto_or_ai" | "ai_required" | "deterministic";
+  } = {}
+): Promise<RefineResumeResult> {
+  const response = await fetch(
+    `/api/resumes/${encodeURIComponent(draftId)}/refine`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(body),
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw buildApiError(
+      data,
+      response.status,
+      `Failed to refine resume (HTTP ${response.status}).`
+    );
+  }
+  const root = asRecord(data);
+  const draft = normalizeResumeDraftDetail(root?.draft);
+  if (!draft) {
+    throw new ResumeApiError(
+      "Server returned an invalid refined draft payload.",
+      response.status
+    );
+  }
+  const evaluations = Array.isArray(root?.evaluations)
+    ? root.evaluations
+        .map(normalizeAtsEvaluation)
+        .filter((e): e is AtsEvaluationRecord => e !== null)
+    : [];
+  const latestEvaluation =
+    normalizeAtsEvaluation(root?.latestEvaluation) ??
+    (evaluations.length > 0 ? evaluations[evaluations.length - 1] : null);
+  return {
+    draft,
+    evaluations,
+    latestEvaluation,
+    improved: Boolean(root?.improved),
+    passesRun: typeof root?.passesRun === "number" ? root.passesRun : evaluations.length,
+  };
+}
+
+export async function proposeAiResumeUpdate(
+  draftId: string,
+  body: {
+    scope: AiUpdateScope;
+    targetEntryId?: string;
+    instruction: string;
+    focusKeywords?: string[];
+    apply?: boolean;
+  }
+): Promise<AiUpdateProposalResult> {
+  const response = await fetch(
+    `/api/resumes/${encodeURIComponent(draftId)}/ai-update`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(body),
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw buildApiError(
+      data,
+      response.status,
+      `Failed to generate AI resume update (HTTP ${response.status}).`
+    );
+  }
+  const proposal = normalizeAiUpdateProposal(data);
+  if (!proposal) {
+    throw new ResumeApiError(
+      "Server returned an invalid AI update proposal.",
+      response.status
+    );
+  }
+  return proposal;
+}
+
+export interface PdfPreviewFetchResult {
+  pdfBytes: Uint8Array;
+  pageCount?: number;
+  charCount?: number;
+  warnings: string[];
+}
+
+export function parsePreviewWarningsHeader(rawHeader: string | null): string[] {
+  if (!rawHeader) return [];
+  const trimmed = rawHeader.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        return parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+      }
+    } catch {
+      return [trimmed];
+    }
+  }
+  return [trimmed];
+}
+
+export async function fetchResumePdfPreview(
+  draftId: string,
+  body: {
+    structuredContent?: StructuredResumeContent;
+    templateSettings?: Partial<ResumeTemplateSettings>;
+    paperSize?: PaperSize;
+    versionId?: string;
+  } = {},
+  signal?: AbortSignal
+): Promise<PdfPreviewFetchResult> {
+  const response = await fetch(
+    `/api/resumes/${encodeURIComponent(draftId)}/preview-pdf`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/pdf, application/json",
+      },
+      body: JSON.stringify(body),
+      signal,
+    }
+  );
+  if (!response.ok) {
+    const data = await parseJsonSafe(response);
+    const root = asRecord(data);
+    const errObj = asRecord(root?.error);
+    const installCommand =
+      typeof errObj?.installCommand === "string"
+        ? errObj.installCommand
+        : typeof root?.installCommand === "string"
+          ? root.installCommand
+          : undefined;
+    const baseErr = buildApiError(
+      data,
+      response.status,
+      `Failed to render PDF preview (HTTP ${response.status}).`
+    );
+    throw new ResumeApiError(
+      baseErr.message,
+      baseErr.status,
+      baseErr.code,
+      installCommand
+        ? { ...(baseErr.details ?? {}), installCommand }
+        : baseErr.details
+    );
+  }
+
+  const buffer = await response.arrayBuffer();
+  const pageCountRaw = response.headers.get("X-Preview-Page-Count");
+  const charCountRaw = response.headers.get("X-Preview-Char-Count");
+  const pageCount = pageCountRaw ? Number.parseInt(pageCountRaw, 10) : undefined;
+  const charCount = charCountRaw ? Number.parseInt(charCountRaw, 10) : undefined;
+  const warnings = parsePreviewWarningsHeader(
+    response.headers.get("X-Preview-Warnings")
+  );
+  return {
+    pdfBytes: new Uint8Array(buffer),
+    pageCount: Number.isFinite(pageCount) ? pageCount : undefined,
+    charCount: Number.isFinite(charCount) ? charCount : undefined,
+    warnings,
+  };
 }

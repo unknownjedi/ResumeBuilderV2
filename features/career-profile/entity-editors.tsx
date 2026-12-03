@@ -47,9 +47,13 @@ import {
   safeJsonMetrics,
   safeJsonStringArray,
   type AchievementRecord,
+  type BulletVariantRecord,
+  type CareerPersonaRecord,
   type CareerProfilePayload,
   type EvidenceLinkRecord,
   type ExperienceRecord,
+  type PersonaDetailRecord,
+  type PersonaItemType,
   type ProjectMetricItem,
   type ProjectRecord,
   type SkillRecord,
@@ -57,12 +61,25 @@ import {
   type VerificationFilter,
   type VerificationStatus,
 } from "./types";
+import { ItemPersonaVariantControls } from "./persona-variants-panel";
 import {
   EvidenceAccordion,
   OriginTag,
   VerificationActionBar,
   VerificationBadge,
 } from "./verification-badge";
+
+export interface PersonaCurationContext {
+  activePersona: CareerPersonaRecord | null;
+  activePersonaDetail: PersonaDetailRecord | null;
+  variantsByParent: Map<string, BulletVariantRecord[]>;
+  onUpdatePersonaItem: (
+    itemType: PersonaItemType,
+    itemId: string,
+    patch: { included?: boolean; preferredVariantId?: string | null }
+  ) => Promise<void>;
+  onVariantsChanged: () => Promise<void>;
+}
 
 interface SharedSectionProps {
   data: CareerProfilePayload;
@@ -72,6 +89,21 @@ interface SharedSectionProps {
   evidenceByTarget: Map<string, EvidenceLinkRecord[]>;
   onRefresh: () => Promise<void>;
   onInspectInSource: (sourceDocumentId: string, excerpt?: string | null) => void;
+  personaContext?: PersonaCurationContext;
+}
+
+function getPersonaItemState(
+  personaContext: PersonaCurationContext | undefined,
+  itemType: PersonaItemType,
+  itemId: string
+): { included: boolean; preferredVariantId: string | null } {
+  const match = personaContext?.activePersonaDetail?.resolvedItems.find(
+    (item) => item.itemType === itemType && item.itemId === itemId
+  );
+  return {
+    included: match ? match.included : true,
+    preferredVariantId: match?.preferredVariantId ?? null,
+  };
 }
 
 function includesSearch(haystack: Array<string | null | undefined>, query: string): boolean {
@@ -669,6 +701,7 @@ export function ExperiencesSection({
   evidenceByTarget,
   onRefresh,
   onInspectInSource,
+  personaContext,
 }: SharedSectionProps) {
   const { toast } = useToast();
   const [adding, setAdding] = React.useState(false);
@@ -1089,6 +1122,37 @@ export function ExperiencesSection({
                     documentsById={documentsById}
                     onInspectInSource={onInspectInSource}
                   />
+
+                  {personaContext ? (
+                    <ItemPersonaVariantControls
+                      parentType="experience"
+                      parentId={exp.id}
+                      parentLabel={`${exp.title} @ ${exp.employer}`}
+                      defaultSourceText={exp.description ?? `${exp.title} at ${exp.employer}`}
+                      activePersona={personaContext.activePersona}
+                      includedInPersona={
+                        getPersonaItemState(personaContext, "experience", exp.id).included
+                      }
+                      preferredVariantId={
+                        getPersonaItemState(personaContext, "experience", exp.id)
+                          .preferredVariantId
+                      }
+                      variants={
+                        personaContext.variantsByParent.get(`experience:${exp.id}`) ?? []
+                      }
+                      onToggleIncluded={(included) =>
+                        personaContext.onUpdatePersonaItem("experience", exp.id, {
+                          included,
+                        })
+                      }
+                      onSelectPreferredVariant={(preferredVariantId) =>
+                        personaContext.onUpdatePersonaItem("experience", exp.id, {
+                          preferredVariantId,
+                        })
+                      }
+                      onVariantsChanged={personaContext.onVariantsChanged}
+                    />
+                  ) : null}
                 </div>
               )}
             </div>
@@ -1147,6 +1211,7 @@ export function ProjectsSection({
   evidenceByTarget,
   onRefresh,
   onInspectInSource,
+  personaContext,
 }: SharedSectionProps) {
   const { toast } = useToast();
   const [adding, setAdding] = React.useState(false);
@@ -1887,6 +1952,39 @@ export function ProjectsSection({
                     documentsById={documentsById}
                     onInspectInSource={onInspectInSource}
                   />
+
+                  {personaContext ? (
+                    <ItemPersonaVariantControls
+                      parentType="project"
+                      parentId={proj.id}
+                      parentLabel={proj.name}
+                      defaultSourceText={
+                        proj.outcomes ?? proj.description ?? proj.roleContribution ?? proj.name
+                      }
+                      activePersona={personaContext.activePersona}
+                      includedInPersona={
+                        getPersonaItemState(personaContext, "project", proj.id).included
+                      }
+                      preferredVariantId={
+                        getPersonaItemState(personaContext, "project", proj.id)
+                          .preferredVariantId
+                      }
+                      variants={
+                        personaContext.variantsByParent.get(`project:${proj.id}`) ?? []
+                      }
+                      onToggleIncluded={(included) =>
+                        personaContext.onUpdatePersonaItem("project", proj.id, {
+                          included,
+                        })
+                      }
+                      onSelectPreferredVariant={(preferredVariantId) =>
+                        personaContext.onUpdatePersonaItem("project", proj.id, {
+                          preferredVariantId,
+                        })
+                      }
+                      onVariantsChanged={personaContext.onVariantsChanged}
+                    />
+                  ) : null}
                 </div>
               )}
             </div>
@@ -1931,6 +2029,7 @@ export function AchievementsSection({
   evidenceByTarget,
   onRefresh,
   onInspectInSource,
+  personaContext,
 }: SharedSectionProps) {
   const { toast } = useToast();
   const [adding, setAdding] = React.useState(false);
@@ -2373,6 +2472,37 @@ export function AchievementsSection({
                     documentsById={documentsById}
                     onInspectInSource={onInspectInSource}
                   />
+
+                  {personaContext ? (
+                    <ItemPersonaVariantControls
+                      parentType="achievement"
+                      parentId={ach.id}
+                      parentLabel={ach.text.slice(0, 60)}
+                      defaultSourceText={ach.text}
+                      activePersona={personaContext.activePersona}
+                      includedInPersona={
+                        getPersonaItemState(personaContext, "achievement", ach.id).included
+                      }
+                      preferredVariantId={
+                        getPersonaItemState(personaContext, "achievement", ach.id)
+                          .preferredVariantId
+                      }
+                      variants={
+                        personaContext.variantsByParent.get(`achievement:${ach.id}`) ?? []
+                      }
+                      onToggleIncluded={(included) =>
+                        personaContext.onUpdatePersonaItem("achievement", ach.id, {
+                          included,
+                        })
+                      }
+                      onSelectPreferredVariant={(preferredVariantId) =>
+                        personaContext.onUpdatePersonaItem("achievement", ach.id, {
+                          preferredVariantId,
+                        })
+                      }
+                      onVariantsChanged={personaContext.onVariantsChanged}
+                    />
+                  ) : null}
                 </div>
               )}
             </div>

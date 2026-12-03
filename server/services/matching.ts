@@ -49,6 +49,14 @@ import {
   type SalaryPeriod,
   type WorkplaceType,
 } from "../db/schema/jobs";
+import {
+  CANONICAL_SENIORITIES,
+  classifyJobSeniority,
+  DEFAULT_ALLOWED_SENIORITIES,
+  evaluateSeniorityMatch,
+  mapTreatUnspecifiedSeniorityPolicy,
+  type CanonicalSeniority,
+} from "./seniority";
 
 export const MATCHING_CALCULATION_VERSION = "1.0.0";
 export const MATCHING_WEIGHT_VERSION = "1.0.0";
@@ -274,30 +282,46 @@ const US_STATE_NAME_TO_ABBR = new Map<string, string>(
   Object.entries(US_STATE_ABBR_TO_NAME).map(([abbr, full]) => [full, abbr])
 );
 
-const SENIORITY_ALIASES: Record<string, string> = {
-  intern: "intern",
-  internship: "intern",
-  "entry": "entry",
-  "entry-level": "entry",
-  "entry level": "entry",
-  junior: "entry",
-  jr: "entry",
-  associate: "entry",
-  mid: "mid",
-  "mid-level": "mid",
-  "mid level": "mid",
-  intermediate: "mid",
-  senior: "senior",
-  sr: "senior",
-  staff: "staff",
-  principal: "principal",
-  lead: "lead",
-  "tech lead": "lead",
-  manager: "manager",
-  director: "director",
-  vp: "vp",
-  executive: "executive",
-};
+function isCanonicalSeniority(raw: string | null | undefined): raw is CanonicalSeniority {
+  return (
+    typeof raw === "string" &&
+    (CANONICAL_SENIORITIES as readonly string[]).includes(raw)
+  );
+}
+
+function resolveJobSeniorityInputs(job: typeof jobs.$inferSelect): {
+  seniority: CanonicalSeniority;
+  minYears: number | null;
+  maxYears: number | null;
+} {
+  const hasDetectedSeniority = isCanonicalSeniority(job.detectedSeniority);
+  const liveClassification = hasDetectedSeniority
+    ? null
+    : classifyJobSeniority(
+        job.seniorityLevel ? `${job.seniorityLevel} ${job.title}` : job.title,
+        job.descriptionText
+      );
+
+  const seniority: CanonicalSeniority = hasDetectedSeniority
+    ? (job.detectedSeniority as CanonicalSeniority)
+    : isCanonicalSeniority(job.seniorityLevel)
+      ? job.seniorityLevel
+      : (liveClassification?.detectedSeniority ?? "unspecified");
+
+  return {
+    seniority,
+    minYears:
+      job.detectedMinYears ??
+      job.seniorityMinYears ??
+      liveClassification?.minYears ??
+      null,
+    maxYears:
+      job.detectedMaxYears ??
+      job.seniorityMaxYears ??
+      liveClassification?.maxYears ??
+      null,
+  };
+}
 
 function resolveDbAndSqlite(
   dbArg?: AppDatabase,
@@ -596,11 +620,6 @@ function normalizeEmploymentType(raw: string): string {
     .trim()
     .toLowerCase()
     .replace(/[\s-]+/g, "_");
-}
-
-function normalizeSeniority(raw: string): string {
-  const lower = raw.trim().toLowerCase().replace(/\s+/g, " ");
-  return SENIORITY_ALIASES[lower] ?? lower;
 }
 
 interface ParsedHardFilters {
@@ -1993,42 +2012,72 @@ export function computeJobMatch(
     hardFilterReasons.push("relocation_required");
   }
 
-  // 3g. Seniority / Years of experience
-  const targetSeniority = parseStringArrayJson(
-    searchProfileRow.targetSeniorityJson
-  ).map(normalizeSeniority);
+  // 3g. Seniority / Years of experience (V2 Seniority Engine + legacy v1.4 targetSeniority fallback)
+  const resolvedJobSeniority = resolveJobSeniorityInputs(job);
+  const parsedAllowedSeniorities = parseStringArrayJson(
+    searchProfileRow.allowedSenioritiesJson
+  ).filter(isCanonicalSeniority);
+  const allowedSeniorities =
+    parsedAllowedSeniorities.length > 0
+      ? parsedAllowedSeniorities
+      : [...DEFAULT_ALLOWED_SENIORITIES];
+  const seniorityHardFilter = Boolean(searchProfileRow.seniorityHardFilter);
+  const treatUnspecifiedAs = mapTreatUnspecifiedSeniorityPolicy(
+    searchProfileRow.treatUnspecifiedSeniorityAs
+  );
+  const experienceMinYears =
+    searchProfileRow.experienceMinYears ??
+    searchProfileRow.minYearsExperience ??
+    null;
+  const experienceMaxYears =
+    searchProfileRow.experienceMaxYears ??
+    searchProfileRow.maxYearsExperience ??
+    null;
+  const experienceHardFilter = Boolean(
+    searchProfileRow.experienceHardFilter || hardFilters.yearsExperienceHard
+  );
 
-  if (hardFilters.seniorityHard && targetSeniority.length > 0) {
-    if (!job.seniorityLevel) {
+  const legacyTargetSeniorities = parseStringArrayJson(
+    searchProfileRow.targetSeniorityJson
+  ).map((s) => s.trim().toLowerCase().replace(/\s+/g, " "));
+
+  const seniorityEval = evaluateSeniorityMatch(
+    resolvedJobSeniority.seniority,
+    resolvedJobSeniority.minYears,
+    resolvedJobSeniority.maxYears,
+    {
+      allowedSeniorities,
+      seniorityHardFilter,
+      treatUnspecifiedAs,
+      minYearsExp: experienceMinYears,
+      maxYearsExp: experienceMaxYears,
+      experienceHardFilter,
+    }
+  );
+
+  if (!seniorityHardFilter && hardFilters.seniorityHard && legacyTargetSeniorities.length > 0) {
+    const normalizedJobSeniority = job.seniorityLevel
+      ? job.seniorityLevel.trim().toLowerCase().replace(/\s+/g, " ")
+      : null;
+    if (!normalizedJobSeniority) {
       if (failClosed) hardFilterReasons.push("seniority_unknown");
-    } else if (!targetSeniority.includes(normalizeSeniority(job.seniorityLevel))) {
+    } else if (!legacyTargetSeniorities.includes(normalizedJobSeniority)) {
       hardFilterReasons.push("seniority_mismatch");
     }
   }
 
-  if (
-    hardFilters.yearsExperienceHard &&
-    (searchProfileRow.minYearsExperience !== null ||
-      searchProfileRow.maxYearsExperience !== null)
+  if (!seniorityEval.passed) {
+    hardFilterReasons.push(seniorityEval.reason);
+  } else if (
+    experienceHardFilter &&
+    failClosed &&
+    (experienceMinYears !== null || experienceMaxYears !== null) &&
+    resolvedJobSeniority.minYears === null &&
+    resolvedJobSeniority.maxYears === null
   ) {
-    if (job.seniorityMinYears === null && job.seniorityMaxYears === null) {
-      if (failClosed) hardFilterReasons.push("years_experience_unknown");
-    } else {
-      if (
-        searchProfileRow.maxYearsExperience !== null &&
-        job.seniorityMinYears !== null &&
-        job.seniorityMinYears > searchProfileRow.maxYearsExperience
-      ) {
-        hardFilterReasons.push("years_experience_mismatch");
-      }
-      if (
-        searchProfileRow.minYearsExperience !== null &&
-        job.seniorityMaxYears !== null &&
-        job.seniorityMaxYears < searchProfileRow.minYearsExperience
-      ) {
-        hardFilterReasons.push("years_experience_mismatch");
-      }
-    }
+    hardFilterReasons.push(
+      "Job years of experience is unspecified and fail-closed experience filtering is enabled."
+    );
   }
 
   // 3h. Employment type
@@ -2364,6 +2413,10 @@ export function computeJobMatch(
         seniorityLevel: job.seniorityLevel,
         seniorityMinYears: job.seniorityMinYears,
         seniorityMaxYears: job.seniorityMaxYears,
+        detectedSeniority: resolvedJobSeniority.seniority,
+        detectedMinYears: resolvedJobSeniority.minYears,
+        detectedMaxYears: resolvedJobSeniority.maxYears,
+        seniorityEval,
         effectiveSalary,
         verifiedFactCounts: {
           experiences: verifiedFacts.experiences.length,

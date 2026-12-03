@@ -1,11 +1,17 @@
 import {
   index,
   integer,
+  real,
   sqliteTable,
   text,
   uniqueIndex,
 } from "drizzle-orm/sqlite-core";
-import { EVIDENCE_TARGET_TYPES, evidenceLinks, VERIFICATION_STATUSES } from "./career";
+import {
+  careerPersonas,
+  EVIDENCE_TARGET_TYPES,
+  evidenceLinks,
+  VERIFICATION_STATUSES,
+} from "./career";
 import { jobs, searchProfiles } from "./jobs";
 
 export const APPLICATION_STATUSES = [
@@ -44,6 +50,21 @@ export const DOCUMENT_EXPORT_TYPES = [
 ] as const;
 export type DocumentExportType = (typeof DOCUMENT_EXPORT_TYPES)[number];
 
+export const RESUME_ATS_STATUSES = [
+  "pending",
+  "threshold_met",
+  "below_threshold",
+  "mismatch",
+] as const;
+export type ResumeAtsStatus = (typeof RESUME_ATS_STATUSES)[number];
+
+export const ATS_EVALUATION_STATUSES = [
+  "threshold_met",
+  "below_threshold",
+  "mismatch",
+] as const;
+export type AtsEvaluationStatus = (typeof ATS_EVALUATION_STATUSES)[number];
+
 export const resumeDrafts = sqliteTable(
   "resume_drafts",
   {
@@ -54,6 +75,9 @@ export const resumeDrafts = sqliteTable(
     searchProfileId: text("search_profile_id")
       .notNull()
       .references(() => searchProfiles.id, { onDelete: "cascade" }),
+    personaId: text("persona_id").references(() => careerPersonas.id, {
+      onDelete: "set null",
+    }),
     careerProfileSnapshotJson: text("career_profile_snapshot_json").notNull(),
     careerProfileHash: text("career_profile_hash").notNull(),
     jobSnapshotJson: text("job_snapshot_json").notNull(),
@@ -66,11 +90,17 @@ export const resumeDrafts = sqliteTable(
     state: text("state", { enum: RESUME_DRAFT_STATES })
       .notNull()
       .default("draft"),
+    latestAtsScore: real("latest_ats_score"),
+    atsStatus: text("ats_status", { enum: RESUME_ATS_STATUSES })
+      .notNull()
+      .default("pending"),
+    atsEvaluationId: text("ats_evaluation_id"),
     createdAt: text("created_at").notNull(),
     updatedAt: text("updated_at").notNull(),
   },
   (t) => [
     index("resume_drafts_job_profile_idx").on(t.jobId, t.searchProfileId),
+    index("resume_drafts_persona_idx").on(t.personaId),
   ]
 );
 
@@ -299,5 +329,64 @@ export const applicationAnswers = sqliteTable(
       t.jobId,
       t.searchProfileId
     ),
+  ]
+);
+
+export const atsEvaluations = sqliteTable(
+  "ats_evaluations",
+  {
+    id: text("id").primaryKey(),
+    resumeDraftId: text("resume_draft_id")
+      .notNull()
+      .references(() => resumeDrafts.id, { onDelete: "cascade" }),
+    resumeVersionId: text("resume_version_id").references(
+      () => resumeVersions.id,
+      { onDelete: "set null" }
+    ),
+    jobId: text("job_id")
+      .notNull()
+      .references(() => jobs.id, { onDelete: "cascade" }),
+    passNumber: integer("pass_number").notNull().default(1),
+    compositeScore: real("composite_score").notNull(),
+    thresholdTarget: real("threshold_target").notNull(),
+    status: text("status", { enum: ATS_EVALUATION_STATUSES }).notNull(),
+    parseIntegrityScore: real("parse_integrity_score").notNull(),
+    lexicalBm25Score: real("lexical_bm25_score").notNull(),
+    semanticSeniorityScore: real("semantic_seniority_score").notNull(),
+    preferredSkillsScore: real("preferred_skills_score").notNull(),
+    engineeringQualityScore: real("engineering_quality_score").notNull(),
+    hiringAgentScore120: real("hiring_agent_score_120"),
+    matchedKeywordsJson: text("matched_keywords_json").notNull().default("[]"),
+    missingRequiredJson: text("missing_required_json").notNull().default("[]"),
+    missingPreferredJson: text("missing_preferred_json").notNull().default("[]"),
+    parseWarningsJson: text("parse_warnings_json").notNull().default("[]"),
+    mismatchDiagnosisJson: text("mismatch_diagnosis_json"),
+    evidenceUsedJson: text("evidence_used_json").notNull().default("[]"),
+    createdAt: text("created_at").notNull(),
+  },
+  (t) => [
+    index("ats_evaluations_draft_idx").on(t.resumeDraftId, t.passNumber),
+    index("ats_evaluations_job_idx").on(t.jobId),
+  ]
+);
+
+export const applicationFollowups = sqliteTable(
+  "application_followups",
+  {
+    id: text("id").primaryKey(),
+    applicationId: text("application_id")
+      .notNull()
+      .references(() => applications.id, { onDelete: "cascade" }),
+    dueAt: text("due_at").notNull(),
+    reminderType: text("reminder_type").notNull(),
+    note: text("note"),
+    completedAt: text("completed_at"),
+    dismissedAt: text("dismissed_at"),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (t) => [
+    index("application_followups_app_idx").on(t.applicationId),
+    index("application_followups_due_idx").on(t.dueAt),
   ]
 );

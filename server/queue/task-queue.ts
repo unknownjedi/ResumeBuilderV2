@@ -7,6 +7,7 @@ export const TASK_TYPES = [
   "system.ping",
   "source.validate",
   "source.fetch",
+  "discovery.scan",
   "job.normalize",
   "job.deduplicate",
   "job.analyze",

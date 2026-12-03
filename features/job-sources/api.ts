@@ -3,6 +3,8 @@ import {
   extractApiErrorMessage,
   normalizeJobSource,
   normalizeSourceRun,
+  type DiscoveryScanSummary,
+  type JobSourceApprovalStatus,
   type JobSourceItem,
   type SourceFormInput,
   type SourceRunItem,
@@ -285,6 +287,146 @@ export async function getTaskProgress(
       errorMessage:
         typeof task.errorMessage === "string" ? task.errorMessage : null,
     };
+  } catch {
+    return null;
+  }
+}
+
+export async function updateSourceApproval(
+  id: string,
+  input: { approvalStatus: JobSourceApprovalStatus; enabled?: boolean }
+): Promise<JobSourceItem> {
+  const response = await fetch(
+    `/api/sources/${encodeURIComponent(id)}/approval`,
+    {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(input),
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiErrorMessage(
+        data,
+        `Failed to update source approval (HTTP ${response.status}).`
+      )
+    );
+  }
+  const root = asRecord(data);
+  const candidate = root?.source ?? data;
+  const normalized = normalizeJobSource(candidate);
+  if (!normalized) {
+    throw new Error("Server returned an unexpected source payload.");
+  }
+  return normalized;
+}
+
+function normalizeDiscoveryScan(raw: unknown): DiscoveryScanSummary | null {
+  const rec = asRecord(raw);
+  if (!rec || typeof rec.id !== "string") return null;
+  const statusRaw = typeof rec.status === "string" ? rec.status : "queued";
+  const status: DiscoveryScanSummary["status"] =
+    statusRaw === "running" ||
+    statusRaw === "succeeded" ||
+    statusRaw === "failed" ||
+    statusRaw === "cancelled"
+      ? statusRaw
+      : "queued";
+  return {
+    id: rec.id,
+    status,
+    regionFilter: typeof rec.regionFilter === "string" ? rec.regionFilter : null,
+    jobsDiscoveredCount:
+      typeof rec.jobsDiscoveredCount === "number" ? rec.jobsDiscoveredCount : 0,
+    sourcesDiscoveredCount:
+      typeof rec.sourcesDiscoveredCount === "number"
+        ? rec.sourcesDiscoveredCount
+        : 0,
+    sourcesPromotedCount:
+      typeof rec.sourcesPromotedCount === "number"
+        ? rec.sourcesPromotedCount
+        : 0,
+    startedAt: typeof rec.startedAt === "string" ? rec.startedAt : null,
+    completedAt: typeof rec.completedAt === "string" ? rec.completedAt : null,
+    createdAt: typeof rec.createdAt === "string" ? rec.createdAt : "",
+    errorMessage: typeof rec.errorMessage === "string" ? rec.errorMessage : null,
+  };
+}
+
+export async function startDiscoveryScan(options?: {
+  searchProfileId?: string | null;
+  regionFilter?: string;
+}): Promise<{
+  scanId: string;
+  taskId: string;
+  deduplicated: boolean;
+  scan: DiscoveryScanSummary | null;
+}> {
+  const response = await fetch("/api/discovery/scan", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify(options ?? {}),
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiErrorMessage(
+        data,
+        `Failed to start discovery scan (HTTP ${response.status}).`
+      )
+    );
+  }
+  const root = asRecord(data);
+  const scan = normalizeDiscoveryScan(root?.scan);
+  return {
+    scanId:
+      typeof root?.scanId === "string" ? root.scanId : scan?.id ?? "",
+    taskId: typeof root?.taskId === "string" ? root.taskId : "",
+    deduplicated: Boolean(root?.deduplicated),
+    scan,
+  };
+}
+
+export async function getDiscoveryScanStatus(
+  scanId: string
+): Promise<DiscoveryScanSummary | null> {
+  try {
+    const response = await fetch(
+      `/api/discovery/scans/${encodeURIComponent(scanId)}`,
+      {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+      }
+    );
+    if (!response.ok) return null;
+    const data = await parseJsonSafe(response);
+    const root = asRecord(data);
+    return normalizeDiscoveryScan(root?.scan);
+  } catch {
+    return null;
+  }
+}
+
+export async function getLatestDiscoveryScan(): Promise<DiscoveryScanSummary | null> {
+  try {
+    const response = await fetch("/api/discovery/scan?limit=1", {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+    });
+    if (!response.ok) return null;
+    const data = await parseJsonSafe(response);
+    const root = asRecord(data);
+    const items = Array.isArray(root?.items) ? root.items : [];
+    return items.length > 0 ? normalizeDiscoveryScan(items[0]) : null;
   } catch {
     return null;
   }

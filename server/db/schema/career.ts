@@ -39,6 +39,25 @@ export const EVIDENCE_TARGET_TYPES = [
 ] as const;
 export type EvidenceTargetType = (typeof EVIDENCE_TARGET_TYPES)[number];
 
+export const BULLET_VARIANT_PARENT_TYPES = [
+  "experience",
+  "project",
+  "achievement",
+] as const;
+export type BulletVariantParentType =
+  (typeof BULLET_VARIANT_PARENT_TYPES)[number];
+
+export const PERSONA_ITEM_TYPES = [
+  "experience",
+  "project",
+  "achievement",
+  "skill",
+  "education",
+  "certification",
+  "language",
+] as const;
+export type PersonaItemType = (typeof PERSONA_ITEM_TYPES)[number];
+
 export const profile = sqliteTable("profile", {
   id: integer("id").primaryKey(),
   fullName: text("full_name").notNull().default(""),
@@ -301,5 +320,85 @@ export const evidenceLinks = sqliteTable(
   (t) => [
     index("evidence_links_target_idx").on(t.targetType, t.targetId),
     index("evidence_links_source_doc_idx").on(t.sourceDocumentId),
+  ]
+);
+
+export const bulletVariants = sqliteTable(
+  "bullet_variants",
+  {
+    id: text("id").primaryKey(),
+    parentType: text("parent_type", {
+      enum: BULLET_VARIANT_PARENT_TYPES,
+    }).notNull(),
+    parentId: text("parent_id").notNull(),
+    variantLabel: text("variant_label").notNull(),
+    text: text("text").notNull(),
+    focusTagsJson: text("focus_tags_json").notNull().default("[]"),
+    verificationStatus: text("verification_status", {
+      enum: VERIFICATION_STATUSES,
+    })
+      .notNull()
+      .default("needs_review"),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (t) => [
+    index("bullet_variants_parent_idx").on(t.parentType, t.parentId),
+    index("bullet_variants_verification_idx").on(t.verificationStatus),
+  ]
+);
+
+export const careerPersonas = sqliteTable(
+  "career_personas",
+  {
+    id: text("id").primaryKey(),
+    slug: text("slug").notNull(),
+    name: text("name").notNull(),
+    isDefault: integer("is_default", { mode: "boolean" })
+      .notNull()
+      .default(false),
+    customHeadline: text("custom_headline"),
+    customSummary: text("custom_summary"),
+    targetRoleFocus: text("target_role_focus"),
+    preferredSectionOrderJson: text("preferred_section_order_json")
+      .notNull()
+      .default("[]"),
+    defaultTemplateSettingsJson: text("default_template_settings_json")
+      .notNull()
+      .default("{}"),
+    enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (t) => [
+    uniqueIndex("career_personas_slug_uidx").on(t.slug),
+    index("career_personas_default_idx").on(t.isDefault),
+  ]
+);
+
+export const careerPersonaItems = sqliteTable(
+  "career_persona_items",
+  {
+    id: text("id").primaryKey(),
+    personaId: text("persona_id")
+      .notNull()
+      .references(() => careerPersonas.id, { onDelete: "cascade" }),
+    itemType: text("item_type", { enum: PERSONA_ITEM_TYPES }).notNull(),
+    itemId: text("item_id").notNull(),
+    included: integer("included", { mode: "boolean" }).notNull().default(true),
+    preferredVariantId: text("preferred_variant_id").references(
+      () => bulletVariants.id,
+      { onDelete: "set null" }
+    ),
+    sortOrder: integer("sort_order").notNull().default(0),
+    priorityBoost: real("priority_boost").notNull().default(0),
+  },
+  (t) => [
+    uniqueIndex("career_persona_items_persona_item_uidx").on(
+      t.personaId,
+      t.itemType,
+      t.itemId
+    ),
+    index("career_persona_items_persona_idx").on(t.personaId),
   ]
 );

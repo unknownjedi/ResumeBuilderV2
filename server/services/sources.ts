@@ -1,9 +1,14 @@
 import crypto from "node:crypto";
+import net from "node:net";
 import { and, desc, eq, ne, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/better-sqlite3";
 import { z } from "zod";
 import { getConnectorForSourceType } from "../connectors/index";
 import type { SourceConfig, ValidationResult } from "../connectors/types";
+import {
+  DEFAULT_CONNECTOR_USER_AGENT,
+  isRestrictedAutomatedSourceUrl,
+} from "../connectors/utils";
 import {
   getDb,
   type AppDatabase,
@@ -12,17 +17,27 @@ import {
 import * as schema from "../db/schema/index";
 import {
   companies,
+  JOB_SOURCE_APPROVAL_STATUSES,
   jobSourceRecords,
   jobSources,
   jobs,
   SOURCE_TYPES,
   sourceRuns,
+  type JobSourceApprovalStatus,
+  type JobSourceOrigin,
   type SourceHealthState,
   type SourceType,
 } from "../db/schema/jobs";
 import { enqueueTask, type BackgroundTask } from "../queue/task-queue";
 import { redactPaths, redactString } from "../security/redaction";
-import type { DnsLookupFn } from "../security/ssrf";
+import {
+  isPrivateOrReservedIp,
+  safeFetchPublicUrl,
+  validatePublicHttpUrl,
+  type DnsLookupFn,
+} from "../security/ssrf";
+import { normalizeCompanyName } from "./jobs";
+import { getSettings, type AppSettings } from "./settings";
 
 export class SourceServiceError extends Error {
   readonly code: string;
@@ -121,6 +136,15 @@ export const EnqueueSourceRunSchema = z
   })
   .strict();
 
+export const UpdateSourceApprovalSchema = z
+  .object({
+    approvalStatus: z.enum(JOB_SOURCE_APPROVAL_STATUSES),
+    enabled: z.boolean().optional(),
+  })
+  .strict();
+
+export type UpdateSourceApprovalInput = z.input<typeof UpdateSourceApprovalSchema>;
+
 export interface SerializedSource {
   id: string;
   sourceType: SourceType;
@@ -144,6 +168,9 @@ export interface SerializedSource {
   lastErrorMessage: string | null;
   lastEtag: string | null;
   lastModified: string | null;
+  origin: JobSourceOrigin;
+  discoveredViaScanId: string | null;
+  approvalStatus: JobSourceApprovalStatus;
   createdAt: string;
   updatedAt: string;
 }
@@ -206,17 +233,21 @@ function validateSafeUrlSyntax(rawUrl: string | null | undefined): string | null
     );
   }
   const host = parsed.hostname.toLowerCase();
+  const hostNoBrackets =
+    host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  const isIpLiteral = net.isIP(hostNoBrackets) !== 0;
   if (
     host === "localhost" ||
     host.endsWith(".localhost") ||
     host.endsWith(".local") ||
     host === "127.0.0.1" ||
-    host === "::1"
+    host === "::1" ||
+    (isIpLiteral && isPrivateOrReservedIp(hostNoBrackets))
   ) {
     throw new SourceServiceError(
       "BLOCKED_HOST",
       400,
-      "Localhost or loopback baseUrl values are not permitted."
+      "Localhost, loopback, or private/reserved network URLs are not permitted."
     );
   }
   return parsed.toString();
@@ -271,6 +302,9 @@ function serializeSourceRow(
     lastErrorMessage: sanitizeSourceErrorText(row.lastErrorDetail),
     lastEtag: row.lastEtag,
     lastModified: row.lastModified,
+    origin: row.origin ?? "manual",
+    discoveredViaScanId: row.discoveredViaScanId ?? null,
+    approvalStatus: row.approvalStatus ?? "approved",
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -770,33 +804,55 @@ export async function testSource(
 
   const nowIso = new Date().toISOString();
   const safeErrorDetail = sanitizeSourceErrorText(validation.errorMessage);
+  const settings = getSettings(db);
 
-  const nextHealth: SourceHealthState = validation.valid
-    ? row.enabled
-      ? "healthy"
-      : "paused"
-    : "failing";
+  const updated = db.transaction((tx) => {
+    const latest =
+      tx
+        .select()
+        .from(jobSources)
+        .where(eq(jobSources.id, sourceId))
+        .get() ?? row;
 
-  db.update(jobSources)
-    .set({
-      lastAttemptAt: nowIso,
-      lastSuccessAt: validation.valid ? nowIso : row.lastSuccessAt,
-      consecutiveFailures: validation.valid ? 0 : row.consecutiveFailures + 1,
-      healthState: nextHealth,
-      lastErrorCode: validation.valid
-        ? null
-        : validation.errorCode ?? "VALIDATION_FAILED",
-      lastErrorDetail: validation.valid ? null : safeErrorDetail,
-      updatedAt: nowIso,
-    })
-    .where(eq(jobSources.id, sourceId))
-    .run();
+    let nextEnabled = Boolean(latest.enabled);
+    const nextFailures = validation.valid ? 0 : latest.consecutiveFailures + 1;
+    let nextHealth: SourceHealthState;
 
-  const updated = db
-    .select()
-    .from(jobSources)
-    .where(eq(jobSources.id, sourceId))
-    .get()!;
+    if (validation.valid) {
+      nextHealth = nextEnabled ? "healthy" : "paused";
+    } else {
+      const transition = computeSourceFailureTransition(
+        nextEnabled,
+        nextFailures,
+        settings.discovery.autoDisableAfterFailures,
+        false
+      );
+      nextEnabled = transition.enabled;
+      nextHealth = transition.healthState;
+    }
+
+    tx.update(jobSources)
+      .set({
+        enabled: nextEnabled,
+        lastAttemptAt: nowIso,
+        lastSuccessAt: validation.valid ? nowIso : latest.lastSuccessAt,
+        consecutiveFailures: nextFailures,
+        healthState: nextHealth,
+        lastErrorCode: validation.valid
+          ? null
+          : validation.errorCode ?? "VALIDATION_FAILED",
+        lastErrorDetail: validation.valid ? null : safeErrorDetail,
+        updatedAt: nowIso,
+      })
+      .where(eq(jobSources.id, sourceId))
+      .run();
+
+    return tx
+      .select()
+      .from(jobSources)
+      .where(eq(jobSources.id, sourceId))
+      .get()!;
+  });
 
   return {
     valid: validation.valid,
@@ -967,4 +1023,994 @@ export function listSourceRuns(
     isCompleteSnapshot: Boolean(run.isCompleteSnapshot),
     errorDetail: sanitizeSourceErrorText(run.errorDetail),
   }));
+}
+
+/**
+ * Computes the next `enabled` and `healthState` transition after a source failure.
+ * Automatically disables the source when `consecutiveFailures` reaches `autoDisableAfterFailures`.
+ */
+export function computeSourceFailureTransition(
+  currentEnabled: boolean,
+  nextFailures: number,
+  autoDisableAfterFailures: number,
+  retryable: boolean
+): { enabled: boolean; healthState: SourceHealthState; autoDisabled: boolean } {
+  const threshold = Math.max(1, Math.floor(autoDisableAfterFailures));
+  if (nextFailures >= threshold) {
+    return {
+      enabled: false,
+      healthState: "failing",
+      autoDisabled: currentEnabled,
+    };
+  }
+  if (!currentEnabled) {
+    return {
+      enabled: false,
+      healthState: "paused",
+      autoDisabled: false,
+    };
+  }
+  return {
+    enabled: true,
+    healthState: !retryable || nextFailures >= 3 ? "failing" : "degraded",
+    autoDisabled: false,
+  };
+}
+
+/**
+ * Records a source failure, incrementing `consecutiveFailures` and auto-disabling
+ * the source when it hits `settings.discovery.autoDisableAfterFailures`.
+ */
+export function recordSourceFailure(
+  sourceId: string,
+  error: {
+    errorCode?: string | null;
+    errorMessage?: string | null;
+    retryable?: boolean;
+  },
+  db: AppDatabase = getDb()
+): SerializedSource {
+  const existing = db
+    .select()
+    .from(jobSources)
+    .where(eq(jobSources.id, sourceId))
+    .get();
+
+  if (!existing) {
+    throw new SourceServiceError(
+      "SOURCE_NOT_FOUND",
+      404,
+      `Source not found: ${sourceId}`
+    );
+  }
+
+  const settings = getSettings(db);
+  const nextFailures = existing.consecutiveFailures + 1;
+  const transition = computeSourceFailureTransition(
+    Boolean(existing.enabled),
+    nextFailures,
+    settings.discovery.autoDisableAfterFailures,
+    error.retryable ?? true
+  );
+  const nowIso = new Date().toISOString();
+  const safeDetail = sanitizeSourceErrorText(error.errorMessage ?? null);
+
+  db.update(jobSources)
+    .set({
+      enabled: transition.enabled,
+      consecutiveFailures: nextFailures,
+      healthState: transition.healthState,
+      lastAttemptAt: nowIso,
+      lastErrorCode: error.errorCode ?? "FETCH_FAILED",
+      lastErrorDetail: safeDetail,
+      updatedAt: nowIso,
+    })
+    .where(eq(jobSources.id, sourceId))
+    .run();
+
+  const updated = db
+    .select()
+    .from(jobSources)
+    .where(eq(jobSources.id, sourceId))
+    .get()!;
+  return serializeSourceRow(updated);
+}
+
+/**
+ * Updates the approval status (and optional enabled toggle) for a discovered or manual job source.
+ */
+export function updateSourceApproval(
+  sourceId: string,
+  rawInput: UpdateSourceApprovalInput,
+  db: AppDatabase = getDb()
+): SerializedSource {
+  const input = UpdateSourceApprovalSchema.parse(rawInput);
+
+  const existing = db
+    .select()
+    .from(jobSources)
+    .where(eq(jobSources.id, sourceId))
+    .get();
+
+  if (!existing) {
+    throw new SourceServiceError(
+      "SOURCE_NOT_FOUND",
+      404,
+      `Source not found: ${sourceId}`
+    );
+  }
+
+  const existingConfig = parseConfigJson(existing.configJson);
+  if (isArchivedConfig(existingConfig)) {
+    throw new SourceServiceError(
+      "SOURCE_ARCHIVED",
+      409,
+      "Archived sources cannot be modified."
+    );
+  }
+
+  const nextEnabled =
+    input.approvalStatus === "rejected"
+      ? false
+      : input.approvalStatus === "pending"
+        ? input.enabled ?? false
+        : input.enabled ?? true;
+
+  let nextHealthState: SourceHealthState = existing.healthState;
+  if (!nextEnabled) {
+    nextHealthState = "paused";
+  } else if (existing.healthState === "paused") {
+    nextHealthState = existing.lastSuccessAt ? "healthy" : "untested";
+  }
+
+  const nowIso = new Date().toISOString();
+
+  db.update(jobSources)
+    .set({
+      approvalStatus: input.approvalStatus,
+      enabled: nextEnabled,
+      healthState: nextHealthState,
+      updatedAt: nowIso,
+    })
+    .where(eq(jobSources.id, sourceId))
+    .run();
+
+  const updated = db
+    .select()
+    .from(jobSources)
+    .where(eq(jobSources.id, sourceId))
+    .get()!;
+  return serializeSourceRow(updated);
+}
+
+const AGGREGATOR_AND_RESTRICTED_DOMAINS = [
+  "linkedin.com",
+  "naukri.com",
+  "indeed.com",
+  "glassdoor.com",
+  "remoteok.com",
+  "remotive.com",
+  "arbeitnow.com",
+  "wellfound.com",
+  "angel.co",
+  "monster.com",
+  "ziprecruiter.com",
+  "simplyhired.com",
+  "dice.com",
+  "instahyre.com",
+  "hirist.com",
+  "cutshort.io",
+] as const;
+
+const TRACKING_PARAMS_SET = new Set([
+  "utm_source",
+  "utm_medium",
+  "utm_campaign",
+  "utm_term",
+  "utm_content",
+  "utm_id",
+  "ref",
+  "referrer",
+  "source",
+  "src",
+  "gh_src",
+  "fbclid",
+  "gclid",
+]);
+
+const RESERVED_ATS_SLUGS = new Set([
+  "embed",
+  "v1",
+  "v0",
+  "assets",
+  "static",
+  "api",
+  "jobs",
+  "job_boards",
+  "posting-api",
+]);
+
+/**
+ * Returns true if the URL belongs to an aggregator or restricted job board domain
+ * that must never be promoted as a company's original career portal.
+ */
+export function isNonOriginalCareerPortalUrl(url: string): boolean {
+  if (isRestrictedAutomatedSourceUrl(url)) return true;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+
+  const hostname = parsed.hostname.replace(/\.+$/, "").toLowerCase();
+  if (!hostname) return false;
+
+  return AGGREGATOR_AND_RESTRICTED_DOMAINS.some(
+    (domain) => hostname === domain || hostname.endsWith(`.${domain}`)
+  );
+}
+
+/**
+ * Normalizes a portal URL into a stable `hostname + path` key for strict deduplication.
+ */
+export function normalizePortalHostPath(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return null;
+  }
+  const host = parsed.hostname.replace(/^www\./i, "").replace(/\.+$/, "").toLowerCase();
+  if (!host) return null;
+  const cleanPath = parsed.pathname.replace(/\/+$/, "").toLowerCase();
+  return cleanPath ? `${host}${cleanPath}` : host;
+}
+
+export interface ResolveCompanyCareerPortalInput {
+  companyName: string;
+  companyUrl?: string | null;
+  applyUrl?: string | null;
+  hintUrl?: string | null;
+  fetchFn?: typeof fetch;
+  lookup?: DnsLookupFn;
+  timeoutMs?: number;
+}
+
+export interface ResolvedCareerPortal {
+  sourceType: "greenhouse" | "lever" | "ashby" | "generic_career_page";
+  sourceIdentifier: string | null;
+  baseUrl: string;
+  displayName: string;
+  resolutionMethod:
+    | "ats_url"
+    | "ats_html_link"
+    | "career_page_html"
+    | "company_careers_guess";
+}
+
+interface AtsBoardCandidate {
+  sourceType: "greenhouse" | "lever" | "ashby";
+  slug: string;
+  canonicalBaseUrl: string;
+  probeUrl: string;
+  label: string;
+}
+
+function extractAtsCandidateFromUrl(rawUrl: string): AtsBoardCandidate | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return null;
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const segments = parsed.pathname
+    .split("/")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (
+    host === "boards.greenhouse.io" ||
+    host === "job-boards.greenhouse.io"
+  ) {
+    const slug = segments[0]?.toLowerCase();
+    if (slug && /^[a-z0-9_-]+$/i.test(slug) && !RESERVED_ATS_SLUGS.has(slug)) {
+      return {
+        sourceType: "greenhouse",
+        slug,
+        canonicalBaseUrl: `https://boards.greenhouse.io/${slug}`,
+        probeUrl: `https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(slug)}/jobs`,
+        label: "Greenhouse",
+      };
+    }
+  }
+
+  if (
+    host === "boards-api.greenhouse.io" &&
+    segments[0] === "v1" &&
+    segments[1] === "boards" &&
+    segments[2]
+  ) {
+    const slug = segments[2].toLowerCase();
+    if (/^[a-z0-9_-]+$/i.test(slug) && !RESERVED_ATS_SLUGS.has(slug)) {
+      return {
+        sourceType: "greenhouse",
+        slug,
+        canonicalBaseUrl: `https://boards.greenhouse.io/${slug}`,
+        probeUrl: `https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(slug)}/jobs`,
+        label: "Greenhouse",
+      };
+    }
+  }
+
+  if (host === "jobs.lever.co") {
+    const slug = segments[0]?.toLowerCase();
+    if (slug && /^[a-z0-9_-]+$/i.test(slug) && !RESERVED_ATS_SLUGS.has(slug)) {
+      return {
+        sourceType: "lever",
+        slug,
+        canonicalBaseUrl: `https://jobs.lever.co/${slug}`,
+        probeUrl: `https://api.lever.co/v0/postings/${encodeURIComponent(slug)}?mode=json&limit=1`,
+        label: "Lever",
+      };
+    }
+  }
+
+  if (
+    host === "api.lever.co" &&
+    segments[0] === "v0" &&
+    segments[1] === "postings" &&
+    segments[2]
+  ) {
+    const slug = segments[2].toLowerCase();
+    if (/^[a-z0-9_-]+$/i.test(slug) && !RESERVED_ATS_SLUGS.has(slug)) {
+      return {
+        sourceType: "lever",
+        slug,
+        canonicalBaseUrl: `https://jobs.lever.co/${slug}`,
+        probeUrl: `https://api.lever.co/v0/postings/${encodeURIComponent(slug)}?mode=json&limit=1`,
+        label: "Lever",
+      };
+    }
+  }
+
+  if (host === "jobs.ashbyhq.com") {
+    const slug = segments[0]?.toLowerCase();
+    if (slug && /^[a-z0-9_.-]+$/i.test(slug) && !RESERVED_ATS_SLUGS.has(slug)) {
+      return {
+        sourceType: "ashby",
+        slug,
+        canonicalBaseUrl: `https://jobs.ashbyhq.com/${slug}`,
+        probeUrl: `https://api.ashbyhq.com/posting-api/job-board/${encodeURIComponent(slug)}`,
+        label: "Ashby",
+      };
+    }
+  }
+
+  if (
+    host === "api.ashbyhq.com" &&
+    segments[0] === "posting-api" &&
+    segments[1] === "job-board" &&
+    segments[2]
+  ) {
+    const slug = segments[2].toLowerCase();
+    if (/^[a-z0-9_.-]+$/i.test(slug) && !RESERVED_ATS_SLUGS.has(slug)) {
+      return {
+        sourceType: "ashby",
+        slug,
+        canonicalBaseUrl: `https://jobs.ashbyhq.com/${slug}`,
+        probeUrl: `https://api.ashbyhq.com/posting-api/job-board/${encodeURIComponent(slug)}`,
+        label: "Ashby",
+      };
+    }
+  }
+
+  return null;
+}
+
+async function probeAtsBoardLive(
+  candidate: AtsBoardCandidate,
+  options: {
+    fetchFn?: typeof fetch;
+    lookup?: DnsLookupFn;
+    timeoutMs: number;
+  }
+): Promise<boolean> {
+  try {
+    const res = await safeFetchPublicUrl(candidate.probeUrl, {
+      method: "GET",
+      fetchImpl: options.fetchFn,
+      lookup: options.lookup,
+      timeoutMs: options.timeoutMs,
+      maxBytes: 2 * 1024 * 1024,
+      headers: {
+        "User-Agent": DEFAULT_CONNECTOR_USER_AGENT,
+        Accept: "application/json",
+      },
+    });
+    if (res.status < 200 || res.status >= 300) {
+      return false;
+    }
+    const parsed = JSON.parse(res.text()) as unknown;
+    if (candidate.sourceType === "lever") {
+      return Array.isArray(parsed);
+    }
+    return (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      Array.isArray((parsed as { jobs?: unknown }).jobs)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function cleanTrackingFromUrl(rawUrl: string): string {
+  const parsed = new URL(rawUrl);
+  for (const key of Array.from(parsed.searchParams.keys())) {
+    if (TRACKING_PARAMS_SET.has(key.toLowerCase())) {
+      parsed.searchParams.delete(key);
+    }
+  }
+  parsed.hash = "";
+  return parsed.toString().replace(/\/+$/, parsed.pathname === "/" ? "/" : "");
+}
+
+function canonicalizeCareerRootUrl(rawUrl: string): string {
+  const cleaned = cleanTrackingFromUrl(rawUrl);
+  const parsed = new URL(cleaned);
+  const segments = parsed.pathname.split("/").filter(Boolean);
+  if (segments.length >= 2) {
+    const first = segments[0].toLowerCase();
+    if (
+      (first === "careers" || first === "jobs" || first === "openings") &&
+      (segments[1].includes("-") || /\d/.test(segments[1]))
+    ) {
+      parsed.pathname = `/${first}`;
+      parsed.search = "";
+      return parsed.toString();
+    }
+  }
+  return cleaned;
+}
+
+function isLikelyCareerPageUrl(
+  rawUrl: string,
+  companySlug: string,
+  companyHost: string | null
+): boolean {
+  if (isNonOriginalCareerPortalUrl(rawUrl)) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+
+  const host = parsed.hostname.replace(/^www\./i, "").toLowerCase();
+  const path = parsed.pathname.toLowerCase();
+
+  if (host.startsWith("careers.") || host.startsWith("jobs.")) {
+    return true;
+  }
+  if (
+    /\/(careers?|jobs|openings|positions|work-with-us|join-us|join|opportunities)(\/|$)/i.test(
+      path
+    )
+  ) {
+    return true;
+  }
+  if (
+    companyHost &&
+    (host === companyHost || host.endsWith(`.${companyHost}`)) &&
+    path.includes("career")
+  ) {
+    return true;
+  }
+  if (
+    companySlug.length >= 3 &&
+    host.includes(companySlug) &&
+    (path.includes("career") || path.includes("job"))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function extractLinksFromHtml(html: string, baseUrl: string): string[] {
+  const found = new Set<string>();
+  const addCandidate = (raw: string | undefined) => {
+    if (!raw) return;
+    const trimmed = raw.trim();
+    if (
+      !trimmed ||
+      trimmed.startsWith("#") ||
+      trimmed.startsWith("mailto:") ||
+      trimmed.startsWith("tel:") ||
+      trimmed.startsWith("javascript:")
+    ) {
+      return;
+    }
+    try {
+      const resolved = new URL(trimmed, baseUrl);
+      if (resolved.protocol === "http:" || resolved.protocol === "https:") {
+        found.add(resolved.toString());
+      }
+    } catch {
+      // Ignore malformed hrefs
+    }
+  };
+
+  for (const m of html.matchAll(/(?:href|content|src)\s*=\s*["']([^"']+)["']/gi)) {
+    addCandidate(m[1]);
+  }
+  for (const m of html.matchAll(
+    /https?:\/\/(?:boards\.greenhouse\.io|job-boards\.greenhouse\.io|jobs\.lever\.co|jobs\.ashbyhq\.com)\/[a-z0-9_.-]+(?:\/[a-z0-9_.-]*)*/gi
+  )) {
+    addCandidate(m[0]);
+  }
+
+  return Array.from(found);
+}
+
+/**
+ * Resolves a company's original career portal (public Greenhouse/Lever/Ashby board
+ * or the company's own `/careers` page) from an aggregator URL, apply URL, or company website.
+ * Rejects localhost/private IPs via `validatePublicHttpUrl` and never fetches or promotes
+ * restricted/aggregator domains (`linkedin.com`, `naukri.com`, `indeed.com`, `remotive.com`, etc.).
+ */
+export async function resolveCompanyCareerPortal(
+  input: ResolveCompanyCareerPortalInput
+): Promise<ResolvedCareerPortal | null> {
+  const companyName = input.companyName.trim();
+  if (!companyName) return null;
+
+  const timeoutMs = input.timeoutMs ?? 8_000;
+  const companySlug = normalizeCompanyName(companyName).replace(/\s+/g, "");
+  const rawCandidates = [input.applyUrl, input.hintUrl, input.companyUrl]
+    .map((v) => (typeof v === "string" ? v.trim() : ""))
+    .filter(Boolean);
+
+  const uniqueCandidates = Array.from(new Set(rawCandidates));
+  const companyHost = (() => {
+    if (!input.companyUrl) return null;
+    try {
+      return new URL(input.companyUrl.trim()).hostname
+        .replace(/^www\./i, "")
+        .toLowerCase();
+    } catch {
+      return null;
+    }
+  })();
+
+  const safeFetchableUrls: string[] = [];
+
+  for (const candidateUrl of uniqueCandidates) {
+    if (isRestrictedAutomatedSourceUrl(candidateUrl)) {
+      continue;
+    }
+    try {
+      await validatePublicHttpUrl(candidateUrl, { lookup: input.lookup });
+    } catch {
+      continue;
+    }
+
+    const directAts = extractAtsCandidateFromUrl(candidateUrl);
+    if (directAts) {
+      const live = await probeAtsBoardLive(directAts, {
+        fetchFn: input.fetchFn,
+        lookup: input.lookup,
+        timeoutMs,
+      });
+      if (live) {
+        return {
+          sourceType: directAts.sourceType,
+          sourceIdentifier: directAts.slug,
+          baseUrl: directAts.canonicalBaseUrl,
+          displayName: `${companyName} (${directAts.label})`,
+          resolutionMethod: "ats_url",
+        };
+      }
+    }
+
+    safeFetchableUrls.push(candidateUrl);
+  }
+
+  const probedAtsKeys = new Set<string>();
+  const careerPageCandidates: string[] = [];
+
+  for (const urlToInspect of safeFetchableUrls) {
+    if (isRestrictedAutomatedSourceUrl(urlToInspect)) continue;
+    let res;
+    try {
+      res = await safeFetchPublicUrl(urlToInspect, {
+        method: "GET",
+        fetchImpl: input.fetchFn,
+        lookup: input.lookup,
+        timeoutMs,
+        maxBytes: 1024 * 1024,
+        headers: {
+          "User-Agent": DEFAULT_CONNECTOR_USER_AGENT,
+          Accept: "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+        },
+      });
+    } catch {
+      continue;
+    }
+
+    if (res.status < 200 || res.status >= 300) {
+      continue;
+    }
+
+    const finalAts = extractAtsCandidateFromUrl(res.url);
+    if (finalAts) {
+      const key = `${finalAts.sourceType}:${finalAts.slug}`;
+      if (!probedAtsKeys.has(key)) {
+        probedAtsKeys.add(key);
+        const live = await probeAtsBoardLive(finalAts, {
+          fetchFn: input.fetchFn,
+          lookup: input.lookup,
+          timeoutMs,
+        });
+        if (live) {
+          return {
+            sourceType: finalAts.sourceType,
+            sourceIdentifier: finalAts.slug,
+            baseUrl: finalAts.canonicalBaseUrl,
+            displayName: `${companyName} (${finalAts.label})`,
+            resolutionMethod: "ats_url",
+          };
+        }
+      }
+    }
+
+    const html = res.text();
+    const links = extractLinksFromHtml(html, res.url);
+
+    for (const link of links) {
+      if (isRestrictedAutomatedSourceUrl(link)) continue;
+      const ats = extractAtsCandidateFromUrl(link);
+      if (ats) {
+        const key = `${ats.sourceType}:${ats.slug}`;
+        if (probedAtsKeys.has(key)) continue;
+        probedAtsKeys.add(key);
+        try {
+          await validatePublicHttpUrl(ats.probeUrl, { lookup: input.lookup });
+        } catch {
+          continue;
+        }
+        const live = await probeAtsBoardLive(ats, {
+          fetchFn: input.fetchFn,
+          lookup: input.lookup,
+          timeoutMs,
+        });
+        if (live) {
+          return {
+            sourceType: ats.sourceType,
+            sourceIdentifier: ats.slug,
+            baseUrl: ats.canonicalBaseUrl,
+            displayName: `${companyName} (${ats.label})`,
+            resolutionMethod: "ats_html_link",
+          };
+        }
+      } else if (isLikelyCareerPageUrl(link, companySlug, companyHost)) {
+        careerPageCandidates.push(link);
+      }
+    }
+
+    if (isLikelyCareerPageUrl(res.url, companySlug, companyHost)) {
+      const cleanRoot = canonicalizeCareerRootUrl(res.url);
+      if (!isNonOriginalCareerPortalUrl(cleanRoot)) {
+        return {
+          sourceType: "generic_career_page",
+          sourceIdentifier: normalizePortalHostPath(cleanRoot),
+          baseUrl: cleanRoot,
+          displayName: `${companyName} Careers`,
+          resolutionMethod: "career_page_html",
+        };
+      }
+    }
+  }
+
+  for (const cand of Array.from(new Set(careerPageCandidates))) {
+    if (isNonOriginalCareerPortalUrl(cand)) continue;
+    try {
+      const res = await safeFetchPublicUrl(cand, {
+        method: "GET",
+        fetchImpl: input.fetchFn,
+        lookup: input.lookup,
+        timeoutMs,
+        maxBytes: 512 * 1024,
+        headers: {
+          "User-Agent": DEFAULT_CONNECTOR_USER_AGENT,
+          Accept: "text/html,application/xhtml+xml,*/*;q=0.8",
+        },
+      });
+      if (res.status >= 200 && res.status < 300 && !isNonOriginalCareerPortalUrl(res.url)) {
+        const atsRedirect = extractAtsCandidateFromUrl(res.url);
+        if (atsRedirect) {
+          const live = await probeAtsBoardLive(atsRedirect, {
+            fetchFn: input.fetchFn,
+            lookup: input.lookup,
+            timeoutMs,
+          });
+          if (live) {
+            return {
+              sourceType: atsRedirect.sourceType,
+              sourceIdentifier: atsRedirect.slug,
+              baseUrl: atsRedirect.canonicalBaseUrl,
+              displayName: `${companyName} (${atsRedirect.label})`,
+              resolutionMethod: "ats_html_link",
+            };
+          }
+        }
+        const cleanRoot = canonicalizeCareerRootUrl(res.url);
+        return {
+          sourceType: "generic_career_page",
+          sourceIdentifier: normalizePortalHostPath(cleanRoot),
+          baseUrl: cleanRoot,
+          displayName: `${companyName} Careers`,
+          resolutionMethod: "career_page_html",
+        };
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  if (input.companyUrl && !isNonOriginalCareerPortalUrl(input.companyUrl)) {
+    try {
+      const { url } = await validatePublicHttpUrl(input.companyUrl.trim(), {
+        lookup: input.lookup,
+      });
+      for (const suffix of ["/careers", "/jobs"]) {
+        const probeUrl = `${url.origin}${suffix}`;
+        try {
+          const res = await safeFetchPublicUrl(probeUrl, {
+            method: "GET",
+            fetchImpl: input.fetchFn,
+            lookup: input.lookup,
+            timeoutMs,
+            maxBytes: 512 * 1024,
+            headers: {
+              "User-Agent": DEFAULT_CONNECTOR_USER_AGENT,
+              Accept: "text/html,application/xhtml+xml,*/*;q=0.8",
+            },
+          });
+          if (
+            res.status >= 200 &&
+            res.status < 300 &&
+            !isNonOriginalCareerPortalUrl(res.url)
+          ) {
+            const cleanRoot = canonicalizeCareerRootUrl(res.url);
+            return {
+              sourceType: "generic_career_page",
+              sourceIdentifier: normalizePortalHostPath(cleanRoot),
+              baseUrl: cleanRoot,
+              displayName: `${companyName} Careers`,
+              resolutionMethod: "company_careers_guess",
+            };
+          }
+        } catch {
+          continue;
+        }
+      }
+    } catch {
+      // Invalid or blocked companyUrl
+    }
+  }
+
+  return null;
+}
+
+export interface UpsertDiscoveredCompanySourceResult {
+  created: boolean;
+  promoted: boolean;
+  reason:
+    | "created"
+    | "already_exists"
+    | "rejected"
+    | "blocked_domain"
+    | "scan_cap_reached"
+    | "total_cap_reached";
+  source: SerializedSource | null;
+}
+
+function resolveOrCreateCompanyRecord(
+  companyName: string,
+  portalBaseUrl: string,
+  sourceType: ResolvedCareerPortal["sourceType"],
+  db: AppDatabase
+): string {
+  const normalized = normalizeCompanyName(companyName) || companyName.trim().toLowerCase();
+  const existing = db
+    .select({ id: companies.id })
+    .from(companies)
+    .where(eq(companies.normalizedName, normalized))
+    .get();
+  if (existing) {
+    return existing.id;
+  }
+
+  const nowIso = new Date().toISOString();
+  const id = crypto.randomUUID();
+  const website =
+    sourceType === "generic_career_page"
+      ? (() => {
+          try {
+            return new URL(portalBaseUrl).origin;
+          } catch {
+            return null;
+          }
+        })()
+      : null;
+
+  db.insert(companies)
+    .values({
+      id,
+      canonicalName: companyName.trim(),
+      normalizedName: normalized,
+      website,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    })
+    .run();
+
+  return id;
+}
+
+/**
+ * Deduplicates and upserts a discovered company career portal into `job_sources`
+ * with daily (`1440m` default) refresh interval, `origin = 'discovery_scan'`,
+ * promotion mode (`auto_enable` vs `pending` review queue), and scan/total caps.
+ */
+export function upsertDiscoveredCompanySource(params: {
+  resolvedPortal: ResolvedCareerPortal;
+  companyName: string;
+  scanId?: string | null;
+  settings?: AppSettings;
+  db?: AppDatabase;
+}): UpsertDiscoveredCompanySourceResult {
+  const db = params.db ?? getDb();
+  const settings = params.settings ?? getSettings(db);
+  const { resolvedPortal, companyName } = params;
+  const scanId = params.scanId ?? null;
+
+  if (isNonOriginalCareerPortalUrl(resolvedPortal.baseUrl)) {
+    return {
+      created: false,
+      promoted: false,
+      reason: "blocked_domain",
+      source: null,
+    };
+  }
+
+  const normalizedUrl = validateSafeUrlSyntax(resolvedPortal.baseUrl)!;
+  const sourceIdentifier =
+    resolvedPortal.sourceIdentifier?.trim() ||
+    normalizePortalHostPath(normalizedUrl);
+  const incomingHostPath = normalizePortalHostPath(normalizedUrl);
+
+  const allSources = db.select().from(jobSources).all();
+  for (const row of allSources) {
+    const cfg = parseConfigJson(row.configJson);
+
+    const sameTypeAndId =
+      sourceIdentifier !== null &&
+      row.sourceType === resolvedPortal.sourceType &&
+      row.sourceIdentifier?.toLowerCase() === sourceIdentifier.toLowerCase();
+
+    const rowHostPath = normalizePortalHostPath(row.baseUrl);
+    const sameHostPath =
+      incomingHostPath !== null &&
+      rowHostPath !== null &&
+      rowHostPath === incomingHostPath;
+
+    if (sameTypeAndId || sameHostPath) {
+      if (isArchivedConfig(cfg)) {
+        return {
+          created: false,
+          promoted: false,
+          reason: "already_exists",
+          source: null,
+        };
+      }
+      return {
+        created: false,
+        promoted: false,
+        reason: row.approvalStatus === "rejected" ? "rejected" : "already_exists",
+        source: serializeSourceRow(row),
+      };
+    }
+  }
+
+  if (scanId) {
+    const scanCount = allSources.filter((s) => {
+      const cfg = parseConfigJson(s.configJson);
+      return !isArchivedConfig(cfg) && s.discoveredViaScanId === scanId;
+    }).length;
+    if (scanCount >= settings.discovery.maxNewSourcesPerScan) {
+      return {
+        created: false,
+        promoted: false,
+        reason: "scan_cap_reached",
+        source: null,
+      };
+    }
+  }
+
+  const autoTotalCount = allSources.filter((s) => {
+    const cfg = parseConfigJson(s.configJson);
+    return (
+      !isArchivedConfig(cfg) &&
+      s.origin === "discovery_scan" &&
+      s.approvalStatus !== "rejected"
+    );
+  }).length;
+  if (autoTotalCount >= settings.discovery.maxAutoSourcesTotal) {
+    return {
+      created: false,
+      promoted: false,
+      reason: "total_cap_reached",
+      source: null,
+    };
+  }
+
+  const autoEnable = settings.discovery.promotionMode === "auto_enable";
+  const minRule = SOURCE_REFRESH_RULES[resolvedPortal.sourceType].minMinutes;
+  const refreshIntervalMinutes = Math.max(
+    minRule,
+    settings.discovery.defaultIntervalMinutes
+  );
+  const companyId = resolveOrCreateCompanyRecord(
+    companyName,
+    normalizedUrl,
+    resolvedPortal.sourceType,
+    db
+  );
+  const nowIso = new Date().toISOString();
+  const id = crypto.randomUUID();
+
+  db.insert(jobSources)
+    .values({
+      id,
+      sourceType: resolvedPortal.sourceType,
+      displayName: resolvedPortal.displayName,
+      companyId,
+      sourceIdentifier,
+      baseUrl: normalizedUrl,
+      configJson: JSON.stringify({
+        archived: false,
+        resolutionMethod: resolvedPortal.resolutionMethod,
+      }),
+      enabled: autoEnable,
+      refreshIntervalMinutes,
+      healthState: autoEnable ? "untested" : "paused",
+      consecutiveFailures: 0,
+      origin: "discovery_scan",
+      discoveredViaScanId: scanId,
+      approvalStatus: autoEnable ? "approved" : "pending",
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    })
+    .run();
+
+  const createdRow = db
+    .select()
+    .from(jobSources)
+    .where(eq(jobSources.id, id))
+    .get()!;
+
+  return {
+    created: true,
+    promoted: true,
+    reason: "created",
+    source: serializeSourceRow(createdRow),
+  };
 }

@@ -44,28 +44,37 @@ import {
   deleteSearchProfile,
   deleteSearchProfileSkill,
   getSearchProfile,
+  listCareerPersonas,
   listSearchProfiles,
   listSearchProfileSkills,
   updateSearchProfile,
   updateSearchProfileSkill,
 } from "./api";
 import {
+  CANONICAL_SENIORITIES,
+  CANONICAL_SENIORITY_LABELS,
   createEmptyProfileFormInput,
+  DEFAULT_ALLOWED_SENIORITIES,
   DEFAULT_RANKING_WEIGHTS,
+  DEFAULT_SEARCH_PROFILE_LOCATIONS,
+  DEFAULT_SEARCH_PROFILE_WORKPLACE_TYPES,
   DEFAULT_SECTION_ORDER,
   PROFILE_WORKPLACE_TYPES,
   SKILL_FILTER_MODES,
   SKILL_PREFERENCES,
   sumRankingWeights,
+  type CanonicalSeniority,
   type ProfileWorkplaceType,
   type SalaryPeriodOption,
   type SearchProfileFormInput,
+  type SearchProfilePersonaOption,
   type SearchProfileRankingWeights,
   type SearchProfileRecord,
   type SearchProfileSkill,
   type SearchProfileSkillInput,
   type SkillFilterMode,
   type SkillPreference,
+  type TreatUnspecifiedSeniorityAs,
 } from "./types";
 
 const SENIORITY_PRESETS = [
@@ -131,11 +140,22 @@ function profileToFormInput(profile: SearchProfileRecord): SearchProfileFormInpu
   return {
     name: profile.name,
     enabled: profile.enabled,
+    personaId: profile.personaId ?? null,
     targetTitles: [...profile.targetTitles],
     titleAliases: [...profile.titleAliases],
     targetSeniority: [...profile.targetSeniority],
+    allowedSeniorities:
+      profile.allowedSeniorities.length > 0
+        ? [...profile.allowedSeniorities]
+        : [...DEFAULT_ALLOWED_SENIORITIES],
+    seniorityHardFilter: profile.seniorityHardFilter,
+    treatUnspecifiedSeniorityAs: profile.treatUnspecifiedSeniorityAs,
     minYearsExperience: profile.minYearsExperience,
     maxYearsExperience: profile.maxYearsExperience,
+    experienceMinYears: profile.experienceMinYears ?? profile.minYearsExperience,
+    experienceMaxYears: profile.experienceMaxYears ?? profile.maxYearsExperience,
+    experienceHardFilter:
+      profile.experienceHardFilter || profile.hardFilters.yearsExperienceHard,
     locations: [...profile.locations],
     excludedLocations: [...profile.excludedLocations],
     remoteEligibleCountries: [...profile.remoteEligibleCountries],
@@ -354,6 +374,7 @@ export function SearchProfilesWorkbench() {
   } = useWorkspace();
 
   const [profiles, setProfiles] = React.useState<SearchProfileRecord[]>([]);
+  const [personas, setPersonas] = React.useState<SearchProfilePersonaOption[]>([]);
   const [sources, setSources] = React.useState<JobSourceItem[]>([]);
   const [loadingList, setLoadingList] = React.useState(true);
   const [listError, setListError] = React.useState<string | null>(null);
@@ -415,12 +436,14 @@ export function SearchProfilesWorkbench() {
     setLoadingList(true);
     setListError(null);
     try {
-      const [loadedProfiles, loadedSources] = await Promise.all([
+      const [loadedProfiles, loadedSources, loadedPersonas] = await Promise.all([
         listSearchProfiles(),
         listSources().catch(() => [] as JobSourceItem[]),
+        listCareerPersonas().catch(() => [] as SearchProfilePersonaOption[]),
       ]);
       setProfiles(loadedProfiles);
       setSources(loadedSources);
+      setPersonas(loadedPersonas);
 
       if (loadedProfiles.length === 0) {
         setSelectedId("new");
@@ -451,11 +474,13 @@ export function SearchProfilesWorkbench() {
     Promise.all([
       listSearchProfiles(),
       listSources().catch(() => [] as JobSourceItem[]),
+      listCareerPersonas().catch(() => [] as SearchProfilePersonaOption[]),
     ])
-      .then(async ([loadedProfiles, loadedSources]) => {
+      .then(async ([loadedProfiles, loadedSources, loadedPersonas]) => {
         if (!active) return;
         setProfiles(loadedProfiles);
         setSources(loadedSources);
+        setPersonas(loadedPersonas);
         setListError(null);
 
         if (loadedProfiles.length === 0) {
@@ -994,20 +1019,22 @@ export function SearchProfilesWorkbench() {
                   <div className="flex flex-wrap gap-2">
                     <HardModeToggle
                       label="Seniority"
-                      isHard={form.hardFilters.seniorityHard}
+                      isHard={form.seniorityHardFilter}
                       onChange={(seniorityHard) =>
                         setForm((prev) => ({
                           ...prev,
+                          seniorityHardFilter: seniorityHard,
                           hardFilters: { ...prev.hardFilters, seniorityHard },
                         }))
                       }
                     />
                     <HardModeToggle
                       label="Years"
-                      isHard={form.hardFilters.yearsExperienceHard}
+                      isHard={form.experienceHardFilter}
                       onChange={(yearsExperienceHard) =>
                         setForm((prev) => ({
                           ...prev,
+                          experienceHardFilter: yearsExperienceHard,
                           hardFilters: {
                             ...prev.hardFilters,
                             yearsExperienceHard,
@@ -1019,7 +1046,7 @@ export function SearchProfilesWorkbench() {
                 </div>
 
                 <div className="grid gap-4 sm:grid-cols-2">
-                  <div className="space-y-1.5 sm:col-span-2">
+                  <div className="space-y-1.5">
                     <label
                       htmlFor="profile-name"
                       className="block text-[13px] font-medium text-[var(--text-primary)]"
@@ -1035,6 +1062,39 @@ export function SearchProfilesWorkbench() {
                       placeholder="e.g. Backend Engineer, AI Systems, Remote Full Stack"
                       invalid={form.name.trim().length === 0}
                     />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="linked-persona"
+                      className="block text-[13px] font-medium text-[var(--text-primary)]"
+                    >
+                      Linked Role Persona
+                    </label>
+                    <Select
+                      value={form.personaId ?? "__none__"}
+                      onValueChange={(val) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          personaId: val === "__none__" ? null : val,
+                        }))
+                      }
+                    >
+                      <SelectTrigger id="linked-persona">
+                        <SelectValue placeholder="Inherit Default Profile" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="__none__">
+                          Default / Inherit Master Profile
+                        </SelectItem>
+                        {personas.map((p) => (
+                          <SelectItem key={p.id} value={p.id}>
+                            {p.name}
+                            {p.isDefault ? " (Default)" : ""}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
                   </div>
 
                   <TagListInput
@@ -1058,9 +1118,143 @@ export function SearchProfilesWorkbench() {
                   />
                 </div>
 
+                <div className="space-y-3 rounded-[6px] border border-[var(--border)] bg-[var(--canvas)] p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[13px] font-medium text-[var(--text-primary)]">
+                      Allowed seniorities (canonical matching)
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setForm((prev) => ({
+                            ...prev,
+                            allowedSeniorities: [...DEFAULT_ALLOWED_SENIORITIES],
+                            seniorityHardFilter: true,
+                            hardFilters: { ...prev.hardFilters, seniorityHard: true },
+                          }))
+                        }
+                        className="rounded-[4px] border border-[var(--border)] bg-[var(--surface-raised)] px-2 py-1 text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                      >
+                        Preset: SDE2 / SDE3 / Senior SDE
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setForm((prev) => ({
+                            ...prev,
+                            allowedSeniorities: ["entry_sde1", "sde2"],
+                          }))
+                        }
+                        className="rounded-[4px] border border-[var(--border)] bg-[var(--surface-raised)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      >
+                        Entry &amp; SDE2
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setForm((prev) => ({
+                            ...prev,
+                            allowedSeniorities: ["staff", "principal", "lead_architect"],
+                          }))
+                        }
+                        className="rounded-[4px] border border-[var(--border)] bg-[var(--surface-raised)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      >
+                        Staff / Principal+
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {CANONICAL_SENIORITIES.map((tier: CanonicalSeniority) => {
+                      const active = form.allowedSeniorities.includes(tier);
+                      return (
+                        <button
+                          key={tier}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() =>
+                            setForm((prev) => {
+                              const exists = prev.allowedSeniorities.includes(tier);
+                              const next = exists
+                                ? prev.allowedSeniorities.filter((x) => x !== tier)
+                                : [...prev.allowedSeniorities, tier];
+                              return {
+                                ...prev,
+                                allowedSeniorities: next,
+                              };
+                            })
+                          }
+                          className={cn(
+                            "h-8 rounded-[4px] border px-2.5 text-[13px] font-medium transition-colors",
+                            active
+                              ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                              : "border-[var(--control-border)] bg-[var(--surface-raised)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                          )}
+                        >
+                          {CANONICAL_SENIORITY_LABELS[tier]}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex flex-col justify-between gap-3 border-t border-[var(--border)] pt-2.5 sm:flex-row sm:items-center">
+                    <div className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+                      <Switch
+                        checked={form.seniorityHardFilter}
+                        onCheckedChange={(checked) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            seniorityHardFilter: checked,
+                            hardFilters: { ...prev.hardFilters, seniorityHard: checked },
+                          }))
+                        }
+                        aria-label="Enforce seniority as hard filter"
+                      />
+                      <span>
+                        Hard filter: exclude jobs outside selected seniorities (Intern, Staff, Principal, etc.)
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <label
+                        htmlFor="unspecified-seniority-policy"
+                        className="text-[12px] font-medium text-[var(--text-secondary)]"
+                      >
+                        If unspecified:
+                      </label>
+                      <Select
+                        value={form.treatUnspecifiedSeniorityAs}
+                        onValueChange={(val) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            treatUnspecifiedSeniorityAs:
+                              val as TreatUnspecifiedSeniorityAs,
+                          }))
+                        }
+                      >
+                        <SelectTrigger
+                          id="unspecified-seniority-policy"
+                          className="h-8 w-[200px] text-[12px]"
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="allow_soft_review">
+                            Allow for soft review
+                          </SelectItem>
+                          <SelectItem value="exclude">
+                            Exclude unspecified
+                          </SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  </div>
+                </div>
+
                 <div className="space-y-2">
                   <span className="block text-[13px] font-medium text-[var(--text-primary)]">
-                    Target seniority
+                    Additional title seniority tags (optional)
                   </span>
                   <div className="flex flex-wrap gap-1.5">
                     {SENIORITY_PRESETS.map((level) => {
@@ -1106,13 +1300,16 @@ export function SearchProfilesWorkbench() {
                       type="number"
                       min={0}
                       max={80}
-                      value={form.minYearsExperience ?? ""}
-                      onChange={(e) =>
+                      value={form.experienceMinYears ?? ""}
+                      onChange={(e) => {
+                        const val = parseNullableNumber(e.target.value);
                         setForm((prev) => ({
                           ...prev,
-                          minYearsExperience: parseNullableNumber(e.target.value),
-                        }))
-                      }
+                          experienceMinYears: val,
+                          minYearsExperience:
+                            val !== null ? Math.round(val) : null,
+                        }));
+                      }}
                       placeholder="Optional"
                       className="font-data"
                     />
@@ -1129,13 +1326,16 @@ export function SearchProfilesWorkbench() {
                       type="number"
                       min={0}
                       max={80}
-                      value={form.maxYearsExperience ?? ""}
-                      onChange={(e) =>
+                      value={form.experienceMaxYears ?? ""}
+                      onChange={(e) => {
+                        const val = parseNullableNumber(e.target.value);
                         setForm((prev) => ({
                           ...prev,
-                          maxYearsExperience: parseNullableNumber(e.target.value),
-                        }))
-                      }
+                          experienceMaxYears: val,
+                          maxYearsExperience:
+                            val !== null ? Math.round(val) : null,
+                        }));
+                      }}
                       placeholder="Optional"
                       invalid={yearsRangeInvalid}
                       className="font-data"
@@ -1430,9 +1630,24 @@ export function SearchProfilesWorkbench() {
 
               {/* 3. Geography, Work Mode & Employment */}
               <section className="space-y-4 border-b border-[var(--border)] pb-6">
-                <h4 className="text-[14px] font-semibold text-[var(--text-primary)]">
-                  3. Geography, work mode &amp; employment
-                </h4>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="text-[14px] font-semibold text-[var(--text-primary)]">
+                    3. Geography, work mode &amp; employment
+                  </h4>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setForm((prev) => ({
+                        ...prev,
+                        locations: [...DEFAULT_SEARCH_PROFILE_LOCATIONS],
+                        workplaceTypes: [...DEFAULT_SEARCH_PROFILE_WORKPLACE_TYPES],
+                      }))
+                    }
+                    className="rounded-[4px] border border-[var(--border)] bg-[var(--surface-raised)] px-2.5 py-1 text-[12px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                  >
+                    Preset: India + Remote &amp; All Work Modes
+                  </button>
+                </div>
 
                 <div className="space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">

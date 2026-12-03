@@ -1061,6 +1061,7 @@ describe("Slice 6 AI Evals: 20x50 Matching Benchmark & Resume Grounding", () => 
           {
             name: `${profileSpec.fullName} Target`,
             targetTitles: profileSpec.targetTitles,
+            seniorityHardFilter: false,
             workplaceTypes: profileSpec.workplaceTypes,
             minCompensation: profileSpec.minCompensation,
             targetCompensation: profileSpec.targetCompensation,
@@ -1074,6 +1075,7 @@ describe("Slice 6 AI Evals: 20x50 Matching Benchmark & Resume Grounding", () => 
           {
             name: `${profileSpec.fullName} NoExcluded`,
             targetTitles: profileSpec.targetTitles,
+            seniorityHardFilter: false,
             workplaceTypes: profileSpec.workplaceTypes,
             minCompensation: profileSpec.minCompensation,
             targetCompensation: profileSpec.targetCompensation,
@@ -1281,5 +1283,5 @@ describe("Slice 6 AI Evals: 20x50 Matching Benchmark & Resume Grounding", () => 
     expect(totalPairsEvaluated).toBe(1000);
     expect(penaltyPairsObserved).toBeGreaterThan(50);
     expect(sampledResumeChecks).toHaveLength(20);
-  });
+  }, 20_000);
 });

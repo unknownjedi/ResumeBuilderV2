@@ -2,8 +2,14 @@ import {
   extractApiError,
   normalizeCareerProfilePayload,
   normalizeSourceDocument,
+  type BulletStrengthAuditResult,
+  type BulletVariantParentType,
+  type BulletVariantRecord,
+  type CareerPersonaRecord,
   type CareerProfilePayload,
   type ImportResumeResponse,
+  type PersonaDetailRecord,
+  type PersonaItemType,
   type ProfileEntityRoute,
   type SourceDocumentDetailResponse,
   type VerificationStatus,
@@ -304,6 +310,278 @@ export async function setEntityVerification(
       extractApiError(
         data,
         `Failed to update verification status (HTTP ${response.status}).`
+      )
+    );
+  }
+}
+
+export async function listPersonas(): Promise<CareerPersonaRecord[]> {
+  const response = await fetch("/api/personas", {
+    method: "GET",
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiError(data, `Failed to load personas (HTTP ${response.status}).`)
+    );
+  }
+  const root = asRecord(data);
+  return Array.isArray(root?.items)
+    ? (root.items as CareerPersonaRecord[])
+    : [];
+}
+
+export async function getPersonaDetail(id: string): Promise<PersonaDetailRecord> {
+  const response = await fetch(`/api/personas/${encodeURIComponent(id)}`, {
+    method: "GET",
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiError(data, `Failed to load persona detail (HTTP ${response.status}).`)
+    );
+  }
+  const root = asRecord(data);
+  if (!root?.persona) {
+    throw new Error("Server returned an unexpected persona payload.");
+  }
+  return root.persona as PersonaDetailRecord;
+}
+
+export async function createPersona(payload: {
+  name: string;
+  isDefault?: boolean;
+  customHeadline?: string | null;
+  customSummary?: string | null;
+  targetRoleFocus?: string | null;
+}): Promise<CareerPersonaRecord> {
+  const response = await fetch("/api/personas", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiError(data, `Failed to create persona (HTTP ${response.status}).`)
+    );
+  }
+  const root = asRecord(data);
+  if (!root?.persona) {
+    throw new Error("Server returned an unexpected persona payload.");
+  }
+  return root.persona as CareerPersonaRecord;
+}
+
+export async function updatePersona(
+  id: string,
+  payload: {
+    name?: string;
+    isDefault?: boolean;
+    customHeadline?: string | null;
+    customSummary?: string | null;
+    targetRoleFocus?: string | null;
+    enabled?: boolean;
+  }
+): Promise<CareerPersonaRecord> {
+  const response = await fetch(`/api/personas/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiError(data, `Failed to update persona (HTTP ${response.status}).`)
+    );
+  }
+  const root = asRecord(data);
+  if (!root?.persona) {
+    throw new Error("Server returned an unexpected persona payload.");
+  }
+  return root.persona as CareerPersonaRecord;
+}
+
+export async function deletePersona(id: string): Promise<void> {
+  const response = await fetch(`/api/personas/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    headers: { Accept: "application/json" },
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiError(data, `Failed to delete persona (HTTP ${response.status}).`)
+    );
+  }
+}
+
+export async function putPersonaItems(
+  personaId: string,
+  items: Array<{
+    itemType: PersonaItemType;
+    itemId: string;
+    included: boolean;
+    preferredVariantId: string | null;
+    sortOrder?: number;
+    priorityBoost?: number;
+  }>
+): Promise<PersonaDetailRecord> {
+  const response = await fetch(
+    `/api/personas/${encodeURIComponent(personaId)}/items`,
+    {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({ items }),
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiError(
+        data,
+        `Failed to update persona curation (HTTP ${response.status}).`
+      )
+    );
+  }
+  const root = asRecord(data);
+  if (!root?.persona) {
+    throw new Error("Server returned an unexpected persona items payload.");
+  }
+  return root.persona as PersonaDetailRecord;
+}
+
+export async function listBulletVariants(params?: {
+  parentType?: BulletVariantParentType;
+  parentId?: string;
+}): Promise<{
+  items: BulletVariantRecord[];
+  audit: BulletStrengthAuditResult | null;
+}> {
+  const search = new URLSearchParams();
+  if (params?.parentType) search.set("parentType", params.parentType);
+  if (params?.parentId) search.set("parentId", params.parentId);
+  const qs = search.toString();
+  const response = await fetch(
+    `/api/profile/bullet-variants${qs ? `?${qs}` : ""}`,
+    {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiError(
+        data,
+        `Failed to load bullet variants (HTTP ${response.status}).`
+      )
+    );
+  }
+  const root = asRecord(data);
+  return {
+    items: Array.isArray(root?.items)
+      ? (root.items as BulletVariantRecord[])
+      : [],
+    audit: (asRecord(root?.audit) as BulletStrengthAuditResult | null) ?? null,
+  };
+}
+
+export async function createBulletVariant(payload: {
+  parentType: BulletVariantParentType;
+  parentId: string;
+  variantLabel: string;
+  text: string;
+  focusTags?: string[];
+  verificationStatus?: VerificationStatus;
+}): Promise<BulletVariantRecord> {
+  const response = await fetch("/api/profile/bullet-variants", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiError(
+        data,
+        `Failed to create bullet variant (HTTP ${response.status}).`
+      )
+    );
+  }
+  const root = asRecord(data);
+  if (!root?.bulletVariant) {
+    throw new Error("Server returned an unexpected bullet variant payload.");
+  }
+  return root.bulletVariant as BulletVariantRecord;
+}
+
+export async function updateBulletVariant(
+  id: string,
+  payload: {
+    variantLabel?: string;
+    text?: string;
+    focusTags?: string[];
+    verificationStatus?: VerificationStatus;
+  }
+): Promise<BulletVariantRecord> {
+  const response = await fetch(
+    `/api/profile/bullet-variants/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(payload),
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiError(
+        data,
+        `Failed to update bullet variant (HTTP ${response.status}).`
+      )
+    );
+  }
+  const root = asRecord(data);
+  if (!root?.bulletVariant) {
+    throw new Error("Server returned an unexpected bullet variant payload.");
+  }
+  return root.bulletVariant as BulletVariantRecord;
+}
+
+export async function deleteBulletVariant(id: string): Promise<void> {
+  const response = await fetch(
+    `/api/profile/bullet-variants/${encodeURIComponent(id)}`,
+    {
+      method: "DELETE",
+      headers: { Accept: "application/json" },
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiError(
+        data,
+        `Failed to delete bullet variant (HTTP ${response.status}).`
       )
     );
   }

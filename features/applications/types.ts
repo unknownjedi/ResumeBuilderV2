@@ -153,6 +153,18 @@ export interface ApplicationAnswerRecord {
   updatedAt: string;
 }
 
+export interface ApplicationFollowupRecord {
+  id: string;
+  applicationId: string;
+  dueAt: string;
+  reminderType: string;
+  note: string | null;
+  completedAt: string | null;
+  dismissedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface SubmittedMaterialsSnapshot {
   resumeVersionId: string | null;
   resumeVersionNumber: number | null;
@@ -328,7 +340,15 @@ export function normalizeCoverLetter(raw: unknown): CoverLetterRecord | null {
     }
   }
   const scObj = asRecord(scRaw) ?? {};
-  const rawParagraphs = Array.isArray(scObj.paragraphs) ? scObj.paragraphs : [];
+  const contentObj = asRecord(obj.content);
+  const rawParagraphs =
+    Array.isArray(contentObj?.paragraphs) && contentObj.paragraphs.length > 0
+      ? contentObj.paragraphs
+      : Array.isArray(scObj.items) && scObj.items.length > 0
+        ? scObj.items
+        : Array.isArray(scObj.paragraphs)
+          ? scObj.paragraphs
+          : [];
   const paragraphs: CoverLetterParagraphItem[] = rawParagraphs
     .map((p, idx): CoverLetterParagraphItem | null => {
       if (typeof p === "string") {
@@ -352,10 +372,16 @@ export function normalizeCoverLetter(raw: unknown): CoverLetterRecord | null {
     .filter((p): p is CoverLetterParagraphItem => p !== null);
 
   const structuredContent: CoverLetterStructuredContent = {
-    greeting: asString(scObj.greeting, "Dear Hiring Team,"),
+    greeting: asString(
+      scObj.greeting ?? contentObj?.greeting,
+      "Dear Hiring Team,"
+    ),
     paragraphs,
-    closing: asString(scObj.closing, "Sincerely,"),
-    signature: asString(scObj.signature, "Candidate"),
+    closing: asString(scObj.closing ?? contentObj?.closing, "Sincerely,"),
+    signature: asString(
+      scObj.signature ?? contentObj?.signature,
+      "Candidate"
+    ),
   };
   const explicitText =
     asNullableString(obj.text) ?? asNullableString(scObj.fullText);
@@ -603,4 +629,142 @@ export function normalizeApplicationRecord(
       .map(normalizeApplicationAnswer)
       .filter((a): a is ApplicationAnswerRecord => a !== null),
   };
+}
+
+export function normalizeApplicationFollowup(
+  raw: unknown
+): ApplicationFollowupRecord | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const id = asString(obj.id);
+  const dueAt = asString(obj.dueAt);
+  if (!id || !dueAt) return null;
+  return {
+    id,
+    applicationId: asString(obj.applicationId),
+    dueAt,
+    reminderType: asString(obj.reminderType, "follow_up"),
+    note: asNullableString(obj.note),
+    completedAt: asNullableString(obj.completedAt),
+    dismissedAt: asNullableString(obj.dismissedAt),
+    createdAt: asString(obj.createdAt),
+    updatedAt: asString(obj.updatedAt),
+  };
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+/**
+ * Generates clean, ATS-safe HTML for the cover letter Fast HTML Preview iframe.
+ */
+export function buildClientCoverLetterPreviewHtml(
+  content: CoverLetterStructuredContent,
+  meta?: {
+    senderName?: string | null;
+    senderEmail?: string | null;
+    senderPhone?: string | null;
+    senderLocation?: string | null;
+    dateText?: string | null;
+    companyName?: string | null;
+    roleTitle?: string | null;
+  }
+): string {
+  const contactLine = [
+    meta?.senderEmail,
+    meta?.senderPhone,
+    meta?.senderLocation,
+  ]
+    .filter((v): v is string => Boolean(v && v.trim()))
+    .map((v) => escapeHtml(v.trim()))
+    .join(" · ");
+
+  const paragraphsHtml = content.paragraphs
+    .filter((p) => p.text.trim().length > 0)
+    .map((p) => `<p>${escapeHtml(p.text.trim())}</p>`)
+    .join("");
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #FFFFFF;
+    color: #22231F;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;
+    font-size: 10.5pt;
+    line-height: 1.5;
+  }
+  .page { padding: 20mm 20mm; }
+  header {
+    border-bottom: 1.5px solid #416653;
+    padding-bottom: 10px;
+    margin-bottom: 18px;
+  }
+  .sender-name {
+    font-size: 15pt;
+    font-weight: 700;
+    color: #111210;
+  }
+  .sender-contact {
+    margin-top: 3px;
+    font-size: 9pt;
+    color: #55584F;
+  }
+  .meta {
+    margin-bottom: 16px;
+    font-size: 9.5pt;
+    color: #55584F;
+  }
+  .role-line {
+    font-weight: 600;
+    color: #22231F;
+    margin-top: 2px;
+  }
+  p { margin: 0 0 12px 0; }
+  .closing { margin-top: 18px; }
+  .signature { font-weight: 600; margin-top: 6px; }
+</style>
+</head>
+<body>
+  <div class="page">
+    ${
+      meta?.senderName || contactLine
+        ? `<header>
+            ${meta?.senderName ? `<div class="sender-name">${escapeHtml(meta.senderName)}</div>` : ""}
+            ${contactLine ? `<div class="sender-contact">${contactLine}</div>` : ""}
+          </header>`
+        : ""
+    }
+    ${
+      meta?.dateText || meta?.companyName || meta?.roleTitle
+        ? `<div class="meta">
+            ${meta?.dateText ? `<div>${escapeHtml(meta.dateText)}</div>` : ""}
+            ${
+              meta?.companyName || meta?.roleTitle
+                ? `<div class="role-line">${escapeHtml(
+                    [meta?.roleTitle, meta?.companyName].filter(Boolean).join(" — ")
+                  )}</div>`
+                : ""
+            }
+          </div>`
+        : ""
+    }
+    <p>${escapeHtml(content.greeting)}</p>
+    ${paragraphsHtml}
+    <div class="closing">${escapeHtml(content.closing)}</div>
+    <div class="signature">${escapeHtml(content.signature)}</div>
+  </div>
+</body>
+</html>`;
 }

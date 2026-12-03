@@ -1,16 +1,24 @@
-import { ResumeApiError } from "@/features/resume-builder/api";
+import {
+  parsePreviewWarningsHeader,
+  ResumeApiError,
+  type PdfPreviewFetchResult,
+} from "@/features/resume-builder/api";
 import {
   asRecord,
   normalizeDocumentExport,
   type DocumentExportRecord,
   type ExportFormat,
+  type PaperSize,
+  type ResumeTemplateSettings,
   type UserEditedState,
 } from "@/features/resume-builder/types";
 import {
   normalizeApplicationAnswer,
+  normalizeApplicationFollowup,
   normalizeApplicationRecord,
   normalizeCoverLetter,
   type ApplicationAnswerRecord,
+  type ApplicationFollowupRecord,
   type ApplicationRecord,
   type ApplicationStatus,
   type CoverLetterLength,
@@ -87,6 +95,34 @@ export async function listApplications(params: {
   return rawList
     .map(normalizeApplicationRecord)
     .filter((a): a is ApplicationRecord => a !== null);
+}
+
+export async function getApplication(id: string): Promise<ApplicationRecord> {
+  const response = await fetch(
+    `/api/applications/${encodeURIComponent(id)}`,
+    {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw buildError(
+      data,
+      response.status,
+      `Failed to load application details (HTTP ${response.status}).`
+    );
+  }
+  const root = asRecord(data);
+  const app = normalizeApplicationRecord(root?.application ?? root);
+  if (!app) {
+    throw new ResumeApiError(
+      "Server returned an invalid application detail payload.",
+      response.status
+    );
+  }
+  return app;
 }
 
 export async function createOrEnsureApplication(input: {
@@ -207,6 +243,8 @@ export async function generateCoverLetter(
     applicationId?: string | null;
     tone?: CoverLetterTone;
     length?: CoverLetterLength;
+    regenerate?: boolean;
+    storyFactIds?: string[];
   } = {}
 ): Promise<CoverLetterRecord> {
   const response = await fetch(
@@ -421,4 +459,209 @@ export async function exportApplicationAnswers(body: {
     exportRecord?.downloadUrl ??
     null;
   return { exportRecord, downloadUrl };
+}
+
+export async function fetchCoverLetterPdfPreview(
+  id: string,
+  body: {
+    structuredContent?: CoverLetterStructuredContent;
+    text?: string;
+    templateSettings?: Partial<ResumeTemplateSettings>;
+    paperSize?: PaperSize;
+  } = {},
+  signal?: AbortSignal
+): Promise<PdfPreviewFetchResult> {
+  const response = await fetch(
+    `/api/cover-letters/${encodeURIComponent(id)}/preview-pdf`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/pdf, application/json",
+      },
+      body: JSON.stringify(body),
+      signal,
+    }
+  );
+  if (!response.ok) {
+    const data = await parseJsonSafe(response);
+    const root = asRecord(data);
+    const errObj = asRecord(root?.error);
+    const installCommand =
+      typeof errObj?.installCommand === "string"
+        ? errObj.installCommand
+        : typeof root?.installCommand === "string"
+          ? root.installCommand
+          : undefined;
+    const baseErr = buildError(
+      data,
+      response.status,
+      `Failed to render cover letter PDF preview (HTTP ${response.status}).`
+    );
+    throw new ResumeApiError(
+      baseErr.message,
+      baseErr.status,
+      baseErr.code,
+      installCommand
+        ? { ...(baseErr.details ?? {}), installCommand }
+        : baseErr.details
+    );
+  }
+
+  const buffer = await response.arrayBuffer();
+  const pageCountRaw = response.headers.get("X-Preview-Page-Count");
+  const charCountRaw = response.headers.get("X-Preview-Char-Count");
+  const pageCount = pageCountRaw ? Number.parseInt(pageCountRaw, 10) : undefined;
+  const charCount = charCountRaw ? Number.parseInt(charCountRaw, 10) : undefined;
+  const warnings = parsePreviewWarningsHeader(
+    response.headers.get("X-Preview-Warnings")
+  );
+  return {
+    pdfBytes: new Uint8Array(buffer),
+    pageCount: Number.isFinite(pageCount) ? pageCount : undefined,
+    charCount: Number.isFinite(charCount) ? charCount : undefined,
+    warnings,
+  };
+}
+
+export async function exportApplicationPacket(
+  applicationId: string,
+  body: {
+    resumeVersionId?: string;
+    coverLetterId?: string;
+  } = {}
+): Promise<{ blob: Blob; filename: string }> {
+  const response = await fetch(
+    `/api/applications/${encodeURIComponent(applicationId)}/packet`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/zip, application/json",
+      },
+      body: JSON.stringify(body),
+    }
+  );
+  if (!response.ok) {
+    const data = await parseJsonSafe(response);
+    throw buildError(
+      data,
+      response.status,
+      `Failed to export application packet (HTTP ${response.status}).`
+    );
+  }
+  const blob = await response.blob();
+  const disposition = response.headers.get("Content-Disposition") ?? "";
+  const match = /filename="?([^";]+)"?/i.exec(disposition);
+  const filename = match?.[1] ?? `application-packet-${applicationId.slice(0, 8)}.zip`;
+  return { blob, filename };
+}
+
+export async function listApplicationFollowups(
+  applicationId: string
+): Promise<ApplicationFollowupRecord[]> {
+  const response = await fetch(
+    `/api/applications/${encodeURIComponent(applicationId)}/followups`,
+    {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw buildError(
+      data,
+      response.status,
+      `Failed to load follow-up reminders (HTTP ${response.status}).`
+    );
+  }
+  const root = asRecord(data);
+  const rawList = Array.isArray(root?.items)
+    ? root.items
+    : Array.isArray(data)
+      ? data
+      : [];
+  return rawList
+    .map(normalizeApplicationFollowup)
+    .filter((f): f is ApplicationFollowupRecord => f !== null);
+}
+
+export async function createApplicationFollowup(
+  applicationId: string,
+  body: {
+    dueAt: string;
+    reminderType: string;
+    note?: string | null;
+  }
+): Promise<ApplicationFollowupRecord> {
+  const response = await fetch(
+    `/api/applications/${encodeURIComponent(applicationId)}/followups`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(body),
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw buildError(
+      data,
+      response.status,
+      `Failed to schedule follow-up (HTTP ${response.status}).`
+    );
+  }
+  const root = asRecord(data);
+  const followup = normalizeApplicationFollowup(root?.followup ?? root);
+  if (!followup) {
+    throw new ResumeApiError(
+      "Server returned an invalid follow-up record.",
+      response.status
+    );
+  }
+  return followup;
+}
+
+export async function updateApplicationFollowup(
+  applicationId: string,
+  body: {
+    followupId: string;
+    completedAt?: string | null;
+    dismissedAt?: string | null;
+    dueAt?: string;
+    note?: string | null;
+    status?: "completed" | "dismissed" | "pending";
+  }
+): Promise<ApplicationFollowupRecord> {
+  const response = await fetch(
+    `/api/applications/${encodeURIComponent(applicationId)}/followups`,
+    {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(body),
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw buildError(
+      data,
+      response.status,
+      `Failed to update follow-up (HTTP ${response.status}).`
+    );
+  }
+  const root = asRecord(data);
+  const followup = normalizeApplicationFollowup(root?.followup ?? root);
+  if (!followup) {
+    throw new ResumeApiError(
+      "Updated follow-up response could not be parsed.",
+      response.status
+    );
+  }
+  return followup;
 }

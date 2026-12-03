@@ -6,6 +6,7 @@ import {
   Archive,
   CheckCircle2,
   ClipboardCopy,
+  KeyRound,
   RefreshCw,
   Terminal,
   XCircle,
@@ -53,6 +54,8 @@ interface CliAvailabilityEntry {
   version?: string;
 }
 
+type WorkplaceOption = "remote" | "hybrid" | "onsite" | "unspecified";
+
 interface SettingsFormState {
   aiProvider: AiProviderPreset;
   aiModel: string;
@@ -66,6 +69,48 @@ interface SettingsFormState {
   defaultPaperSize: PaperSize;
   scheduledBackupsEnabled: boolean;
   backupRetentionCount: number;
+  // V2 ATS settings
+  atsThreshold: number;
+  atsMaxRefinementPasses: number;
+  atsMinImprovementDelta: number;
+  atsAutoRefineOnTailor: boolean;
+  atsEnableLocalEmbeddings: boolean;
+  atsLocalEmbeddingModelDownloaded: boolean;
+  atsEnableHiringAgentRubric: boolean;
+  // V2 Discovery settings
+  discoveryDefaultRegion: string;
+  discoveryWorkplaceTypes: WorkplaceOption[];
+  discoveryPromotionMode: "auto_enable" | "review_queue";
+  discoveryDefaultIntervalMinutes: number;
+  discoveryMaxNewSourcesPerScan: number;
+  discoveryMaxAutoSourcesTotal: number;
+  discoveryResolveOriginalCareerPage: boolean;
+  // V2 MCP settings
+  mcpHttpEnabled: boolean;
+  mcpHttpPort: number;
+}
+
+interface McpStatusInfo {
+  serverName: string;
+  serverVersion: string;
+  httpEnabled: boolean;
+  httpPort: number;
+  httpEndpoint: string;
+  tokenConfigured: boolean;
+  tokenPreview: string | null;
+  tokenPathRedacted: string;
+  tokenUpdatedAt: string | null;
+  stdioSnippet: unknown;
+}
+
+interface McpToolRunItem {
+  id: string;
+  toolName: string;
+  transport: "stdio" | "http";
+  status: "succeeded" | "failed" | "rejected";
+  errorCode: string | null;
+  durationMs: number | null;
+  createdAt: string;
 }
 
 interface BackgroundTaskItem {
@@ -103,6 +148,22 @@ const DEFAULT_FORM: SettingsFormState = {
   defaultPaperSize: "A4",
   scheduledBackupsEnabled: false,
   backupRetentionCount: 10,
+  atsThreshold: 78,
+  atsMaxRefinementPasses: 3,
+  atsMinImprovementDelta: 2,
+  atsAutoRefineOnTailor: true,
+  atsEnableLocalEmbeddings: true,
+  atsLocalEmbeddingModelDownloaded: false,
+  atsEnableHiringAgentRubric: true,
+  discoveryDefaultRegion: "India + Remote",
+  discoveryWorkplaceTypes: ["remote", "hybrid", "onsite"],
+  discoveryPromotionMode: "auto_enable",
+  discoveryDefaultIntervalMinutes: 1440,
+  discoveryMaxNewSourcesPerScan: 15,
+  discoveryMaxAutoSourcesTotal: 100,
+  discoveryResolveOriginalCareerPage: true,
+  mcpHttpEnabled: false,
+  mcpHttpPort: 3105,
 };
 
 const AI_PRESETS: Array<{
@@ -217,6 +278,9 @@ function parseSettingsPayload(payload: unknown): {
   const ai = asRecord(settings.ai) ?? settings;
   const resume = asRecord(settings.resume) ?? settings;
   const backup = asRecord(settings.backup) ?? settings;
+  const ats = asRecord(settings.ats) ?? {};
+  const discovery = asRecord(settings.discovery) ?? {};
+  const mcp = asRecord(settings.mcp) ?? {};
 
   const rawProvider = pickString(ai, ["provider", "aiProvider", "ai_provider"]);
   const rawPaper = pickString(resume, [
@@ -224,6 +288,16 @@ function parseSettingsPayload(payload: unknown): {
     "paperSize",
     "default_paper_size",
   ]);
+  const rawWorkplaces = Array.isArray(discovery.defaultWorkplaceTypes)
+    ? discovery.defaultWorkplaceTypes.filter(
+        (w): w is WorkplaceOption =>
+          w === "remote" ||
+          w === "hybrid" ||
+          w === "onsite" ||
+          w === "unspecified"
+      )
+    : [];
+  const rawPromotion = pickString(discovery, ["promotionMode"]);
 
   const form: SettingsFormState = {
     aiProvider: isValidPreset(rawProvider) ? rawProvider : "none",
@@ -284,6 +358,31 @@ function parseSettingsPayload(payload: unknown): {
         "backup_retention_count",
       ]) ??
       10,
+    atsThreshold: pickNumber(ats, ["threshold"]) ?? 78,
+    atsMaxRefinementPasses: pickNumber(ats, ["maxRefinementPasses"]) ?? 3,
+    atsMinImprovementDelta: pickNumber(ats, ["minImprovementDelta"]) ?? 2,
+    atsAutoRefineOnTailor: pickBoolean(ats, ["autoRefineOnTailor"]) ?? true,
+    atsEnableLocalEmbeddings: pickBoolean(ats, ["enableLocalEmbeddings"]) ?? true,
+    atsLocalEmbeddingModelDownloaded:
+      pickBoolean(ats, ["localEmbeddingModelDownloaded"]) ?? false,
+    atsEnableHiringAgentRubric:
+      pickBoolean(ats, ["enableHiringAgentRubric"]) ?? true,
+    discoveryDefaultRegion:
+      pickString(discovery, ["defaultRegion"]) ?? "India + Remote",
+    discoveryWorkplaceTypes:
+      rawWorkplaces.length > 0 ? rawWorkplaces : ["remote", "hybrid", "onsite"],
+    discoveryPromotionMode:
+      rawPromotion === "review_queue" ? "review_queue" : "auto_enable",
+    discoveryDefaultIntervalMinutes:
+      pickNumber(discovery, ["defaultIntervalMinutes"]) ?? 1440,
+    discoveryMaxNewSourcesPerScan:
+      pickNumber(discovery, ["maxNewSourcesPerScan"]) ?? 15,
+    discoveryMaxAutoSourcesTotal:
+      pickNumber(discovery, ["maxAutoSourcesTotal"]) ?? 100,
+    discoveryResolveOriginalCareerPage:
+      pickBoolean(discovery, ["resolveOriginalCareerPage"]) ?? true,
+    mcpHttpEnabled: pickBoolean(mcp, ["httpEnabled"]) ?? false,
+    mcpHttpPort: pickNumber(mcp, ["httpPort"]) ?? 3105,
   };
 
   const cliAvailability: Record<string, CliAvailabilityEntry> = {};
@@ -390,6 +489,14 @@ export function SettingsWorkbench() {
   const [tasksLoading, setTasksLoading] = React.useState(true);
   const [tasksError, setTasksError] = React.useState<string | null>(null);
   const [cancellingTaskId, setCancellingTaskId] = React.useState<string | null>(null);
+
+  const [mcpStatus, setMcpStatus] = React.useState<McpStatusInfo | null>(null);
+  const [mcpLogs, setMcpLogs] = React.useState<McpToolRunItem[]>([]);
+  const [mcpLoading, setMcpLoading] = React.useState(true);
+  const [rotatingToken, setRotatingToken] = React.useState(false);
+  const [freshRotatedToken, setFreshRotatedToken] = React.useState<string | null>(
+    null
+  );
 
   const fetchSettingsRequest = React.useCallback(async () => {
     try {
@@ -537,6 +644,70 @@ export function SettingsWorkbench() {
     applyTasksResult(result);
   }, [applyTasksResult, fetchTasksRequest]);
 
+  const fetchMcpDataRequest = React.useCallback(async () => {
+    try {
+      const [statusRes, logsRes] = await Promise.all([
+        fetch("/api/mcp/status", { cache: "no-store" }),
+        fetch("/api/mcp/logs?limit=30", { cache: "no-store" }),
+      ]);
+      let nextStatus: McpStatusInfo | null = null;
+      let nextLogs: McpToolRunItem[] | null = null;
+      if (statusRes.ok) {
+        const statusJson = asRecord(await statusRes.json().catch(() => null));
+        const st = asRecord(statusJson?.status);
+        if (st) {
+          nextStatus = {
+            serverName: String(st.serverName ?? "personal-job-copilot"),
+            serverVersion: String(st.serverVersion ?? "2.0.0"),
+            httpEnabled: Boolean(st.httpEnabled),
+            httpPort: typeof st.httpPort === "number" ? st.httpPort : 3105,
+            httpEndpoint: String(st.httpEndpoint ?? "http://127.0.0.1:3105/mcp"),
+            tokenConfigured: Boolean(st.tokenConfigured),
+            tokenPreview:
+              typeof st.tokenPreview === "string" ? st.tokenPreview : null,
+            tokenPathRedacted: String(
+              st.tokenPathRedacted ?? "APP_DATA_DIR/secrets/mcp.token"
+            ),
+            tokenUpdatedAt:
+              typeof st.tokenUpdatedAt === "string" ? st.tokenUpdatedAt : null,
+            stdioSnippet: st.stdioSnippet ?? {},
+          };
+        }
+      }
+      if (logsRes.ok) {
+        const logsJson = asRecord(await logsRes.json().catch(() => null));
+        const items = Array.isArray(logsJson?.items) ? logsJson.items : [];
+        nextLogs = items.filter(
+          (item): item is McpToolRunItem =>
+            Boolean(
+              item &&
+                typeof item === "object" &&
+                typeof (item as { id?: unknown }).id === "string" &&
+                typeof (item as { toolName?: unknown }).toolName === "string"
+            )
+        );
+      }
+      return { status: nextStatus, logs: nextLogs };
+    } catch {
+      return { status: null, logs: null };
+    }
+  }, []);
+
+  const applyMcpDataResult = React.useCallback(
+    (res: Awaited<ReturnType<typeof fetchMcpDataRequest>>) => {
+      if (res.status) setMcpStatus(res.status);
+      if (res.logs) setMcpLogs(res.logs);
+      setMcpLoading(false);
+    },
+    []
+  );
+
+  const loadMcpData = React.useCallback(async () => {
+    setMcpLoading(true);
+    const res = await fetchMcpDataRequest();
+    applyMcpDataResult(res);
+  }, [applyMcpDataResult, fetchMcpDataRequest]);
+
   React.useEffect(() => {
     let active = true;
 
@@ -555,14 +726,21 @@ export function SettingsWorkbench() {
       applyTasksResult(res);
     });
 
+    void fetchMcpDataRequest().then((res) => {
+      if (!active) return;
+      applyMcpDataResult(res);
+    });
+
     return () => {
       active = false;
     };
   }, [
     applyDiagnosticsResult,
+    applyMcpDataResult,
     applySettingsResult,
     applyTasksResult,
     fetchDiagnosticsRequest,
+    fetchMcpDataRequest,
     fetchSettingsRequest,
     fetchTasksRequest,
   ]);
@@ -585,40 +763,149 @@ export function SettingsWorkbench() {
     form.dailyAnalysisBudget !== savedDailyBudget &&
     !budgetOverrideConfirmed;
 
-  const handleSaveSettings = async (section: "ai" | "defaults") => {
-    if (section === "ai" && requiresBudgetConfirmation) {
-      toast({
-        title: "Confirmation required",
-        description:
-          "Acknowledge the daily analysis budget warning before raising the cap above 25.",
-        tone: "warning",
-      });
-      return;
+  const handleSaveSettings = async (
+    section: "ai" | "defaults" | "ats" | "discovery" | "mcp"
+  ) => {
+    if (section === "ai") {
+      if (
+        !Number.isFinite(form.dailyAnalysisBudget) ||
+        form.dailyAnalysisBudget < 1
+      ) {
+        toast({
+          title: "Invalid daily analysis budget",
+          description: "Daily analysis cap must be at least 1.",
+          tone: "warning",
+        });
+        return;
+      }
+      if (requiresBudgetConfirmation) {
+        toast({
+          title: "Confirmation required",
+          description:
+            "Acknowledge the daily analysis budget warning before raising the cap above 25.",
+          tone: "warning",
+        });
+        return;
+      }
     }
 
     setSavingSettings(true);
     try {
-      const dailyCap = Math.max(1, Math.round(form.dailyAnalysisBudget || 25));
-      const actionCap = Math.max(1, Math.round(form.maxJobsPerAnalysisAction || 10));
-      const payload = {
-        ai: {
-          provider: form.aiProvider,
-          model: form.aiModel.trim(),
-          cliCommand: form.aiCliCommand.trim(),
-          cliArgsTemplate: form.aiCliArgsTemplate.trim(),
-          baseUrl: form.aiBaseUrl.trim(),
-          temperature: Number.isFinite(form.aiTemperature) ? form.aiTemperature : 0.2,
-          dataSharingAccepted: form.dataSharingConsent,
-          actionAnalysisCap: actionCap,
-          dailyAnalysisCap: dailyCap,
-        },
-        defaultPaperSize: form.defaultPaperSize,
-        scheduledBackupsEnabled: form.scheduledBackupsEnabled,
-        backupRetentionCount: Math.max(
-          1,
-          Math.round(form.backupRetentionCount || 10)
-        ),
-      };
+      let payload: Record<string, unknown>;
+      let savedAiDailyCap: number | null = null;
+
+      switch (section) {
+        case "ai": {
+          const dailyCap = Math.round(form.dailyAnalysisBudget);
+          const actionCap = Math.max(
+            1,
+            Math.round(
+              Number.isFinite(form.maxJobsPerAnalysisAction) &&
+                form.maxJobsPerAnalysisAction >= 1
+                ? form.maxJobsPerAnalysisAction
+                : 10
+            )
+          );
+          savedAiDailyCap = dailyCap;
+          payload = {
+            ai: {
+              provider: form.aiProvider,
+              model: form.aiModel.trim(),
+              cliCommand: form.aiCliCommand.trim(),
+              cliArgsTemplate: form.aiCliArgsTemplate.trim(),
+              baseUrl: form.aiBaseUrl.trim(),
+              temperature: Number.isFinite(form.aiTemperature)
+                ? form.aiTemperature
+                : 0.2,
+              dataSharingAccepted: form.dataSharingConsent,
+              actionAnalysisCap: actionCap,
+              dailyAnalysisCap: dailyCap,
+            },
+          };
+          break;
+        }
+        case "defaults": {
+          payload = {
+            defaultPaperSize: form.defaultPaperSize,
+            scheduledBackupsEnabled: form.scheduledBackupsEnabled,
+            backupRetentionCount: Math.max(
+              1,
+              Math.round(form.backupRetentionCount || 10)
+            ),
+          };
+          break;
+        }
+        case "ats": {
+          payload = {
+            ats: {
+              threshold: Math.min(
+                95,
+                Math.max(50, Math.round(form.atsThreshold || 78))
+              ),
+              maxRefinementPasses: Math.min(
+                5,
+                Math.max(1, Math.round(form.atsMaxRefinementPasses || 3))
+              ),
+              minImprovementDelta: Math.min(
+                10,
+                Math.max(1, Math.round(form.atsMinImprovementDelta || 2))
+              ),
+              autoRefineOnTailor: form.atsAutoRefineOnTailor,
+              enableLocalEmbeddings: form.atsEnableLocalEmbeddings,
+              enableHiringAgentRubric: form.atsEnableHiringAgentRubric,
+            },
+          };
+          break;
+        }
+        case "discovery": {
+          payload = {
+            discovery: {
+              defaultRegion:
+                form.discoveryDefaultRegion.trim() || "India + Remote",
+              defaultWorkplaceTypes:
+                form.discoveryWorkplaceTypes.length > 0
+                  ? form.discoveryWorkplaceTypes
+                  : ["remote"],
+              promotionMode: form.discoveryPromotionMode,
+              defaultIntervalMinutes: Math.min(
+                43_200,
+                Math.max(
+                  15,
+                  Math.round(form.discoveryDefaultIntervalMinutes || 1440)
+                )
+              ),
+              maxNewSourcesPerScan: Math.min(
+                50,
+                Math.max(
+                  1,
+                  Math.round(form.discoveryMaxNewSourcesPerScan || 15)
+                )
+              ),
+              maxAutoSourcesTotal: Math.min(
+                500,
+                Math.max(
+                  1,
+                  Math.round(form.discoveryMaxAutoSourcesTotal || 100)
+                )
+              ),
+              resolveOriginalCareerPage: form.discoveryResolveOriginalCareerPage,
+            },
+          };
+          break;
+        }
+        case "mcp": {
+          payload = {
+            mcp: {
+              httpEnabled: form.mcpHttpEnabled,
+              httpPort: Math.min(
+                65535,
+                Math.max(1024, Math.round(form.mcpHttpPort || 3105))
+              ),
+            },
+          };
+          break;
+        }
+      }
 
       const response = await fetch("/api/settings", {
         method: "POST",
@@ -636,13 +923,24 @@ export function SettingsWorkbench() {
         throw new Error(msg);
       }
 
-      setSavedDailyBudget(dailyCap);
+      if (savedAiDailyCap !== null) {
+        setSavedDailyBudget(savedAiDailyCap);
+      }
+      const sectionLabel: Record<typeof section, string> = {
+        ai: "AI provider settings saved",
+        defaults: "Workspace defaults saved",
+        ats: "ATS engine settings saved",
+        discovery: "Discovery settings saved",
+        mcp: "MCP server settings saved",
+      };
       toast({
-        title:
-          section === "ai" ? "AI provider settings saved" : "Workspace defaults saved",
+        title: sectionLabel[section],
         tone: "accent",
       });
       void loadDiagnostics();
+      if (section === "mcp") {
+        void loadMcpData();
+      }
     } catch (error) {
       toast({
         title: "Could not save settings",
@@ -652,6 +950,48 @@ export function SettingsWorkbench() {
       });
     } finally {
       setSavingSettings(false);
+    }
+  };
+
+  const handleRotateMcpToken = async () => {
+    setRotatingToken(true);
+    try {
+      const response = await fetch("/api/mcp/token/rotate", {
+        method: "POST",
+        headers: { Accept: "application/json" },
+      });
+      const body = asRecord(await response.json().catch(() => null));
+      if (!response.ok || !body || typeof body.token !== "string") {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      setFreshRotatedToken(body.token);
+      toast({
+        title: "MCP bearer token rotated",
+        description: "Copy the new token below; previous tokens are now invalid.",
+        tone: "accent",
+      });
+      void loadMcpData();
+    } catch (err) {
+      toast({
+        title: "Could not rotate MCP token",
+        description: err instanceof Error ? err.message : "Request failed.",
+        tone: "danger",
+      });
+    } finally {
+      setRotatingToken(false);
+    }
+  };
+
+  const handleCopyText = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast({ title: `${label} copied`, tone: "accent" });
+    } catch {
+      toast({
+        title: "Copy failed",
+        description: "Clipboard permission was denied.",
+        tone: "warning",
+      });
     }
   };
 
@@ -851,6 +1191,8 @@ export function SettingsWorkbench() {
       <Tabs defaultValue="ai" indicatorId="settings-tabs">
         <TabsList aria-label="Settings sections" className="overflow-x-auto">
           <TabsTrigger value="ai">AI Provider (CLI-first)</TabsTrigger>
+          <TabsTrigger value="ats-discovery">ATS &amp; Discovery</TabsTrigger>
+          <TabsTrigger value="mcp">MCP Server</TabsTrigger>
           <TabsTrigger value="sources">Job Sources</TabsTrigger>
           <TabsTrigger value="defaults">Resume Defaults &amp; Backups</TabsTrigger>
           <TabsTrigger value="diagnostics">Diagnostics &amp; Recent Tasks</TabsTrigger>
@@ -1661,6 +2003,671 @@ export function SettingsWorkbench() {
         {/* 4) Job Sources */}
         <TabsContent value="sources">
           <SourcesManager />
+        </TabsContent>
+
+        {/* 5) ATS Engine & Discovery V2 */}
+        <TabsContent value="ats-discovery" className="max-w-3xl space-y-8">
+          <section className="space-y-4">
+            <div>
+              <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
+                ATS Engine &amp; Threshold Gate
+              </h3>
+              <p className="text-[13px] text-[var(--text-secondary)]">
+                Configure the 4-stage ATS composite target, bounded refinement passes, local embeddings, and engineering rubric scoring.
+              </p>
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="space-y-1.5 sm:col-span-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="ats-threshold"
+                    className="text-[13px] font-medium text-[var(--text-primary)]"
+                  >
+                    Target ATS threshold score
+                  </label>
+                  <span className="font-data text-[13px] font-semibold tabular-nums text-[#416653]">
+                    {form.atsThreshold} / 100
+                  </span>
+                </div>
+                <div className="flex items-center gap-3">
+                  <input
+                    id="ats-threshold"
+                    type="range"
+                    min={50}
+                    max={95}
+                    value={form.atsThreshold}
+                    onChange={(e) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        atsThreshold: Number.parseInt(e.target.value, 10) || 78,
+                      }))
+                    }
+                    className="flex-1 accent-[#416653]"
+                  />
+                  <Input
+                    type="number"
+                    min={50}
+                    max={95}
+                    value={form.atsThreshold}
+                    onChange={(e) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        atsThreshold: Number.parseInt(e.target.value, 10) || 78,
+                      }))
+                    }
+                    className="w-20 font-data text-[12px]"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="ats-max-passes"
+                  className="block text-[13px] font-medium text-[var(--text-primary)]"
+                >
+                  Max refinement passes (1–5)
+                </label>
+                <Input
+                  id="ats-max-passes"
+                  type="number"
+                  min={1}
+                  max={5}
+                  className="font-data"
+                  value={form.atsMaxRefinementPasses}
+                  onChange={(e) =>
+                    setForm((prev) => ({
+                      ...prev,
+                      atsMaxRefinementPasses:
+                        Number.parseInt(e.target.value, 10) || 3,
+                    }))
+                  }
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="ats-min-delta"
+                  className="block text-[13px] font-medium text-[var(--text-primary)]"
+                >
+                  Minimum improvement delta (1–10)
+                </label>
+                <Input
+                  id="ats-min-delta"
+                  type="number"
+                  min={1}
+                  max={10}
+                  className="font-data"
+                  value={form.atsMinImprovementDelta}
+                  onChange={(e) =>
+                    setForm((prev) => ({
+                      ...prev,
+                      atsMinImprovementDelta:
+                        Number.parseInt(e.target.value, 10) || 2,
+                    }))
+                  }
+                />
+              </div>
+            </div>
+
+            <div className="space-y-3 rounded-[6px] border border-[#DAD9D2] bg-[#FBFAF7] p-3.5">
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <label
+                    htmlFor="ats-auto-refine"
+                    className="text-[13px] font-medium text-[#22231F]"
+                  >
+                    Auto-refine on tailor
+                  </label>
+                  <p className="text-[12px] text-[#55584F]">
+                    Automatically run bounded refinement when initial draft is below threshold.
+                  </p>
+                </div>
+                <Switch
+                  id="ats-auto-refine"
+                  checked={form.atsAutoRefineOnTailor}
+                  onCheckedChange={(checked) =>
+                    setForm((prev) => ({ ...prev, atsAutoRefineOnTailor: checked }))
+                  }
+                />
+              </div>
+
+              <div className="flex items-start justify-between gap-4 border-t border-[#DAD9D2] pt-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <label
+                      htmlFor="ats-local-embeddings"
+                      className="text-[13px] font-medium text-[#22231F]"
+                    >
+                      Enable local semantic embeddings
+                    </label>
+                    <Badge
+                      tone={
+                        form.atsLocalEmbeddingModelDownloaded ? "accent" : "neutral"
+                      }
+                      className="text-[10px]"
+                    >
+                      {form.atsLocalEmbeddingModelDownloaded
+                        ? "ONNX Model Ready"
+                        : "TF-IDF Bigram Fallback"}
+                    </Badge>
+                  </div>
+                  <p className="text-[12px] text-[#55584F]">
+                    Uses local ONNX runtime when available inside APP_DATA_DIR/runtime/models, falling back deterministically to TF-IDF bigram cosine.
+                  </p>
+                </div>
+                <Switch
+                  id="ats-local-embeddings"
+                  checked={form.atsEnableLocalEmbeddings}
+                  onCheckedChange={(checked) =>
+                    setForm((prev) => ({
+                      ...prev,
+                      atsEnableLocalEmbeddings: checked,
+                    }))
+                  }
+                />
+              </div>
+
+              <div className="flex items-start justify-between gap-4 border-t border-[#DAD9D2] pt-3">
+                <div>
+                  <label
+                    htmlFor="ats-rubric"
+                    className="text-[13px] font-medium text-[#22231F]"
+                  >
+                    Enable Hiring-Agent Engineering Rubric (120-point scale)
+                  </label>
+                  <p className="text-[12px] text-[#55584F]">
+                    Scores production ownership, self-projects, open-source proof, quantified impact, and vagueness deductions.
+                  </p>
+                </div>
+                <Switch
+                  id="ats-rubric"
+                  checked={form.atsEnableHiringAgentRubric}
+                  onCheckedChange={(checked) =>
+                    setForm((prev) => ({
+                      ...prev,
+                      atsEnableHiringAgentRubric: checked,
+                    }))
+                  }
+                />
+              </div>
+            </div>
+
+            <div>
+              <Button
+                variant="primary"
+                loading={savingSettings}
+                onClick={() => void handleSaveSettings("ats")}
+              >
+                Save ATS settings
+              </Button>
+            </div>
+          </section>
+
+          <section className="space-y-4 border-t border-[var(--border)] pt-6">
+            <div>
+              <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
+                Discovery &amp; Daily Portals
+              </h3>
+              <p className="text-[13px] text-[var(--text-secondary)]">
+                Control default region targeting, workplace filters, auto-promotion behavior, and daily portal scan caps.
+              </p>
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="discovery-region"
+                  className="block text-[13px] font-medium text-[var(--text-primary)]"
+                >
+                  Default discovery region
+                </label>
+                <Input
+                  id="discovery-region"
+                  value={form.discoveryDefaultRegion}
+                  onChange={(e) =>
+                    setForm((prev) => ({
+                      ...prev,
+                      discoveryDefaultRegion: e.target.value,
+                    }))
+                  }
+                  placeholder="India + Remote"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="discovery-promotion"
+                  className="block text-[13px] font-medium text-[var(--text-primary)]"
+                >
+                  Source promotion mode
+                </label>
+                <Select
+                  value={form.discoveryPromotionMode}
+                  onValueChange={(val) =>
+                    setForm((prev) => ({
+                      ...prev,
+                      discoveryPromotionMode:
+                        val === "review_queue" ? "review_queue" : "auto_enable",
+                    }))
+                  }
+                >
+                  <SelectTrigger id="discovery-promotion">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto_enable">
+                      Auto-enable verified portals
+                    </SelectItem>
+                    <SelectItem value="review_queue">
+                      Hold in review queue
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-1.5 sm:col-span-2">
+                <span className="block text-[13px] font-medium text-[var(--text-primary)]">
+                  Default workplace modes
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  {(
+                    [
+                      ["remote", "Remote"],
+                      ["hybrid", "Hybrid"],
+                      ["onsite", "Onsite"],
+                      ["unspecified", "Unspecified"],
+                    ] as const
+                  ).map(([val, label]) => {
+                    const checked = form.discoveryWorkplaceTypes.includes(val);
+                    return (
+                      <label
+                        key={val}
+                        className={cn(
+                          "inline-flex cursor-pointer items-center gap-2 rounded-[4px] border px-3 py-1.5 text-[12px] font-medium",
+                          checked
+                            ? "border-[#416653] bg-[#E9F0EC] text-[#22231F]"
+                            : "border-[#DAD9D2] bg-[#FBFAF7] text-[#55584F]"
+                        )}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => {
+                            setForm((prev) => {
+                              const next = checked
+                                ? prev.discoveryWorkplaceTypes.filter(
+                                    (w) => w !== val
+                                  )
+                                : [...prev.discoveryWorkplaceTypes, val];
+                              return {
+                                ...prev,
+                                discoveryWorkplaceTypes:
+                                  next.length > 0 ? next : [val],
+                              };
+                            });
+                          }}
+                          className="h-3.5 w-3.5 accent-[#416653]"
+                        />
+                        <span>{label}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="discovery-interval"
+                  className="block text-[13px] font-medium text-[var(--text-primary)]"
+                >
+                  Daily scan interval (minutes)
+                </label>
+                <Input
+                  id="discovery-interval"
+                  type="number"
+                  min={15}
+                  max={43200}
+                  className="font-data"
+                  value={form.discoveryDefaultIntervalMinutes}
+                  onChange={(e) =>
+                    setForm((prev) => ({
+                      ...prev,
+                      discoveryDefaultIntervalMinutes:
+                        Number.parseInt(e.target.value, 10) || 1440,
+                    }))
+                  }
+                />
+                <p className="text-[11px] text-[#55584F]">
+                  Default: 1440 minutes (once daily).
+                </p>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="discovery-per-scan"
+                    className="block text-[13px] font-medium text-[var(--text-primary)]"
+                  >
+                    Per-scan source cap
+                  </label>
+                  <Input
+                    id="discovery-per-scan"
+                    type="number"
+                    min={1}
+                    max={50}
+                    className="font-data"
+                    value={form.discoveryMaxNewSourcesPerScan}
+                    onChange={(e) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        discoveryMaxNewSourcesPerScan:
+                          Number.parseInt(e.target.value, 10) || 15,
+                      }))
+                    }
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="discovery-total-cap"
+                    className="block text-[13px] font-medium text-[var(--text-primary)]"
+                  >
+                    Total auto sources cap
+                  </label>
+                  <Input
+                    id="discovery-total-cap"
+                    type="number"
+                    min={1}
+                    max={500}
+                    className="font-data"
+                    value={form.discoveryMaxAutoSourcesTotal}
+                    onChange={(e) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        discoveryMaxAutoSourcesTotal:
+                          Number.parseInt(e.target.value, 10) || 100,
+                      }))
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-start justify-between gap-4 rounded-[6px] border border-[#DAD9D2] bg-[#FBFAF7] p-3.5">
+              <div>
+                <label
+                  htmlFor="discovery-resolve-origin"
+                  className="text-[13px] font-medium text-[#22231F]"
+                >
+                  Resolve original employer career pages
+                </label>
+                <p className="text-[12px] text-[#55584F]">
+                  Follow safe public redirect links from aggregators to original Greenhouse, Lever, Ashby, or career pages.
+                </p>
+              </div>
+              <Switch
+                id="discovery-resolve-origin"
+                checked={form.discoveryResolveOriginalCareerPage}
+                onCheckedChange={(checked) =>
+                  setForm((prev) => ({
+                    ...prev,
+                    discoveryResolveOriginalCareerPage: checked,
+                  }))
+                }
+              />
+            </div>
+
+            <div>
+              <Button
+                variant="primary"
+                loading={savingSettings}
+                onClick={() => void handleSaveSettings("discovery")}
+              >
+                Save discovery settings
+              </Button>
+            </div>
+          </section>
+        </TabsContent>
+
+        {/* 6) MCP Server V2 */}
+        <TabsContent value="mcp" className="max-w-4xl space-y-6">
+          <section className="space-y-3 rounded-[8px] border border-[#DAD9D2] bg-[#FBFAF7] p-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h3 className="text-[15px] font-semibold text-[#22231F]">
+                  Stdio MCP Client Configuration
+                </h3>
+                <p className="text-[13px] text-[#55584F]">
+                  Connect Claude Desktop, Cursor, Codex, or Gemini CLI directly via stdio. No bearer token is needed for stdio.
+                </p>
+              </div>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() =>
+                  void handleCopyText(
+                    JSON.stringify(
+                      mcpStatus?.stdioSnippet ?? {
+                        mcpServers: {
+                          "personal-job-copilot": {
+                            command: "npx",
+                            args: ["tsx", "scripts/mcp-server.mjs", "--stdio"],
+                          },
+                        },
+                      },
+                      null,
+                      2
+                    ),
+                    "Stdio config"
+                  )
+                }
+              >
+                <ClipboardCopy className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Copy JSON snippet</span>
+              </Button>
+            </div>
+
+            <pre className="overflow-x-auto rounded-[6px] border border-[#DAD9D2] bg-[#F5F4F0] p-3 font-mono text-[12px] text-[#22231F]">
+              {JSON.stringify(
+                mcpStatus?.stdioSnippet ?? {
+                  mcpServers: {
+                    "personal-job-copilot": {
+                      command: "npx",
+                      args: ["tsx", "scripts/mcp-server.mjs", "--stdio"],
+                    },
+                  },
+                },
+                null,
+                2
+              )}
+            </pre>
+          </section>
+
+          <section className="space-y-4 rounded-[8px] border border-[#DAD9D2] bg-[#FBFAF7] p-4">
+            <div>
+              <h3 className="text-[15px] font-semibold text-[#22231F]">
+                Loopback Streamable HTTP &amp; Bearer Token
+              </h3>
+              <p className="text-[13px] text-[#55584F]">
+                Optional HTTP transport binds strictly to <code className="font-mono">127.0.0.1</code> and requires a Bearer token stored at <code className="font-mono">{mcpStatus?.tokenPathRedacted ?? "APP_DATA_DIR/secrets/mcp.token"}</code> (0600).
+              </p>
+            </div>
+
+            <div className="flex items-start justify-between gap-4 rounded-[6px] border border-[#DAD9D2] bg-[#F5F4F0] p-3">
+              <div>
+                <label
+                  htmlFor="mcp-http-enabled"
+                  className="text-[13px] font-medium text-[#22231F]"
+                >
+                  Enable loopback HTTP server (--http)
+                </label>
+                <p className="text-[12px] text-[#55584F]">
+                  Endpoint: <code className="font-mono">http://127.0.0.1:{form.mcpHttpPort}/mcp</code>
+                </p>
+              </div>
+              <Switch
+                id="mcp-http-enabled"
+                checked={form.mcpHttpEnabled}
+                onCheckedChange={(checked) =>
+                  setForm((prev) => ({ ...prev, mcpHttpEnabled: checked }))
+                }
+              />
+            </div>
+
+            <div className="flex flex-wrap items-end gap-4">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="mcp-http-port"
+                  className="block text-[13px] font-medium text-[#22231F]"
+                >
+                  Loopback HTTP port
+                </label>
+                <Input
+                  id="mcp-http-port"
+                  type="number"
+                  min={1024}
+                  max={65535}
+                  className="w-36 font-data"
+                  value={form.mcpHttpPort}
+                  onChange={(e) =>
+                    setForm((prev) => ({
+                      ...prev,
+                      mcpHttpPort: Number.parseInt(e.target.value, 10) || 3105,
+                    }))
+                  }
+                />
+              </div>
+
+              <Button
+                variant="primary"
+                loading={savingSettings}
+                onClick={() => void handleSaveSettings("mcp")}
+              >
+                Save MCP settings
+              </Button>
+
+              <Button
+                variant="secondary"
+                loading={rotatingToken}
+                onClick={() => void handleRotateMcpToken()}
+              >
+                <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Rotate Bearer Token</span>
+              </Button>
+            </div>
+
+            {mcpStatus?.tokenPreview ? (
+              <div className="flex flex-wrap items-center gap-2 text-[12px] text-[#55584F]">
+                <Badge tone="accent">Token configured</Badge>
+                <span className="font-mono">{mcpStatus.tokenPreview}</span>
+              </div>
+            ) : null}
+
+            {freshRotatedToken ? (
+              <div className="space-y-2 rounded-[6px] border border-[#C4D6CA] bg-[#E9F0EC] p-3 text-[12px]">
+                <div className="font-semibold text-[#22231F]">
+                  New MCP Bearer Token (shown once — copy now)
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[#DAD9D2] bg-white px-2.5 py-1.5">
+                  <code className="overflow-x-auto font-mono text-[12px] text-[#22231F]">
+                    {freshRotatedToken}
+                  </code>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() =>
+                      void handleCopyText(freshRotatedToken, "Bearer token")
+                    }
+                  >
+                    <ClipboardCopy className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Copy token</span>
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+          </section>
+
+          {/* Recent MCP Tool Runs Audit Table */}
+          <section className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-[15px] font-semibold text-[#22231F]">
+                  Recent MCP Tool Runs
+                </h3>
+                <p className="text-[13px] text-[#55584F]">
+                  Every MCP invocation is audited in <code className="font-mono">mcp_tool_runs</code> with redacted arguments.
+                </p>
+              </div>
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={mcpLoading}
+                onClick={() => void loadMcpData()}
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Refresh logs</span>
+              </Button>
+            </div>
+
+            {mcpLoading && mcpLogs.length === 0 ? (
+              <Skeleton className="h-28 w-full rounded-[6px]" />
+            ) : mcpLogs.length === 0 ? (
+              <div className="rounded-[6px] border border-[#DAD9D2] bg-[#FBFAF7] p-5 text-center text-[13px] text-[#55584F]">
+                No MCP tool runs recorded yet.
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-[6px] border border-[#DAD9D2] bg-[#FBFAF7]">
+                <table className="w-full border-collapse text-left text-[12px]">
+                  <thead>
+                    <tr className="border-b border-[#DAD9D2] bg-[#F5F4F0] text-[11px] font-semibold uppercase tracking-wide text-[#55584F]">
+                      <th className="px-3 py-2">Tool</th>
+                      <th className="px-3 py-2">Transport</th>
+                      <th className="px-3 py-2">Status</th>
+                      <th className="px-3 py-2">Duration</th>
+                      <th className="px-3 py-2">Error</th>
+                      <th className="px-3 py-2">Timestamp</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#DAD9D2]">
+                    {mcpLogs.map((log) => (
+                      <tr key={log.id} className="hover:bg-[#F5F4F0]/60">
+                        <td className="px-3 py-2 font-mono font-medium text-[#22231F]">
+                          {log.toolName}
+                        </td>
+                        <td className="px-3 py-2 font-mono text-[#55584F]">
+                          {log.transport}
+                        </td>
+                        <td className="px-3 py-2">
+                          <Badge
+                            tone={
+                              log.status === "succeeded"
+                                ? "accent"
+                                : log.status === "rejected"
+                                  ? "warning"
+                                  : "danger"
+                            }
+                          >
+                            {log.status}
+                          </Badge>
+                        </td>
+                        <td className="px-3 py-2 font-mono tabular-nums text-[#55584F]">
+                          {typeof log.durationMs === "number"
+                            ? `${log.durationMs} ms`
+                            : "—"}
+                        </td>
+                        <td className="px-3 py-2 font-mono text-[#A33B32]">
+                          {log.errorCode ?? "—"}
+                        </td>
+                        <td className="px-3 py-2 font-mono tabular-nums text-[#55584F]">
+                          {new Date(log.createdAt).toLocaleString()}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
         </TabsContent>
       </Tabs>
     </div>

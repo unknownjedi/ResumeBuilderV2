@@ -39,10 +39,17 @@ import {
   resumeVersions,
   type DocumentExportType,
   type ExportFormat,
+  type ResumeAtsStatus,
   type ResumeDraftState,
   type UserEditedState,
 } from "../db/schema/applications";
-import { evidenceLinks, type VerificationStatus } from "../db/schema/career";
+import {
+  bulletVariants,
+  careerPersonaItems,
+  careerPersonas,
+  evidenceLinks,
+  type VerificationStatus,
+} from "../db/schema/career";
 import { jobs, searchProfiles } from "../db/schema/jobs";
 import {
   assertPathWithin,
@@ -56,11 +63,23 @@ import {
   renderResumeMarkdown,
   renderResumePlainText,
 } from "../documents/resume-renderer";
+import {
+  evaluateResumeDraftAts,
+  listAtsEvaluationsForDraft,
+  proposeAiResumeUpdate as proposeAiResumeUpdateInternal,
+  refineResumeToAtsThreshold,
+  type AiUpdateScope,
+  type AtsEvaluationRecord,
+  type PersistedAtsEvaluationSummary,
+  type ProposeAiResumeUpdateInput,
+  type ProposeAiResumeUpdateResult,
+} from "./ats";
 import { getFullCareerProfile } from "./profile";
 import {
   getSearchProfileById,
   type SearchProfileRecord,
 } from "./search-profiles";
+import { getSettings } from "./settings";
 
 export class ResumeServiceError extends Error {
   readonly code: string;
@@ -199,6 +218,10 @@ export interface ResumeDraftListItem {
   promptVersion: string | null;
   careerProfileHash: string;
   jobDescriptionHash: string;
+  personaId: string | null;
+  latestAtsScore: number | null;
+  atsStatus: ResumeAtsStatus;
+  atsEvaluationId: string | null;
   job: {
     id: string;
     title: string;
@@ -228,6 +251,7 @@ export interface ResumeDraftDetail extends ResumeDraftListItem {
   versions: HydratedResumeVersion[];
   exports: SerializedDocumentExport[];
   verifiedFacts: SafeVerifiedFactSummary[];
+  atsEvaluations: PersistedAtsEvaluationSummary[];
   renderedPreviewHtml: string;
   careerProfileSnapshot: unknown;
   jobSnapshot: unknown;
@@ -1233,6 +1257,10 @@ export function listResumeDrafts(
       promptVersion: draft.promptVersion,
       careerProfileHash: draft.careerProfileHash,
       jobDescriptionHash: draft.jobDescriptionHash,
+      personaId: draft.personaId,
+      latestAtsScore: draft.latestAtsScore,
+      atsStatus: draft.atsStatus,
+      atsEvaluationId: draft.atsEvaluationId,
       job: job
         ? {
             id: job.id,
@@ -1373,6 +1401,8 @@ export function getResumeDraftDetail(
     }
   );
 
+  const atsEvaluationsList = listAtsEvaluationsForDraft(draft.id, db);
+
   return {
     id: draft.id,
     jobId: draft.jobId,
@@ -1399,6 +1429,10 @@ export function getResumeDraftDetail(
     promptVersion: draft.promptVersion,
     careerProfileHash: draft.careerProfileHash,
     jobDescriptionHash: draft.jobDescriptionHash,
+    personaId: draft.personaId,
+    latestAtsScore: draft.latestAtsScore,
+    atsStatus: draft.atsStatus,
+    atsEvaluationId: draft.atsEvaluationId,
     job: job
       ? {
           id: job.id,
@@ -1423,6 +1457,7 @@ export function getResumeDraftDetail(
     versions,
     exports: serializedExports,
     verifiedFacts,
+    atsEvaluations: atsEvaluationsList,
     renderedPreviewHtml,
     careerProfileSnapshot,
     jobSnapshot,
@@ -1434,12 +1469,284 @@ export function getResumeDraftDetail(
 export interface CreateOrTailorResumeDraftInput {
   jobId: string;
   searchProfileId?: string | null;
+  personaId?: string | null;
   mode?: MaterialGenerationMode;
   templateSettings?: Partial<ResumeTemplateSettings>;
   regenerate?: boolean;
   taskId?: string;
   db?: AppDatabase;
   now?: () => Date;
+}
+
+function applyPersonaSnapshotOverrides(params: {
+  doc: StructuredResumeDocument;
+  templateSettings: ResumeTemplateSettings;
+  hasTemplateOverride: boolean;
+  persona: typeof careerPersonas.$inferSelect;
+  personaItems: Array<typeof careerPersonaItems.$inferSelect>;
+  catalog: VerifiedFactCatalog;
+  db: AppDatabase;
+}): {
+  document: StructuredResumeDocument;
+  templateSettings: ResumeTemplateSettings;
+} {
+  const {
+    doc,
+    templateSettings,
+    hasTemplateOverride,
+    persona,
+    personaItems,
+    catalog,
+    db,
+  } = params;
+
+  let nextSettings = templateSettings;
+  if (!hasTemplateOverride && persona.defaultTemplateSettingsJson) {
+    const parsedPersonaSettings = ResumeTemplateSettingsSchema.safeParse({
+      ...templateSettings,
+      ...safeJsonParse<Record<string, unknown>>(
+        persona.defaultTemplateSettingsJson,
+        {}
+      ),
+    });
+    if (parsedPersonaSettings.success) {
+      nextSettings = parsedPersonaSettings.data;
+    }
+  }
+
+  const nextDoc: StructuredResumeDocument = JSON.parse(
+    JSON.stringify(doc)
+  ) as StructuredResumeDocument;
+
+  if (persona.customHeadline?.trim()) {
+    nextDoc.header.headline = persona.customHeadline.trim();
+  }
+
+  if (persona.customSummary?.trim()) {
+    const summaryText = persona.customSummary.trim();
+    let summarySec = nextDoc.sections.find((s) => s.type === "summary");
+    const defaultRefs = summarySec?.summaryEvidenceRefs.length
+      ? summarySec.summaryEvidenceRefs
+      : catalog.items.slice(0, 3).map((item) => ({
+          factType: item.factType,
+          factId: item.factId,
+          evidenceLinkId: item.defaultEvidenceLinkId,
+          excerpt: item.excerpt,
+        }));
+
+    if (defaultRefs.length > 0) {
+      const generatedViolations = validateClaimAgainstCatalog({
+        text: summaryText,
+        userEditedState: "generated",
+        evidenceRefs: defaultRefs,
+        catalog,
+        claimLabel: "persona summary",
+      });
+      const userEditedState: ClaimUserEditedState =
+        generatedViolations.length === 0 ? "generated" : "user_edited";
+      const verificationStatus =
+        generatedViolations.length === 0 ? "verified" : "needs_review";
+
+      if (!summarySec) {
+        summarySec = {
+          id: "sec-summary",
+          type: "summary",
+          title: "Summary",
+          sortOrder: 0,
+          summaryText,
+          summaryClaimId: "claim-summary-1",
+          summaryUserEditedState: userEditedState,
+          summaryVerificationStatus: verificationStatus,
+          summaryEvidenceRefs: defaultRefs,
+          entries: [],
+          skillGroups: [],
+        };
+        nextDoc.sections.unshift(summarySec);
+      } else {
+        summarySec.summaryText = summaryText;
+        summarySec.summaryClaimId =
+          summarySec.summaryClaimId ?? "claim-summary-1";
+        summarySec.summaryUserEditedState = userEditedState;
+        summarySec.summaryVerificationStatus = verificationStatus;
+        summarySec.summaryEvidenceRefs = defaultRefs;
+      }
+    }
+  }
+
+  const itemByKey = new Map<string, typeof careerPersonaItems.$inferSelect>();
+  for (const item of personaItems) {
+    itemByKey.set(`${item.itemType}:${item.itemId}`, item);
+  }
+
+  const variantIds = Array.from(
+    new Set(
+      personaItems
+        .filter((i) => i.included && i.preferredVariantId)
+        .map((i) => i.preferredVariantId as string)
+    )
+  );
+  const variantById = new Map<string, typeof bulletVariants.$inferSelect>();
+  if (variantIds.length > 0) {
+    const rows = db
+      .select()
+      .from(bulletVariants)
+      .where(
+        and(
+          inArray(bulletVariants.id, variantIds),
+          eq(bulletVariants.verificationStatus, "verified")
+        )
+      )
+      .all();
+    for (const row of rows) {
+      variantById.set(row.id, row);
+    }
+  }
+
+  const entryPrefixBySection: Partial<Record<string, { itemType: string; prefix: string }>> = {
+    experience: { itemType: "experience", prefix: "entry-exp-" },
+    projects: { itemType: "project", prefix: "entry-proj-" },
+    education: { itemType: "education", prefix: "entry-edu-" },
+    certifications: { itemType: "certification", prefix: "entry-cert-" },
+    languages: { itemType: "language", prefix: "entry-lang-" },
+  };
+
+  for (const section of nextDoc.sections) {
+    if (section.type === "skills") {
+      section.skillGroups = section.skillGroups
+        .map((group) => ({
+          ...group,
+          items: group.items.filter((sk) => {
+            const pItem = itemByKey.get(`skill:${sk.factId}`);
+            return pItem ? pItem.included : true;
+          }),
+        }))
+        .filter((group) => group.items.length > 0);
+      continue;
+    }
+
+    const mapping = entryPrefixBySection[section.type];
+    section.entries = section.entries
+      .filter((entry) => {
+        if (!mapping) return true;
+        const itemId = entry.id.startsWith(mapping.prefix)
+          ? entry.id.slice(mapping.prefix.length)
+          : entry.id;
+        const pItem = itemByKey.get(`${mapping.itemType}:${itemId}`);
+        return pItem ? pItem.included : true;
+      })
+      .map((entry) => {
+        const filteredBullets = entry.bullets.filter((bullet) => {
+          if (!bullet.id.startsWith("claim-ach-")) return true;
+          const achId = bullet.id.slice("claim-ach-".length);
+          const pItem = itemByKey.get(`achievement:${achId}`);
+          return pItem ? pItem.included : true;
+        });
+
+        let updatedBullets = filteredBullets.map((bullet) => {
+          if (!bullet.id.startsWith("claim-ach-")) return bullet;
+          const achId = bullet.id.slice("claim-ach-".length);
+          const pItem = itemByKey.get(`achievement:${achId}`);
+          const variant = pItem?.preferredVariantId
+            ? variantById.get(pItem.preferredVariantId)
+            : undefined;
+          if (!variant) return bullet;
+          return { ...bullet, text: variant.text };
+        });
+
+        if (mapping && (mapping.itemType === "experience" || mapping.itemType === "project")) {
+          const itemId = entry.id.startsWith(mapping.prefix)
+            ? entry.id.slice(mapping.prefix.length)
+            : entry.id;
+          const pItem = itemByKey.get(`${mapping.itemType}:${itemId}`);
+          const variant = pItem?.preferredVariantId
+            ? variantById.get(pItem.preferredVariantId)
+            : undefined;
+          if (variant) {
+            const factKey = makeFactCatalogKey(
+              variant.parentType,
+              variant.parentId
+            );
+            const fact = catalog.byKey[factKey];
+            if (fact) {
+              const alreadyHas = updatedBullets.some(
+                (b) => b.text.trim().toLowerCase() === variant.text.trim().toLowerCase()
+              );
+              if (!alreadyHas) {
+                updatedBullets = [
+                  {
+                    id: `claim-var-${variant.id}`,
+                    sectionId: section.id,
+                    stableEntryId: entry.id,
+                    text: variant.text,
+                    sortOrder: 0,
+                    userEditedState: "generated",
+                    verificationStatus: "verified",
+                    evidenceRefs: [
+                      {
+                        factType: variant.parentType,
+                        factId: variant.parentId,
+                        evidenceLinkId: fact.defaultEvidenceLinkId,
+                        excerpt: variant.text,
+                      },
+                    ],
+                  },
+                  ...updatedBullets.map((b, i) => ({ ...b, sortOrder: i + 1 })),
+                ];
+              }
+            }
+          }
+        }
+
+        return { ...entry, bullets: updatedBullets };
+      });
+
+    if (mapping) {
+      section.entries.sort((a, b) => {
+        const aId = a.id.startsWith(mapping.prefix)
+          ? a.id.slice(mapping.prefix.length)
+          : a.id;
+        const bId = b.id.startsWith(mapping.prefix)
+          ? b.id.slice(mapping.prefix.length)
+          : b.id;
+        const aItem = itemByKey.get(`${mapping.itemType}:${aId}`);
+        const bItem = itemByKey.get(`${mapping.itemType}:${bId}`);
+        const boostDiff = (bItem?.priorityBoost ?? 0) - (aItem?.priorityBoost ?? 0);
+        if (boostDiff !== 0) return boostDiff;
+        const orderDiff = (aItem?.sortOrder ?? a.sortOrder) - (bItem?.sortOrder ?? b.sortOrder);
+        return orderDiff;
+      });
+      section.entries = section.entries.map((e, idx) => ({ ...e, sortOrder: idx }));
+    }
+  }
+
+  const preferredOrder = safeJsonParse<string[]>(
+    persona.preferredSectionOrderJson,
+    []
+  );
+  if (preferredOrder.length > 0) {
+    const orderIdx = new Map(preferredOrder.map((t, idx) => [t, idx]));
+    nextDoc.sections.sort((a, b) => {
+      const aPos = orderIdx.get(a.type) ?? 999;
+      const bPos = orderIdx.get(b.type) ?? 999;
+      if (aPos !== bPos) return aPos - bPos;
+      return a.sortOrder - b.sortOrder;
+    });
+  }
+
+  nextDoc.sections = nextDoc.sections
+    .filter(
+      (sec) =>
+        Boolean(sec.summaryText?.trim()) ||
+        sec.entries.length > 0 ||
+        sec.skillGroups.some((g) => g.items.length > 0)
+    )
+    .map((sec, idx) => ({ ...sec, sortOrder: idx }));
+
+  const factuality = validateStructuredResumeFactuality(nextDoc, catalog);
+  if (!factuality.valid) {
+    return { document: doc, templateSettings: nextSettings };
+  }
+  return { document: nextDoc, templateSettings: nextSettings };
 }
 
 /**
@@ -1454,6 +1761,16 @@ export async function createOrTailorResumeDraft(
   const canonicalJob = resolveCanonicalJobRow(db, input.jobId);
   const searchProfile = resolveEffectiveSearchProfile(db, input.searchProfileId);
 
+  const searchProfileRow = db
+    .select({ personaId: searchProfiles.personaId })
+    .from(searchProfiles)
+    .where(eq(searchProfiles.id, searchProfile.id))
+    .get();
+  const effectivePersonaId =
+    input.personaId !== undefined
+      ? input.personaId
+      : searchProfileRow?.personaId ?? null;
+
   const existing = db
     .select()
     .from(resumeDrafts)
@@ -1467,7 +1784,10 @@ export async function createOrTailorResumeDraft(
     .orderBy(desc(resumeDrafts.updatedAt))
     .get();
 
-  if (existing && !input.regenerate) {
+  const personaChanged =
+    input.personaId !== undefined && input.personaId !== existing?.personaId;
+
+  if (existing && !input.regenerate && !personaChanged) {
     const hydrated = getResumeDraftDetail(existing.id, db);
     if (hydrated) return hydrated;
   }
@@ -1491,9 +1811,43 @@ export async function createOrTailorResumeDraft(
   }
 
   const catalog = buildVerifiedFactCatalog(getFullCareerProfile(db));
+  let finalDocument = generated.document;
+  let finalTemplateSettings = generated.templateSettings;
+  let finalClaims = generated.claims;
+
+  if (effectivePersonaId) {
+    const personaRow = db
+      .select()
+      .from(careerPersonas)
+      .where(eq(careerPersonas.id, effectivePersonaId))
+      .get();
+    if (personaRow) {
+      const personaItems = db
+        .select()
+        .from(careerPersonaItems)
+        .where(eq(careerPersonaItems.personaId, personaRow.id))
+        .all();
+      const overridden = applyPersonaSnapshotOverrides({
+        doc: finalDocument,
+        templateSettings: finalTemplateSettings,
+        hasTemplateOverride: Boolean(
+          input.templateSettings &&
+            Object.keys(input.templateSettings).length > 0
+        ),
+        persona: personaRow,
+        personaItems,
+        catalog,
+        db,
+      });
+      finalDocument = overridden.document;
+      finalTemplateSettings = overridden.templateSettings;
+      finalClaims = flattenResumeClaims(finalDocument);
+    }
+  }
+
   const nowIso = (input.now ? input.now() : new Date()).toISOString();
-  const structuredContentJson = JSON.stringify(generated.document);
-  const templateSettingsJson = JSON.stringify(generated.templateSettings);
+  const structuredContentJson = JSON.stringify(finalDocument);
+  const templateSettingsJson = JSON.stringify(finalTemplateSettings);
 
   const draftId = existing?.id ?? crypto.randomUUID();
 
@@ -1502,6 +1856,7 @@ export async function createOrTailorResumeDraft(
       if (existing) {
         tx.update(resumeDrafts)
           .set({
+            personaId: effectivePersonaId,
             careerProfileSnapshotJson: generated.careerProfileSnapshotJson,
             careerProfileHash: generated.careerProfileHash,
             jobSnapshotJson: generated.jobSnapshotJson,
@@ -1522,6 +1877,7 @@ export async function createOrTailorResumeDraft(
             id: draftId,
             jobId: canonicalJob.id,
             searchProfileId: searchProfile.id,
+            personaId: effectivePersonaId,
             careerProfileSnapshotJson: generated.careerProfileSnapshotJson,
             careerProfileHash: generated.careerProfileHash,
             jobSnapshotJson: generated.jobSnapshotJson,
@@ -1538,10 +1894,24 @@ export async function createOrTailorResumeDraft(
           .run();
       }
 
-      syncDraftClaimsTx(tx, draftId, generated.claims, catalog, nowIso);
+      syncDraftClaimsTx(tx, draftId, finalClaims, catalog, nowIso);
     },
     { behavior: "immediate" }
   );
+
+  const settings = getSettings(db);
+  if (settings.ats.autoRefineOnTailor) {
+    try {
+      await refineResumeToAtsThreshold({
+        resumeDraftId: draftId,
+        mode: input.mode,
+        db,
+        now: input.now,
+      });
+    } catch {
+      // Never abort deterministic tailoring if optional ATS refinement or AI fails.
+    }
+  }
 
   const detail = getResumeDraftDetail(draftId, db);
   if (!detail) {
@@ -2374,3 +2744,158 @@ export function getExportDownloadInfo(
     format: row.format,
   };
 }
+
+/**
+ * Evaluates a persisted resume draft across all 4 ATS stages, records an
+ * `ats_evaluations` row, and returns both the evaluation and updated draft detail.
+ */
+export async function evaluateDraftAts(
+  resumeDraftId: string,
+  options?: {
+    includePdfCheck?: boolean;
+    passNumber?: number;
+    db?: AppDatabase;
+    now?: () => Date;
+  }
+): Promise<{
+  evaluation: AtsEvaluationRecord;
+  draft: ResumeDraftDetail;
+}> {
+  const db = options?.db ?? getDb();
+  const row = db
+    .select()
+    .from(resumeDrafts)
+    .where(eq(resumeDrafts.id, resumeDraftId))
+    .get();
+  if (!row) {
+    throw new ResumeServiceError(
+      "RESUME_NOT_FOUND",
+      404,
+      `Resume draft not found: ${resumeDraftId}`
+    );
+  }
+
+  const doc = StructuredResumeDocumentSchema.parse(
+    safeJsonParse(row.structuredContentJson, {
+      version: 1,
+      header: { fullName: "Candidate", links: [] },
+      sections: [],
+    })
+  );
+  const templateSettings = ResumeTemplateSettingsSchema.parse(
+    safeJsonParse(row.templateSettingsJson, DEFAULT_RESUME_TEMPLATE_SETTINGS)
+  );
+  const history = listAtsEvaluationsForDraft(resumeDraftId, db);
+  const nextPassNumber =
+    options?.passNumber ??
+    (history.length > 0 ? history[history.length - 1].passNumber + 1 : 0);
+
+  const evaluation = await evaluateResumeDraftAts({
+    draftId: row.id,
+    doc,
+    templateSettings,
+    jobId: row.jobId,
+    searchProfileId: row.searchProfileId,
+    passNumber: nextPassNumber,
+    includePdfCheck: options?.includePdfCheck ?? false,
+    db,
+    now: options?.now,
+  });
+
+  const draft = getResumeDraftDetail(row.id, db);
+  if (!draft) {
+    throw new ResumeServiceError(
+      "RESUME_NOT_FOUND",
+      404,
+      `Resume draft not found: ${resumeDraftId}`
+    );
+  }
+
+  return { evaluation, draft };
+}
+
+/**
+ * Runs bounded zero-hallucination ATS refinement for a draft and returns the
+ * hydrated draft alongside evaluation history and latest evaluation.
+ */
+export async function refineDraftById(input: {
+  resumeDraftId: string;
+  targetThreshold?: number;
+  maxPasses?: number;
+  instruction?: string;
+  mode?: MaterialGenerationMode;
+  includePdfCheck?: boolean;
+  db?: AppDatabase;
+  now?: () => Date;
+}): Promise<{
+  draft: ResumeDraftDetail;
+  evaluations: AtsEvaluationRecord[];
+  latestEvaluation: AtsEvaluationRecord;
+  improved: boolean;
+  passesRun: number;
+  stopReason: string;
+}> {
+  const db = input.db ?? getDb();
+  const result = await refineResumeToAtsThreshold({
+    resumeDraftId: input.resumeDraftId,
+    targetThreshold: input.targetThreshold,
+    maxPasses: input.maxPasses,
+    instruction: input.instruction,
+    mode: input.mode,
+    includePdfCheck: input.includePdfCheck,
+    db,
+    now: input.now,
+  });
+
+  const draft = getResumeDraftDetail(input.resumeDraftId, db);
+  if (!draft) {
+    throw new ResumeServiceError(
+      "RESUME_NOT_FOUND",
+      404,
+      `Resume draft not found: ${input.resumeDraftId}`
+    );
+  }
+
+  return {
+    draft,
+    evaluations: result.evaluations,
+    latestEvaluation: result.latestEvaluation,
+    improved: result.improved,
+    passesRun: result.passesRun,
+    stopReason: result.stopReason,
+  };
+}
+
+/**
+ * Proposes (and optionally applies) a scoped, strictly factuality-checked
+ * AI/grounded resume diff update with ATS score projection.
+ */
+export async function proposeAiResumeUpdate(
+  input: ProposeAiResumeUpdateInput
+): Promise<ProposeAiResumeUpdateResult> {
+  return proposeAiResumeUpdateInternal(input);
+}
+
+/**
+ * Returns persisted ATS evaluation passes for a resume draft in chronological order.
+ */
+export function getResumeAtsHistory(
+  resumeDraftId: string,
+  db: AppDatabase = getDb()
+): PersistedAtsEvaluationSummary[] {
+  const row = db
+    .select({ id: resumeDrafts.id })
+    .from(resumeDrafts)
+    .where(eq(resumeDrafts.id, resumeDraftId))
+    .get();
+  if (!row) {
+    throw new ResumeServiceError(
+      "RESUME_NOT_FOUND",
+      404,
+      `Resume draft not found: ${resumeDraftId}`
+    );
+  }
+  return listAtsEvaluationsForDraft(resumeDraftId, db);
+}
+
+export type { AiUpdateScope, ProposeAiResumeUpdateInput, ProposeAiResumeUpdateResult };

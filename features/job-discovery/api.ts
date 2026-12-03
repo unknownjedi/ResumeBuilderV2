@@ -205,7 +205,11 @@ export async function importManualJob(
 export async function updateJobDiscoveryState(
   id: string,
   state: UserJobDiscoveryState | "active" | null,
-  options?: { searchProfileId?: string | null; notes?: string }
+  options?: {
+    searchProfileId?: string | null;
+    notes?: string;
+    mismatchReason?: string | null;
+  }
 ): Promise<{ state: UserJobDiscoveryState | null }> {
   const nextState: UserJobDiscoveryState | "active" = state ?? "active";
   const body: Record<string, unknown> = { state: nextState };
@@ -214,6 +218,9 @@ export async function updateJobDiscoveryState(
   }
   if (options?.notes !== undefined) {
     body.notes = options.notes;
+  }
+  if (options?.mismatchReason !== undefined) {
+    body.mismatchReason = options.mismatchReason;
   }
 
   const response = await fetch(`/api/jobs/${encodeURIComponent(id)}/state`, {
@@ -233,15 +240,22 @@ export async function updateJobDiscoveryState(
   }
 
   const root = asRecord(data);
-  const rawReturned =
-    typeof root?.state === "string"
-      ? root.state
-      : typeof root?.discoveryState === "string"
-        ? root.discoveryState
-        : nextState;
+  const stateObj = asRecord(root?.state);
+  const hasStateDiscoveryField =
+    stateObj !== null && "discoveryState" in stateObj;
+  const rawReturned = hasStateDiscoveryField
+    ? (typeof stateObj.discoveryState === "string"
+        ? stateObj.discoveryState
+        : null)
+    : (typeof root?.state === "string" ? root.state : null) ??
+      (typeof root?.discoveryState === "string" ? root.discoveryState : null) ??
+      nextState;
 
   return {
-    state: rawReturned === "active" ? null : (rawReturned as UserJobDiscoveryState),
+    state:
+      rawReturned === null || rawReturned === "active"
+        ? null
+        : (rawReturned as UserJobDiscoveryState),
   };
 }
 
