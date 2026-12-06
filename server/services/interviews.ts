@@ -296,6 +296,29 @@ export function updateInterviewRound(
   const nowIso = now().toISOString();
   const nextOutcome = input.outcome ?? existing.outcome;
 
+  if (
+    input.roundNumber !== undefined &&
+    input.roundNumber !== existing.roundNumber
+  ) {
+    const clash = db
+      .select({ id: interviewRounds.id })
+      .from(interviewRounds)
+      .where(
+        and(
+          eq(interviewRounds.applicationId, applicationId),
+          eq(interviewRounds.roundNumber, input.roundNumber)
+        )
+      )
+      .get();
+    if (clash) {
+      throw new ApplicationServiceError(
+        "ROUND_NUMBER_TAKEN",
+        409,
+        `Interview round ${input.roundNumber} already exists for this application.`
+      );
+    }
+  }
+
   let nextCompletedAt = existing.completedAt;
   if (input.completedAt !== undefined) {
     nextCompletedAt = input.completedAt
