@@ -13,6 +13,7 @@ import * as schema from "../server/db/schema/index";
 import type { MaintenanceState } from "../server/db/schema/system";
 import { pruneOldEvents } from "../server/events/task-events";
 import { ensureAppDirectories } from "../server/files/paths";
+import { backfillJobLanguages } from "../server/services/job-language";
 import {
   claimNextTask,
   completeTaskFailure,
@@ -205,6 +206,16 @@ export function startWorker(options: StartWorkerOptions = {}): WorkerHandle {
     ? ensureAppDirectories().databaseFile
     : null;
   let sqlite = options.sqlite ?? getSqlite();
+  try {
+    const backfilled = backfillJobLanguages(sqlite);
+    if (backfilled > 0) {
+      logWorker("info", "Backfilled job languages", { backfilled });
+    }
+  } catch (err) {
+    logWorker("warn", "Job language backfill failed", {
+      errorCode: err instanceof Error ? err.name : "BACKFILL_ERROR",
+    });
+  }
   // Custom connections (tests / embedded use) keep a stable Drizzle handle;
   // the owned singleton resolves through `getDb()` each tick so maintenance
   // re-opens are picked up.

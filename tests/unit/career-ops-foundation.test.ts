@@ -9,6 +9,7 @@ import {
   normalizeExclusionValue,
   updateExclusion,
 } from "@/server/services/exclusions";
+import { backfillJobLanguages } from "@/server/services/job-language";
 
 const ENGLISH_JD = `
 About the role
@@ -131,5 +132,57 @@ describe("search profile exclusions", () => {
     ).toBeNull();
     expect(deleteExclusion("sp-1", rule.id, db)).toBe(true);
     expect(listExclusions("sp-1", db)).toHaveLength(0);
+  });
+});
+
+describe("job language backfill", () => {
+  it("fills missing languages once and is idempotent", () => {
+    const { sqlite, cleanup } = createTestDatabase();
+    try {
+      const now = new Date().toISOString();
+      const insert = sqlite.prepare(
+        `INSERT INTO jobs (
+          id, company_name, title, description_text, description_hash,
+          workplace_type, first_seen_at, last_seen_at, last_verified_at,
+          status, analysis_status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'unspecified', ?, ?, ?, 'open', 'pending', ?, ?)`
+      );
+      insert.run(
+        "job-en",
+        "Acme",
+        "Senior Software Engineer",
+        ENGLISH_JD,
+        "hash-en",
+        now,
+        now,
+        now,
+        now,
+        now
+      );
+      insert.run(
+        "job-de",
+        "Beispiel",
+        "Senior Softwareentwickler",
+        GERMAN_JD,
+        "hash-de",
+        now,
+        now,
+        now,
+        now,
+        now
+      );
+
+      const updated = backfillJobLanguages(sqlite);
+      expect(updated).toBe(2);
+      const rows = sqlite
+        .prepare("SELECT id, language FROM jobs ORDER BY id")
+        .all() as Array<{ id: string; language: string | null }>;
+      expect(rows.find((r) => r.id === "job-en")?.language).toBe("en");
+      expect(rows.find((r) => r.id === "job-de")?.language).toBe("de");
+      // Second run must not touch already-classified rows.
+      expect(backfillJobLanguages(sqlite)).toBe(0);
+    } finally {
+      cleanup();
+    }
   });
 });

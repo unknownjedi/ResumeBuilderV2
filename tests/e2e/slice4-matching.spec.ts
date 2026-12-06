@@ -38,7 +38,7 @@ test.describe("Slice 4 Search Profiles, Overview & Matching", () => {
     await page.goto("/discover");
     await page.getByRole("button", { name: /Import job/i }).first().click();
     await page.getByLabel(/Job title/i).fill("Senior Backend Platform Engineer");
-    await page.getByLabel(/Company/i).fill("Horizon Data");
+    await page.getByLabel(/Company \(optional override\)/i).fill("Horizon Data");
     await page
       .getByLabel(/Pasted job description/i)
       .fill("Requirements:\n- Strong TypeScript and SQLite backend architecture experience.\n- Remote friendly.");

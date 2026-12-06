@@ -62,7 +62,7 @@ test.describe("V2 End-to-End Workflows", () => {
     await page.goto("/discover");
     await page.getByRole("button", { name: /Import job/i }).first().click();
     await page.getByLabel(/Job title/i).fill("SDE-2 Backend Systems Engineer");
-    await page.getByLabel(/Company/i).fill("Vanguard Pay");
+    await page.getByLabel(/Company \(optional override\)/i).fill("Vanguard Pay");
     await page
       .getByLabel(/Pasted job description/i)
       .fill(
@@ -199,7 +199,7 @@ test.describe("V2 End-to-End Workflows", () => {
     await page.goto("/discover");
     await page.getByRole("button", { name: /Import job/i }).first().click();
     await page.getByLabel(/Job title/i).fill("Staff Platform Engineer");
-    await page.getByLabel(/Company/i).fill("Apex Systems");
+    await page.getByLabel(/Company \(optional override\)/i).fill("Apex Systems");
     await page
       .getByLabel(/Pasted job description/i)
       .fill("Requirements:\n- 10+ years Staff architecture leadership.");

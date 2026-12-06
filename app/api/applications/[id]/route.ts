@@ -11,6 +11,11 @@ import {
   updateApplicationMetadata,
   UpdateApplicationMetadataSchema,
 } from "@/server/services/applications";
+import {
+  listInterviewRounds,
+  pickNextInterview,
+} from "@/server/services/interviews";
+import { compareOffers, listOffers } from "@/server/services/offers";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -24,7 +29,8 @@ export async function GET(
 
   try {
     const { id } = await context.params;
-    const application = getApplicationDetail(id, getDb());
+    const db = getDb();
+    const application = getApplicationDetail(id, db);
     if (!application) {
       return NextResponse.json(
         {
@@ -38,9 +44,17 @@ export async function GET(
       );
     }
 
+    const interviews = listInterviewRounds(id, db);
+    const offers = listOffers(id, db);
     return NextResponse.json({
       ok: true,
-      application,
+      application: {
+        ...application,
+        interviews,
+        nextInterview: pickNextInterview(interviews),
+        offers,
+        offerComparison: compareOffers(offers),
+      },
     });
   } catch (err) {
     const mapped = mapMaterialsServiceError(

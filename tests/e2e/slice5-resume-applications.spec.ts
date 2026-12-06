@@ -43,7 +43,7 @@ test.describe("Slice 5 Resume Tailoring Studio, Exports & Applications", () => {
     await page.goto("/discover");
     await page.getByRole("button", { name: /Import job/i }).first().click();
     await page.getByLabel(/Job title/i).fill("Principal Local-First Engineer");
-    await page.getByLabel(/Company/i).fill("Kestrel Systems");
+    await page.getByLabel(/Company \(optional override\)/i).fill("Kestrel Systems");
     await page
       .getByLabel(/Job URL/i)
       .fill("https://www.linkedin.com/jobs/view/999000111");

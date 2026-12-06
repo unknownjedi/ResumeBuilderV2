@@ -26,7 +26,7 @@ test.describe("Slice 3 Job Sources & Discovery", () => {
     await page.goto("/discover");
     await page.getByRole("button", { name: /Import job/i }).first().click();
     await page.getByLabel(/Job title/i).fill("Principal Systems Engineer");
-    await page.getByLabel(/Company/i).fill("Meridian Systems");
+    await page.getByLabel(/Company \(optional override\)/i).fill("Meridian Systems");
     await page.getByLabel(/Job URL/i).fill("https://www.linkedin.com/jobs/view/123456");
     await page
       .getByLabel(/Job description/i)

@@ -2397,6 +2397,7 @@ export function searchJobs(
   return {
     items,
     total: Math.max(0, countRow.total - excludedHiddenCount),
+    excludedHiddenCount,
     limit,
     offset,
   };
