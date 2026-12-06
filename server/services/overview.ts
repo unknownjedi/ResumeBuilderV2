@@ -17,9 +17,18 @@ import {
 } from "../db/schema/jobs";
 import { redactPaths, redactString } from "../security/redaction";
 import {
+  getAnalyticsData,
+  type AnalyticsBreakdownEntry,
+  type AnalyticsConversionRates,
+  type AnalyticsFunnelCount,
+  type AnalyticsTotals,
+  type AnalyticsWeeklyTrendPoint,
+} from "./analytics";
+import {
   deriveRoleCoreTokens,
   matchesRoleKeywords,
 } from "./discovery";
+import { buildExclusionMatcher } from "./exclusions";
 import {
   computeFreshnessLabel,
   normalizeCompactAtsStatus,
@@ -27,6 +36,10 @@ import {
   type CompactLatestAts,
   type JobFreshnessLabel,
 } from "./jobs";
+import {
+  getNotificationSummary,
+  type NotificationSummary,
+} from "./notifications";
 import {
   listSearchProfiles,
   type SearchProfileRecord,
@@ -200,6 +213,16 @@ export interface OverviewScanSummary {
   latestDiscoveryScan: OverviewDiscoveryScanSummary | null;
 }
 
+export interface OverviewAnalyticsSummary {
+  windowDays: number;
+  funnel: AnalyticsFunnelCount[];
+  totals: AnalyticsTotals;
+  conversionRates: AnalyticsConversionRates;
+  weeklyTrend: AnalyticsWeeklyTrendPoint[];
+  bestPersona: AnalyticsBreakdownEntry | null;
+  bestSource: AnalyticsBreakdownEntry | null;
+}
+
 export interface OverviewData {
   activeProfileId: string | null;
   activeProfileName: string | null;
@@ -237,6 +260,8 @@ export interface OverviewData {
     pendingApprovalSourcesCount: number;
     latestDiscoveryScan: OverviewDiscoveryScanSummary | null;
   };
+  analyticsSummary: OverviewAnalyticsSummary;
+  notificationSummary: NotificationSummary;
 }
 
 const MAX_OVERVIEW_RECOMMENDATIONS = 10;
@@ -260,6 +285,7 @@ interface OpenJobRow {
   discovery_scan_id: string | null;
   location_text: string | null;
   country_code: string | null;
+  language: string | null;
   workplace_type: WorkplaceType;
   employment_type: string | null;
   seniority_level: string | null;
@@ -1180,6 +1206,7 @@ export function getOverviewData(options?: {
             j.discovery_scan_id,
             j.location_text,
             j.country_code,
+            j.language,
             j.workplace_type,
             j.employment_type,
             j.seniority_level,
@@ -1244,6 +1271,7 @@ export function getOverviewData(options?: {
             j.discovery_scan_id,
             j.location_text,
             j.country_code,
+            j.language,
             j.workplace_type,
             j.employment_type,
             j.seniority_level,
@@ -1278,6 +1306,8 @@ export function getOverviewData(options?: {
         )
         .all() as OpenJobRow[]);
 
+  const exclusionMatcher = buildExclusionMatcher(activeProfile?.id ?? null, db);
+
   interface CandidateEntry {
     row: OpenJobRow;
     titleRelevance: number;
@@ -1288,6 +1318,19 @@ export function getOverviewData(options?: {
 
   const eligibleCandidates: CandidateEntry[] = [];
   for (const row of openJobRows) {
+    if (
+      exclusionMatcher({
+        title: row.title,
+        companyName: row.company_name,
+        locationText: row.location_text,
+        descriptionText: row.description_text,
+        language: row.language,
+        sourceId: row.primary_source_id,
+      })
+    ) {
+      continue;
+    }
+
     const titleRelevance = computeTitleRelevance(row.title, activeProfile);
     const skillInfo = computeBasicSkillEvidenceScore(row, activeProfile);
     if (row.priority_score === null && skillInfo.hardExcluded) {
@@ -1507,6 +1550,8 @@ export function getOverviewData(options?: {
 
   const settings = getSettings(db);
   const scanSummary = computeScanSummary(db, sqlite, now);
+  const analytics = getAnalyticsData({ days: 90, db, sqlite, now });
+  const notificationSummary = getNotificationSummary({ db, sqlite, now });
 
   return {
     activeProfileId: activeProfile?.id ?? null,
@@ -1549,5 +1594,15 @@ export function getOverviewData(options?: {
       pendingApprovalSourcesCount: scanSummary.pendingApprovalSourcesCount,
       latestDiscoveryScan: scanSummary.latestDiscoveryScan,
     },
+    analyticsSummary: {
+      windowDays: analytics.windowDays,
+      funnel: analytics.funnel,
+      totals: analytics.totals,
+      conversionRates: analytics.conversionRates,
+      weeklyTrend: analytics.weeklyTrend,
+      bestPersona: analytics.bestPersona,
+      bestSource: analytics.bestSource,
+    },
+    notificationSummary,
   };
 }

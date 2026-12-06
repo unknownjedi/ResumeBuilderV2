@@ -21,6 +21,7 @@ import {
 } from "@/components/ui/select";
 import { cn } from "@/components/ui/cn";
 import { CommandPalette } from "./command-palette";
+import { NotificationBell } from "./notification-bell";
 import { PRIMARY_NAV_ITEMS, resolveNavItem } from "./nav-items";
 import { useSse } from "./sse-provider";
 import { WorkspaceProvider, useWorkspace } from "./workspace-context";
@@ -284,6 +285,8 @@ function WorkspaceShellInner({ children }: { children: React.ReactNode }) {
             </div>
 
             <LiveStatusPill />
+
+            <NotificationBell />
 
             <button
               type="button"
