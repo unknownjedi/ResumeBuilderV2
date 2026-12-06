@@ -68,6 +68,9 @@ export const SOURCE_REFRESH_RULES: Record<
   lever: { minMinutes: 60, defaultMinutes: 360 },
   ashby: { minMinutes: 60, defaultMinutes: 360 },
   generic_career_page: { minMinutes: 180, defaultMinutes: 720 },
+  rss_feed: { minMinutes: 60, defaultMinutes: 360 },
+  json_feed: { minMinutes: 60, defaultMinutes: 360 },
+  adzuna: { minMinutes: 180, defaultMinutes: 720 },
   gmail: { minMinutes: 60, defaultMinutes: 360 },
   manual: { minMinutes: 60, defaultMinutes: 360 },
 };
@@ -77,6 +80,9 @@ const FETCHABLE_SOURCE_TYPES = new Set<SourceType>([
   "lever",
   "ashby",
   "generic_career_page",
+  "rss_feed",
+  "json_feed",
+  "adzuna",
 ]);
 
 function nullableTrimmedString(maxLength: number) {

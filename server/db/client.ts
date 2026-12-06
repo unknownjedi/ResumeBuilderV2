@@ -793,6 +793,101 @@ CREATE TABLE IF NOT EXISTS mcp_tool_runs (
   created_at TEXT NOT NULL
 );
 
+-- V2.1 career-ops tables
+CREATE TABLE IF NOT EXISTS interview_rounds (
+  id TEXT PRIMARY KEY,
+  application_id TEXT NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+  round_number INTEGER NOT NULL DEFAULT 1,
+  round_type TEXT NOT NULL DEFAULT 'technical',
+  scheduled_at TEXT,
+  duration_minutes INTEGER,
+  interviewer TEXT,
+  location TEXT,
+  notes TEXT,
+  outcome TEXT NOT NULL DEFAULT 'scheduled',
+  completed_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS application_offers (
+  id TEXT PRIMARY KEY,
+  application_id TEXT NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+  status TEXT NOT NULL DEFAULT 'received',
+  base_amount REAL,
+  bonus_amount REAL,
+  equity_amount REAL,
+  equity_vesting TEXT,
+  currency TEXT,
+  period TEXT,
+  location TEXT,
+  workplace_type TEXT,
+  start_date TEXT,
+  decision_deadline TEXT,
+  notes TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS answer_bank_entries (
+  id TEXT PRIMARY KEY,
+  question TEXT NOT NULL,
+  normalized_question TEXT NOT NULL,
+  answer_text TEXT NOT NULL,
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  source_application_id TEXT REFERENCES applications(id) ON DELETE SET NULL,
+  times_used INTEGER NOT NULL DEFAULT 0,
+  last_used_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS search_profile_exclusions (
+  id TEXT PRIMARY KEY,
+  search_profile_id TEXT NOT NULL REFERENCES search_profiles(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  value TEXT NOT NULL,
+  normalized_value TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS company_watchlist (
+  id TEXT PRIMARY KEY,
+  company_name TEXT NOT NULL,
+  normalized_company_name TEXT NOT NULL,
+  website TEXT,
+  schedule_id TEXT,
+  source_id TEXT REFERENCES job_sources(id) ON DELETE SET NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  auto_scan INTEGER NOT NULL DEFAULT 1,
+  notes TEXT,
+  last_resolved_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS notifications (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '',
+  severity TEXT NOT NULL DEFAULT 'info',
+  resource_type TEXT,
+  resource_id TEXT,
+  dedupe_key TEXT NOT NULL,
+  read_at TEXT,
+  dismissed_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS integration_credentials (
+  id TEXT PRIMARY KEY,
+  config_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 -- Indexes & Uniqueness Constraints
 CREATE INDEX IF NOT EXISTS experiences_verification_idx ON experiences (verification_status);
 CREATE INDEX IF NOT EXISTS projects_experience_idx ON projects (experience_id);
@@ -1004,6 +1099,12 @@ const V2_ADDITIVE_COLUMN_MIGRATIONS: ReadonlyArray<{
     column: "resolved_keywords_json",
     definition: "TEXT NOT NULL DEFAULT '{}'",
   },
+  // jobs V2.1 extensions
+  {
+    table: "jobs",
+    column: "language",
+    definition: "TEXT",
+  },
 ];
 
 const V2_ADDITIVE_INDEXES_DDL = `
@@ -1011,6 +1112,21 @@ CREATE INDEX IF NOT EXISTS search_profiles_persona_idx ON search_profiles (perso
 CREATE INDEX IF NOT EXISTS job_sources_approval_idx ON job_sources (approval_status);
 CREATE INDEX IF NOT EXISTS jobs_discovery_scan_idx ON jobs (discovery_scan_id);
 CREATE INDEX IF NOT EXISTS resume_drafts_persona_idx ON resume_drafts (persona_id);
+CREATE INDEX IF NOT EXISTS jobs_language_idx ON jobs (language);
+CREATE UNIQUE INDEX IF NOT EXISTS interview_rounds_app_round_uidx ON interview_rounds (application_id, round_number);
+CREATE INDEX IF NOT EXISTS interview_rounds_app_idx ON interview_rounds (application_id);
+CREATE INDEX IF NOT EXISTS interview_rounds_scheduled_idx ON interview_rounds (scheduled_at);
+CREATE INDEX IF NOT EXISTS application_offers_app_idx ON application_offers (application_id);
+CREATE INDEX IF NOT EXISTS application_offers_status_idx ON application_offers (status);
+CREATE INDEX IF NOT EXISTS answer_bank_normalized_idx ON answer_bank_entries (normalized_question);
+CREATE INDEX IF NOT EXISTS answer_bank_updated_idx ON answer_bank_entries (updated_at);
+CREATE UNIQUE INDEX IF NOT EXISTS search_profile_exclusions_profile_kind_value_uidx ON search_profile_exclusions (search_profile_id, kind, normalized_value);
+CREATE INDEX IF NOT EXISTS search_profile_exclusions_profile_idx ON search_profile_exclusions (search_profile_id);
+CREATE UNIQUE INDEX IF NOT EXISTS company_watchlist_normalized_uidx ON company_watchlist (normalized_company_name);
+CREATE INDEX IF NOT EXISTS company_watchlist_status_idx ON company_watchlist (status);
+CREATE UNIQUE INDEX IF NOT EXISTS notifications_dedupe_uidx ON notifications (dedupe_key);
+CREATE INDEX IF NOT EXISTS notifications_read_idx ON notifications (read_at);
+CREATE INDEX IF NOT EXISTS notifications_created_idx ON notifications (created_at);
 `;
 
 function getTableColumns(sqlite: SqliteDatabase, table: string): Set<string> {

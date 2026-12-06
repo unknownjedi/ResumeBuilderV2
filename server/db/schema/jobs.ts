@@ -20,6 +20,9 @@ export const SOURCE_TYPES = [
   "lever",
   "ashby",
   "generic_career_page",
+  "rss_feed",
+  "json_feed",
+  "adzuna",
   "manual",
   "gmail",
 ] as const;
@@ -308,6 +311,7 @@ export const jobs = sqliteTable(
     descriptionHash: text("description_hash").notNull(),
     locationText: text("location_text"),
     countryCode: text("country_code"),
+    language: text("language"),
     workplaceType: text("workplace_type", { enum: WORKPLACE_TYPES })
       .notNull()
       .default("unspecified"),
