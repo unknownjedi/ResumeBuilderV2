@@ -189,6 +189,28 @@ const SKILL_ALIAS_GROUPS: ReadonlyArray<readonly [string, readonly string[]]> = 
   ["microservices", ["microservices", "microservice architecture"]],
   ["distributed systems", ["distributed systems"]],
   ["machine learning", ["machine learning", "ml"]],
+  ["ai", ["ai", "artificial intelligence", "applied ai", "generative ai", "genai"]],
+  [
+    "rag",
+    [
+      "rag",
+      "retrieval augmented generation",
+      "retrieval-augmented generation",
+      "retrieval augmented",
+    ],
+  ],
+  ["evaluation", ["evaluation", "evaluations", "evals", "evaluation design"]],
+  ["guardrails", ["guardrails", "guardrail"]],
+  ["tool calling", ["tool calling", "function calling"]],
+  ["observability", ["observability", "observable systems"]],
+  ["context engineering", ["context engineering"]],
+  [
+    "inference optimization",
+    ["inference optimisation", "inference optimization", "inference latency"],
+  ],
+  ["model adaptation", ["model adaptation", "fine-tuning", "fine tuning"]],
+  ["auditability", ["auditability", "audit trail", "auditable"]],
+  ["regulated data", ["regulated data", "sensitive data", "pii", "compliance"]],
 ];
 
 const CASE_SENSITIVE_PROSE_ALIASES = new Set(["c", "r", "go"]);
@@ -639,6 +661,39 @@ function extractExplicitConstraintsFromText(text: string): string[] {
   return constraints;
 }
 
+function decodeBasicHtmlEntities(text: string): string {
+  return text
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/\u00a0/g, " ");
+}
+
+function inferParagraphPriority(text: string): RequirementPriority {
+  const lower = text.toLowerCase();
+  if (/\b(preferred|nice to have|bonus|a plus|ideally|desired|optional)\b/.test(lower)) {
+    return "preferred";
+  }
+  if (
+    /\b(experience|track record|proficien|expert|knowledge|familiar|must|required|requires|need|needs|ability to|hands[- ]on|minimum|at least)\b/.test(
+      lower
+    )
+  ) {
+    return "must_have";
+  }
+  if (
+    /^(build|own|design|develop|lead|manage|implement|maintain|collaborate|partner|mentor|evaluate|select|adapt|investigate|codify|deliver|integrate|scale|ship|create|improve|optimize|optimise|apply|drive)\b/i.test(
+      text
+    )
+  ) {
+    return "responsibility";
+  }
+  return "unspecified";
+}
+
 function buildDeterministicAnalysis(
   job: typeof jobs.$inferSelect
 ): {
@@ -764,6 +819,37 @@ function buildDeterministicAnalysis(
       priority: inferDescriptionSkillPriority(job.descriptionText, skill),
       extractionConfidence: 0.72,
     });
+  }
+
+  // Paragraph/JD-prose fallback: many postings use prose or plain lines instead
+  // of bullet prefixes. Extract actionable requirement sentences so the ATS can
+  // evaluate them instead of silently returning zero requirements.
+  const decodedDescription = decodeBasicHtmlEntities(job.descriptionText);
+  const paragraphSentences = decodedDescription
+    .split(/(?<=[.!?])\s+|\n{2,}/)
+    .map((sentence) => sentence.replace(/\s+/g, " ").trim())
+    .filter((sentence) => sentence.length >= 30 && sentence.length <= 500);
+  const paragraphDenylist =
+    /\b(equal opportunity|privacy policy|personal data|reasonable accommodation|recruiting process|benefits|perks|compensation|salary|visa|sponsor|eeo|protected veteran|disability|background check|apply now|job application|cookie|terms of service|about the role|about us|our mission|team is focused|we are|we're|the roles work together|where this role sits|please note|we believe|we are committed|we comply|we collect)\b/i;
+  const paragraphAction =
+    /\b(build|own|design|develop|lead|manage|implement|maintain|collaborate|partner|mentor|evaluate|evaluation|experience|knowledge|familiar|proficien|track record|hands[- ]on|responsible|ability to|comfort|select|adapt|investigate|root[- ]cause|codify|deliver|integrate|scale|ship|create|improve|optimize|optimise|apply|context engineering|guardrails|observability|auditability)\b/i;
+  const paragraphSeen = new Set<string>();
+  let paragraphAdded = 0;
+  for (const sentence of paragraphSentences) {
+    if (paragraphAdded >= 20) break;
+    if (paragraphDenylist.test(sentence)) continue;
+    if (!paragraphAction.test(sentence)) continue;
+    const normalized = sentence.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    if (!normalized || paragraphSeen.has(normalized)) continue;
+    paragraphSeen.add(normalized);
+    pushRequirement({
+      text: sentence,
+      normalizedSkill: null,
+      category: inferLineCategory(sentence, null, undefined),
+      priority: inferParagraphPriority(sentence),
+      extractionConfidence: 0.62,
+    });
+    paragraphAdded += 1;
   }
 
   const years = extractExplicitYearsFromText(job.descriptionText);
