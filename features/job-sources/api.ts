@@ -1,8 +1,11 @@
 import {
   asRecord,
   extractApiErrorMessage,
+  normalizeAdzunaStatus,
   normalizeJobSource,
   normalizeSourceRun,
+  type AdzunaCredentialStatus,
+  type AdzunaTestResult,
   type DiscoveryScanSummary,
   type JobSourceApprovalStatus,
   type JobSourceItem,
@@ -413,6 +416,117 @@ export async function getDiscoveryScanStatus(
   } catch {
     return null;
   }
+}
+
+export async function getAdzunaStatus(): Promise<AdzunaCredentialStatus> {
+  const response = await fetch("/api/integrations/adzuna", {
+    method: "GET",
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiErrorMessage(
+        data,
+        `Failed to load Adzuna status (HTTP ${response.status}).`
+      )
+    );
+  }
+  const root = asRecord(data);
+  return normalizeAdzunaStatus(root?.status ?? root);
+}
+
+export async function saveAdzunaCredentials(input: {
+  appId: string;
+  appKey: string;
+  country: string;
+}): Promise<AdzunaCredentialStatus> {
+  const response = await fetch("/api/integrations/adzuna", {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify({
+      appId: input.appId.trim(),
+      appKey: input.appKey.trim(),
+      country: input.country.trim().toLowerCase(),
+    }),
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiErrorMessage(
+        data,
+        `Failed to save Adzuna credentials (HTTP ${response.status}).`
+      )
+    );
+  }
+  const root = asRecord(data);
+  return normalizeAdzunaStatus(root?.status ?? root);
+}
+
+export async function clearAdzunaCredentials(): Promise<AdzunaCredentialStatus> {
+  const response = await fetch("/api/integrations/adzuna", {
+    method: "DELETE",
+    headers: { Accept: "application/json" },
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiErrorMessage(
+        data,
+        `Failed to clear Adzuna credentials (HTTP ${response.status}).`
+      )
+    );
+  }
+  const root = asRecord(data);
+  return normalizeAdzunaStatus(root?.status ?? root);
+}
+
+export async function testAdzunaCredentials(input?: {
+  appId?: string;
+  appKey?: string;
+  country?: string;
+}): Promise<AdzunaTestResult> {
+  const body =
+    input && input.appId?.trim() && input.appKey?.trim()
+      ? {
+          appId: input.appId.trim(),
+          appKey: input.appKey.trim(),
+          country: input.country?.trim().toLowerCase() || "in",
+        }
+      : {};
+  const response = await fetch("/api/integrations/adzuna", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiErrorMessage(
+        data,
+        `Adzuna test failed (HTTP ${response.status}).`
+      )
+    );
+  }
+  const root = asRecord(data);
+  const result = asRecord(root?.result) ?? root;
+  return {
+    ok: Boolean(result?.ok),
+    message:
+      typeof result?.message === "string"
+        ? result.message
+        : "Adzuna connection test finished.",
+    sampleCount:
+      typeof result?.sampleCount === "number" ? result.sampleCount : 0,
+    country: typeof result?.country === "string" ? result.country : "in",
+  };
 }
 
 export async function getLatestDiscoveryScan(): Promise<DiscoveryScanSummary | null> {

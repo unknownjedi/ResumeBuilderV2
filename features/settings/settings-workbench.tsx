@@ -34,7 +34,14 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useToast } from "@/components/ui/toast";
 import { cn } from "@/components/ui/cn";
 import { useSse } from "@/components/shell/sse-provider";
+import {
+  clearAdzunaCredentials,
+  getAdzunaStatus,
+  saveAdzunaCredentials,
+  testAdzunaCredentials,
+} from "@/features/job-sources/api";
 import { SourcesManager } from "@/features/job-sources/sources-manager";
+import type { AdzunaCredentialStatus } from "@/features/job-sources/types";
 import { BackupRestorePanel } from "@/features/settings/backup-restore-panel";
 
 export type AiProviderPreset =
@@ -495,6 +502,257 @@ function formatDiagnosticValue(value: unknown): string {
  * Settings workbench covering AI CLI configuration (zero API keys),
  * resume/backup defaults, redacted diagnostics, and live background task monitoring.
  */
+const ADZUNA_COUNTRY_OPTIONS = [
+  { value: "in", label: "India (in)" },
+  { value: "us", label: "United States (us)" },
+  { value: "gb", label: "United Kingdom (gb)" },
+  { value: "de", label: "Germany (de)" },
+  { value: "fr", label: "France (fr)" },
+  { value: "nl", label: "Netherlands (nl)" },
+  { value: "au", label: "Australia (au)" },
+  { value: "ca", label: "Canada (ca)" },
+  { value: "sg", label: "Singapore (sg)" },
+  { value: "br", label: "Brazil (br)" },
+] as const;
+
+/**
+ * Local Adzuna credential card. Keys stay in the local SQLite database and are
+ * only ever returned masked. A free Adzuna developer app is required.
+ */
+function AdzunaIntegrationCard() {
+  const { toast } = useToast();
+  const [status, setStatus] = React.useState<AdzunaCredentialStatus | null>(null);
+  const [loading, setLoading] = React.useState(true);
+  const [appId, setAppId] = React.useState("");
+  const [appKey, setAppKey] = React.useState("");
+  const [country, setCountry] = React.useState("in");
+  const [saving, setSaving] = React.useState(false);
+  const [testing, setTesting] = React.useState(false);
+  const [testMessage, setTestMessage] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    let active = true;
+    getAdzunaStatus()
+      .then((next) => {
+        if (!active) return;
+        setStatus(next);
+        setCountry(next.country || "in");
+      })
+      .catch(() => {
+        if (active) setStatus(null);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleSave = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!appId.trim() || !appKey.trim()) {
+      toast({
+        title: "Adzuna credentials required",
+        description: "Enter both the app ID and app key from your Adzuna app.",
+        tone: "warning",
+      });
+      return;
+    }
+    setSaving(true);
+    setTestMessage(null);
+    try {
+      const next = await saveAdzunaCredentials({ appId, appKey, country });
+      setStatus(next);
+      setAppId("");
+      setAppKey("");
+      toast({
+        title: "Adzuna credentials saved",
+        description: `Country: ${next.country.toUpperCase()}. Run a discovery scan to use Adzuna.`,
+        tone: "accent",
+      });
+    } catch (err) {
+      toast({
+        title: "Could not save Adzuna credentials",
+        description: err instanceof Error ? err.message : "Request failed.",
+        tone: "danger",
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleTest = async () => {
+    setTesting(true);
+    setTestMessage(null);
+    try {
+      const result = await testAdzunaCredentials({
+        appId: appId.trim() || undefined,
+        appKey: appKey.trim() || undefined,
+        country,
+      });
+      setTestMessage(result.message);
+      toast({
+        title: result.ok ? "Adzuna connected" : "Adzuna test failed",
+        description: result.message,
+        tone: result.ok ? "accent" : "warning",
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Request failed.";
+      setTestMessage(message);
+      toast({
+        title: "Adzuna test failed",
+        description: message,
+        tone: "danger",
+      });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const handleClear = async () => {
+    try {
+      const next = await clearAdzunaCredentials();
+      setStatus(next);
+      setAppId("");
+      setAppKey("");
+      setTestMessage(null);
+      toast({ title: "Adzuna credentials cleared", tone: "neutral" });
+    } catch (err) {
+      toast({
+        title: "Could not clear Adzuna credentials",
+        description: err instanceof Error ? err.message : "Request failed.",
+        tone: "danger",
+      });
+    }
+  };
+
+  return (
+    <section className="space-y-4 rounded-[8px] border border-[var(--border)] bg-[var(--surface)] p-4">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <h3 className="flex items-center gap-2 text-[15px] font-semibold text-[var(--text-primary)]">
+            <KeyRound className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
+            Adzuna API (India &amp; remote coverage)
+          </h3>
+          <p className="mt-1 max-w-2xl text-[13px] text-[var(--text-secondary)]">
+            Adzuna is a discovery provider, not a job source. Discovery scans use
+            it only when credentials are configured. A free Adzuna developer API
+            key is required — create one at{" "}
+            <a
+              href="https://developer.adzuna.com/"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-medium text-[var(--accent)] hover:underline"
+            >
+              developer.adzuna.com
+            </a>
+            .
+          </p>
+        </div>
+        {loading ? (
+          <Skeleton className="h-6 w-24" />
+        ) : status?.configured ? (
+          <Badge tone="accent">Configured · {status.country.toUpperCase()}</Badge>
+        ) : (
+          <Badge tone="neutral">Not configured</Badge>
+        )}
+      </div>
+
+      {status?.configured ? (
+        <div className="flex flex-wrap items-center gap-3 rounded-[6px] border border-[var(--border)] bg-[var(--canvas)] px-3 py-2 text-[12px] text-[var(--text-secondary)]">
+          <span className="font-data">App ID: {status.appIdMasked}</span>
+          <span className="font-data">App key: {status.appKeyMasked}</span>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="text-[var(--danger)] hover:bg-[#F8EAE8] hover:text-[var(--danger)]"
+            onClick={() => void handleClear()}
+          >
+            Remove credentials
+          </Button>
+        </div>
+      ) : null}
+
+      <form onSubmit={handleSave} className="grid gap-3 sm:grid-cols-2">
+        <div className="space-y-1.5">
+          <label
+            htmlFor="adzuna-app-id"
+            className="block text-[12px] font-medium text-[var(--text-secondary)]"
+          >
+            App ID
+          </label>
+          <Input
+            id="adzuna-app-id"
+            value={appId}
+            onChange={(event) => setAppId(event.target.value)}
+            placeholder={status?.configured ? "Enter a new app ID to replace" : "Adzuna app ID"}
+            autoComplete="off"
+            className="font-data"
+          />
+        </div>
+        <div className="space-y-1.5">
+          <label
+            htmlFor="adzuna-app-key"
+            className="block text-[12px] font-medium text-[var(--text-secondary)]"
+          >
+            App key
+          </label>
+          <Input
+            id="adzuna-app-key"
+            type="password"
+            value={appKey}
+            onChange={(event) => setAppKey(event.target.value)}
+            placeholder={status?.configured ? "Enter a new app key to replace" : "Adzuna app key"}
+            autoComplete="off"
+            className="font-data"
+          />
+        </div>
+        <div className="space-y-1.5">
+          <label
+            htmlFor="adzuna-country"
+            className="block text-[12px] font-medium text-[var(--text-secondary)]"
+          >
+            Search country
+          </label>
+          <Select value={country} onValueChange={setCountry}>
+            <SelectTrigger id="adzuna-country">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {ADZUNA_COUNTRY_OPTIONS.map((option) => (
+                <SelectItem key={option.value} value={option.value}>
+                  {option.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+        <div className="flex items-end gap-2">
+          <Button type="submit" variant="primary" size="md" loading={saving}>
+            Save credentials
+          </Button>
+          <Button
+            type="button"
+            variant="secondary"
+            size="md"
+            loading={testing}
+            onClick={() => void handleTest()}
+          >
+            Test connection
+          </Button>
+        </div>
+      </form>
+
+      {testMessage ? (
+        <p className="rounded-[6px] border border-[var(--border)] bg-[var(--canvas)] px-3 py-2 text-[12px] text-[var(--text-secondary)]">
+          {testMessage}
+        </p>
+      ) : null}
+    </section>
+  );
+}
+
 export function SettingsWorkbench() {
   const { toast } = useToast();
   const { subscribe, broadcastUnavailable, connectionState } = useSse();
@@ -2531,7 +2789,8 @@ export function SettingsWorkbench() {
           </section>
         </TabsContent>
         {/* 4) Job Sources */}
-        <TabsContent value="sources">
+        <TabsContent value="sources" className="space-y-6">
+          <AdzunaIntegrationCard />
           <SourcesManager />
         </TabsContent>
 

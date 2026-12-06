@@ -5,6 +5,7 @@ import {
   normalizeDuplicateCandidate,
   normalizeJobDetailItem,
   normalizeJobListItem,
+  normalizeWatchlistItem,
   type CandidateResponse,
   type CompensationOverrideItem,
   type DuplicateCandidateItem,
@@ -18,6 +19,7 @@ import {
   type SalaryPeriod,
   type SourceFilterOption,
   type UserJobDiscoveryState,
+  type WatchlistItem,
 } from "./types";
 
 async function parseJsonSafe(response: Response): Promise<unknown> {
@@ -166,6 +168,9 @@ export async function importManualJob(
   if (input.employmentType?.trim()) {
     payload.employmentType = input.employmentType.trim();
   }
+  if (input.searchProfileId) {
+    payload.searchProfileId = input.searchProfileId;
+  }
 
   const response = await fetch("/api/jobs/import", {
     method: "POST",
@@ -195,10 +200,27 @@ export async function importManualJob(
     .map(normalizeDuplicateCandidate)
     .filter((d): d is DuplicateCandidateItem => d !== null);
 
+  const rawExclusion = asRecord(root?.exclusion);
+  const exclusion =
+    rawExclusion && typeof rawExclusion.kind === "string"
+      ? {
+          searchProfileId:
+            typeof rawExclusion.searchProfileId === "string"
+              ? rawExclusion.searchProfileId
+              : null,
+          kind: rawExclusion.kind,
+          value:
+            typeof rawExclusion.value === "string" ? rawExclusion.value : "",
+          reason:
+            typeof rawExclusion.reason === "string" ? rawExclusion.reason : "",
+        }
+      : null;
+
   return {
     job,
     duplicateCandidates,
     created: typeof root?.created === "boolean" ? root.created : true,
+    exclusion,
   };
 }
 
@@ -564,6 +586,146 @@ function filenameFromContentDisposition(header: string | null): string | null {
 /**
  * Requests a bundled application packet ZIP for a job and triggers a browser download.
  */
+export async function listWatchlist(): Promise<WatchlistItem[]> {
+  const response = await fetch("/api/watchlist", {
+    method: "GET",
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiErrorMessage(
+        data,
+        `Failed to load watchlist companies (HTTP ${response.status}).`
+      )
+    );
+  }
+  const root = asRecord(data);
+  const rawList = Array.isArray(root?.items) ? root.items : [];
+  return rawList
+    .map(normalizeWatchlistItem)
+    .filter((item): item is WatchlistItem => item !== null);
+}
+
+export async function createWatchlistCompany(input: {
+  companyName: string;
+  website?: string | null;
+  autoScan?: boolean;
+  notes?: string | null;
+}): Promise<WatchlistItem> {
+  const response = await fetch("/api/watchlist", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify({
+      companyName: input.companyName.trim(),
+      website: input.website?.trim() || null,
+      autoScan: input.autoScan ?? true,
+      notes: input.notes ?? null,
+    }),
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiErrorMessage(
+        data,
+        `Failed to add watchlist company (HTTP ${response.status}).`
+      )
+    );
+  }
+  const root = asRecord(data);
+  const normalized = normalizeWatchlistItem(root?.entry ?? root?.item ?? data);
+  if (!normalized) {
+    throw new Error("Server returned an unexpected watchlist payload.");
+  }
+  return normalized;
+}
+
+export async function updateWatchlistCompany(
+  id: string,
+  patch: { autoScan?: boolean; notes?: string | null; website?: string | null }
+): Promise<WatchlistItem> {
+  const body: Record<string, unknown> = {};
+  if (patch.autoScan !== undefined) body.autoScan = patch.autoScan;
+  if (patch.notes !== undefined) body.notes = patch.notes;
+  if (patch.website !== undefined) body.website = patch.website?.trim() || null;
+
+  const response = await fetch(`/api/watchlist/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiErrorMessage(
+        data,
+        `Failed to update watchlist company (HTTP ${response.status}).`
+      )
+    );
+  }
+  const root = asRecord(data);
+  const normalized = normalizeWatchlistItem(root?.entry ?? root?.item ?? data);
+  if (!normalized) {
+    throw new Error("Server returned an unexpected watchlist payload.");
+  }
+  return normalized;
+}
+
+export async function deleteWatchlistCompany(id: string): Promise<void> {
+  const response = await fetch(`/api/watchlist/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    headers: { Accept: "application/json" },
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiErrorMessage(
+        data,
+        `Failed to remove watchlist company (HTTP ${response.status}).`
+      )
+    );
+  }
+}
+
+export async function resolveWatchlistCompany(id: string): Promise<{
+  entry: WatchlistItem | null;
+  resolved: boolean;
+  message: string;
+}> {
+  const response = await fetch(
+    `/api/watchlist/${encodeURIComponent(id)}/resolve`,
+    {
+      method: "POST",
+      headers: { Accept: "application/json" },
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiErrorMessage(
+        data,
+        `Failed to resolve watchlist company (HTTP ${response.status}).`
+      )
+    );
+  }
+  const root = asRecord(data);
+  return {
+    entry: normalizeWatchlistItem(root?.entry ?? root?.item ?? null),
+    resolved: Boolean(root?.resolved),
+    message:
+      typeof root?.message === "string"
+        ? root.message
+        : "Career portal resolution finished.",
+  };
+}
+
 export async function exportJobPacket(
   jobId: string,
   options: ExportJobPacketOptions = {}

@@ -23,6 +23,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { importManualJob } from "./api";
 import type {
   DuplicateCandidateItem,
+  ImportJobResponseExclusion,
   JobDetailItem,
   WorkplaceType,
 } from "./types";
@@ -32,8 +33,12 @@ export interface ManualImportDialogProps {
   onOpenChange: (open: boolean) => void;
   onImported: (
     job: JobDetailItem,
-    duplicateCandidates: DuplicateCandidateItem[]
+    duplicateCandidates: DuplicateCandidateItem[],
+    exclusion: ImportJobResponseExclusion | null
   ) => void;
+  initialUrl?: string | null;
+  initialTitle?: string | null;
+  searchProfileId?: string | null;
 }
 
 function isRestrictedPortalUrl(rawUrl: string): boolean {
@@ -54,6 +59,9 @@ export function ManualImportDialog({
   open,
   onOpenChange,
   onImported,
+  initialUrl,
+  initialTitle,
+  searchProfileId,
 }: ManualImportDialogProps) {
   const [url, setUrl] = React.useState("");
   const [descriptionText, setDescriptionText] = React.useState("");
@@ -83,6 +91,18 @@ export function ManualImportDialog({
     }
     onOpenChange(nextOpen);
   };
+
+  // Prefill from the quick-capture bookmarklet (?capture=...&title=...).
+  React.useEffect(() => {
+    if (!open) return;
+    // Defer past the render commit to avoid a synchronous cascading update.
+    queueMicrotask(() => {
+      if (initialUrl?.trim()) setUrl(initialUrl.trim());
+      if (initialTitle?.trim()) setTitle(initialTitle.trim());
+    });
+    // Only apply when the dialog opens; user edits remain local.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
 
   const restrictedUrlDetected = isRestrictedPortalUrl(url);
 
@@ -115,11 +135,12 @@ export function ManualImportDialog({
         locationText: locationText.trim() || undefined,
         workplaceType,
         employmentType: employmentType.trim() || undefined,
+        searchProfileId: searchProfileId ?? null,
       });
 
       resetForm();
       onOpenChange(false);
-      onImported(result.job, result.duplicateCandidates);
+      onImported(result.job, result.duplicateCandidates, result.exclusion);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not import job.");
     } finally {

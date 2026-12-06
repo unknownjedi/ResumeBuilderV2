@@ -45,6 +45,9 @@ export type ConnectorSourceType =
   | "lever"
   | "ashby"
   | "generic_career_page"
+  | "rss_feed"
+  | "json_feed"
+  | "adzuna"
   | "manual";
 
 export type WorkplaceType = "remote" | "hybrid" | "onsite" | "unspecified";

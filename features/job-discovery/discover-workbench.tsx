@@ -50,11 +50,15 @@ import {
 import { DuplicateReviewDialog } from "./duplicate-review-dialog";
 import { JobDetailView } from "./job-detail-view";
 import { ManualImportDialog } from "./manual-import-dialog";
+import { QuickCaptureDialog } from "./quick-capture-dialog";
+import { RememberMismatchDialog } from "./remember-mismatch-dialog";
+import { WatchlistPanel } from "./watchlist-panel";
 import {
   computeFreshness,
   formatSalaryRange,
   formatShortDate,
   formatWorkplaceLabel,
+  type ImportJobResponseExclusion,
   type JobDetailItem,
   type JobListItem,
   type JobSortOption,
@@ -68,6 +72,8 @@ import {
 export interface DiscoverWorkbenchProps {
   initialJobId?: string | null;
   initialOpenImport?: boolean;
+  initialCaptureUrl?: string | null;
+  initialCaptureTitle?: string | null;
 }
 
 const DESKTOP_DRAWER_QUERY = "(min-width: 1280px)";
@@ -122,6 +128,8 @@ function getRowSalaryDisplay(job: JobListItem): string {
 export function DiscoverWorkbench({
   initialJobId = null,
   initialOpenImport = false,
+  initialCaptureUrl = null,
+  initialCaptureTitle = null,
 }: DiscoverWorkbenchProps) {
   const router = useRouter();
   const { toast } = useToast();
@@ -156,9 +164,14 @@ export function DiscoverWorkbench({
 
   // Dialogs
   const [importDialogOpen, setImportDialogOpen] = React.useState(
-    Boolean(initialOpenImport)
+    Boolean(initialOpenImport || initialCaptureUrl)
   );
   const [duplicateDialogOpen, setDuplicateDialogOpen] = React.useState(false);
+  const [quickCaptureOpen, setQuickCaptureOpen] = React.useState(false);
+  const [mismatchJob, setMismatchJob] = React.useState<{
+    title: string;
+    companyName: string;
+  } | null>(null);
 
   // Right-side drawer state (desktop >= 1280px)
   const [drawerOpen, setDrawerOpen] = React.useState(false);
@@ -503,6 +516,16 @@ export function DiscoverWorkbench({
           mismatchReason:
             nextNormalized === "rejected_fit" ? "user_rejected_fit" : undefined,
         });
+        if (nextNormalized === "rejected_fit" && !options?.isUndo) {
+          const target =
+            existing ?? (drawerJob?.id === jobId ? drawerJob : null);
+          if (target) {
+            setMismatchJob({
+              title: target.title,
+              companyName: target.companyName,
+            });
+          }
+        }
         if (options?.isUndo) {
           void fetchJobs(true);
         }
@@ -570,15 +593,18 @@ export function DiscoverWorkbench({
 
   const handleImportedJob = (
     importedJob: JobDetailItem,
-    duplicateCandidates: Array<{ id: string }>
+    duplicateCandidates: Array<{ id: string }>,
+    exclusion: ImportJobResponseExclusion | null
   ) => {
     toast({
       title: "Job imported",
-      description:
-        duplicateCandidates.length > 0
+      description: exclusion
+        ? `${importedJob.title} was saved but matches a Never Show rule (${exclusion.reason}). It stays hidden unless you open it from Saved/All.`
+        : duplicateCandidates.length > 0
           ? `${importedJob.title} added with ${duplicateCandidates.length} duplicate suggestion(s) to review.`
           : `${importedJob.title} — ${importedJob.companyName}`,
-      tone: duplicateCandidates.length > 0 ? "warning" : "accent",
+      tone:
+        exclusion || duplicateCandidates.length > 0 ? "warning" : "accent",
     });
     void fetchJobs(true);
     if (isDesktopDrawer) {
@@ -625,6 +651,14 @@ export function DiscoverWorkbench({
             ) : null}
           </Button>
           <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => setQuickCaptureOpen(true)}
+          >
+            <Bookmark className="h-3.5 w-3.5" aria-hidden="true" />
+            Quick capture
+          </Button>
+          <Button
             variant="primary"
             size="sm"
             onClick={() => setImportDialogOpen(true)}
@@ -634,6 +668,8 @@ export function DiscoverWorkbench({
           </Button>
         </div>
       </div>
+
+      <WatchlistPanel onSourceAttached={() => void fetchJobs(true)} />
 
       {/* State tabs & filter bar */}
       <div className="space-y-3 rounded-[8px] border border-[var(--border)] bg-[var(--surface)] p-3.5">
@@ -1174,6 +1210,24 @@ export function DiscoverWorkbench({
         open={importDialogOpen}
         onOpenChange={setImportDialogOpen}
         onImported={handleImportedJob}
+        initialUrl={initialCaptureUrl}
+        initialTitle={initialCaptureTitle}
+        searchProfileId={activeProfileId}
+      />
+
+      <QuickCaptureDialog
+        open={quickCaptureOpen}
+        onOpenChange={setQuickCaptureOpen}
+      />
+
+      <RememberMismatchDialog
+        open={mismatchJob !== null}
+        onOpenChange={(open) => {
+          if (!open) setMismatchJob(null);
+        }}
+        jobTitle={mismatchJob?.title ?? null}
+        companyName={mismatchJob?.companyName ?? null}
+        searchProfileId={activeProfileId}
       />
 
       {/* Duplicate Review Dialog */}

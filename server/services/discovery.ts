@@ -41,6 +41,13 @@ import { enqueueTask, type BackgroundTask } from "../queue/task-queue";
 import { redactPaths, redactString } from "../security/redaction";
 import { safeFetchPublicUrl, type DnsLookupFn } from "../security/ssrf";
 import {
+  fetchAdzunaSearch,
+  type AdzunaJobCandidate,
+} from "../connectors/adzuna";
+import { buildExclusionMatcher } from "./exclusions";
+import { detectLanguage } from "./language";
+import { getAdzunaCredentials } from "./integration-credentials";
+import {
   ingestSourceBatch,
   normalizeCompanyName,
   type NormalizedJobInput,
@@ -88,7 +95,7 @@ export const StartDiscoveryScanSchema = z
 export type StartDiscoveryScanInput = z.input<typeof StartDiscoveryScanSchema>;
 
 export interface AggregatorFeedResult {
-  provider: "remotive" | "arbeitnow" | "remoteok";
+  provider: "remotive" | "arbeitnow" | "remoteok" | "adzuna";
   url: string;
   status: "succeeded" | "failed";
   fetchedCount: number;
@@ -150,7 +157,7 @@ export interface ActiveDiscoveryScanResult {
 }
 
 interface AggregatorCandidateJob {
-  provider: "remotive" | "arbeitnow" | "remoteok";
+  provider: "remotive" | "arbeitnow" | "remoteok" | "adzuna";
   externalId: string;
   title: string;
   companyName: string;
@@ -430,13 +437,83 @@ function parseJsonObject(raw: string | null | undefined): Record<string, unknown
 }
 
 const DISCOVERY_FEED_LABELS: Record<
-  "remotive" | "arbeitnow" | "remoteok",
+  "remotive" | "arbeitnow" | "remoteok" | "adzuna",
   string
 > = {
   remotive: "Remotive",
   arbeitnow: "Arbeitnow",
   remoteok: "RemoteOK",
+  adzuna: "Adzuna",
 };
+
+const LANGUAGE_LABEL_FOR_EXCLUSION: Record<string, string> = {
+  de: "German",
+  fr: "French",
+  es: "Spanish",
+  pt: "Portuguese",
+  nl: "Dutch",
+  it: "Italian",
+  ja: "Japanese",
+  ko: "Korean",
+  zh: "Chinese",
+  hi: "Hindi",
+  ar: "Arabic",
+  ru: "Russian",
+  he: "Hebrew",
+  th: "Thai",
+};
+
+function candidateExclusionHit(
+  matcher: ReturnType<typeof buildExclusionMatcher>,
+  candidate: AggregatorCandidateJob,
+  language: string
+) {
+  const jobShape = {
+    title: candidate.title,
+    companyName: candidate.companyName,
+    locationText: candidate.locationText,
+    descriptionText: candidate.descriptionText,
+    language,
+  };
+  const direct = matcher(jobShape);
+  if (direct) return direct;
+  const label = LANGUAGE_LABEL_FOR_EXCLUSION[language];
+  return label ? matcher({ ...jobShape, language: label }) : null;
+}
+
+function toAggregatorCandidate(candidate: AdzunaJobCandidate): AggregatorCandidateJob {
+  return {
+    provider: "adzuna",
+    externalId: candidate.externalId,
+    title: candidate.title,
+    companyName: candidate.companyName,
+    companyUrl: candidate.companyUrl,
+    descriptionText: candidate.descriptionText,
+    descriptionHtmlSanitized: candidate.descriptionHtmlSanitized,
+    locationText: candidate.locationText,
+    countryCode: candidate.countryCode,
+    workplaceType: candidate.workplaceType,
+    employmentType: candidate.employmentType,
+    employerPostedAt: candidate.employerPostedAt,
+    canonicalUrl: candidate.canonicalUrl,
+    applyUrl: candidate.applyUrl,
+    salaryMin: candidate.salaryMin,
+    salaryMax: candidate.salaryMax,
+    salaryCurrency: candidate.salaryCurrency,
+    salaryPeriod: candidate.salaryPeriod,
+    salarySourceType: candidate.salarySourceType,
+    tags: candidate.tags,
+    rawJson: candidate.rawJson,
+  };
+}
+
+function sanitizeAdzunaError(err: unknown): string {
+  const message =
+    err instanceof Error ? err.message : "Adzuna discovery request failed.";
+  return message
+    .replace(/(app_key|app_id)=[^&\s]+/gi, "$1=***")
+    .slice(0, 300);
+}
 
 /**
  * Returns a stable, non-scannable provenance source for jobs ingested directly
@@ -445,7 +522,7 @@ const DISCOVERY_FEED_LABELS: Record<
  */
 function ensureDiscoveryFeedSource(
   db: AppDatabase,
-  provider: "remotive" | "arbeitnow" | "remoteok",
+  provider: "remotive" | "arbeitnow" | "remoteok" | "adzuna",
   nowIso: string
 ): SourceRecordForIngestion {
   const id = `discovery-feed-${provider}`;
@@ -1584,9 +1661,51 @@ export async function runActiveJobDiscoveryScan(
       }
     }
 
+    const adzunaCredentials = getAdzunaCredentials(db);
+    if (adzunaCredentials) {
+      const what =
+        context.targetTitles.slice(0, 3).join(" ") ||
+        context.keywords.slice(0, 3).join(" ");
+      const where =
+        context.profileLocations[0] ??
+        (regionFilter.toLowerCase().includes("india") ? "India" : undefined);
+      const adzunaUrl = `https://api.adzuna.com/v1/api/jobs/${adzunaCredentials.country}/search/1`;
+      try {
+        const adzunaResult = await fetchAdzunaSearch(adzunaCredentials, {
+          what,
+          where,
+          resultsPerPage: 50,
+          fetchImpl: options.fetchFn,
+          lookup: options.lookup,
+          timeoutMs,
+        });
+        const adzunaCandidates = adzunaResult.candidates.map(toAggregatorCandidate);
+        allRawCandidates.push(...adzunaCandidates);
+        feedResults.push({
+          provider: "adzuna",
+          url: adzunaUrl,
+          status: "succeeded",
+          fetchedCount: adzunaCandidates.length,
+          matchedCount: 0,
+          error: null,
+        });
+      } catch (err) {
+        feedResults.push({
+          provider: "adzuna",
+          url: adzunaUrl,
+          status: "failed",
+          fetchedCount: 0,
+          matchedCount: 0,
+          error: sanitizeScanError(sanitizeAdzunaError(err)),
+        });
+      }
+    }
+
     if (options.isCancelled?.()) {
       throw new Error("SCAN_CANCELLED");
     }
+
+    const exclusionMatcher = buildExclusionMatcher(context.profile?.id ?? null, db);
 
     options.onProgress?.({
       stage: "filtering_candidates",
@@ -1596,6 +1715,7 @@ export async function runActiveJobDiscoveryScan(
 
     interface MatchedCandidate {
       job: AggregatorCandidateJob;
+      language: string;
       detectedSeniority: CanonicalSeniority;
       detectedMinYears: number | null;
       detectedMaxYears: number | null;
@@ -1610,6 +1730,7 @@ export async function runActiveJobDiscoveryScan(
       duplicateInScan: 0,
       excludedCompany: 0,
       excludedIndustry: 0,
+      excludedRule: 0,
     };
 
     for (const candidate of allRawCandidates) {
@@ -1680,6 +1801,16 @@ export async function runActiveJobDiscoveryScan(
         continue;
       }
 
+      const detectedLanguage = detectLanguage(
+        `${candidate.title}\n${candidate.descriptionText}`
+      );
+      if (
+        candidateExclusionHit(exclusionMatcher, candidate, detectedLanguage)
+      ) {
+        skippedReasons.excludedRule++;
+        continue;
+      }
+
       const dedupeKey = `${normalizeCompanyName(candidate.companyName)}|${candidate.title.trim().toLowerCase()}|${(candidate.locationText ?? "").trim().toLowerCase()}`;
       if (seenDedupeKeys.has(dedupeKey)) {
         skippedReasons.duplicateInScan++;
@@ -1689,6 +1820,7 @@ export async function runActiveJobDiscoveryScan(
 
       matched.push({
         job: candidate,
+        language: detectedLanguage,
         detectedSeniority: seniority.detectedSeniority,
         detectedMinYears: seniority.minYears,
         detectedMaxYears: seniority.maxYears,
@@ -1800,7 +1932,7 @@ export async function runActiveJobDiscoveryScan(
       { source: SourceRecordForIngestion; jobs: NormalizedJobInput[] }
     >();
     const feedSourceCache = new Map<
-      "remotive" | "arbeitnow" | "remoteok",
+      "remotive" | "arbeitnow" | "remoteok" | "adzuna",
       SourceRecordForIngestion
     >();
 
@@ -1835,6 +1967,7 @@ export async function runActiveJobDiscoveryScan(
         companyName: item.job.companyName,
         descriptionText: item.job.descriptionText,
         descriptionHtmlSanitized: item.job.descriptionHtmlSanitized,
+        language: item.language === "unknown" ? null : item.language,
         locationText: item.job.locationText,
         countryCode: item.job.countryCode,
         workplaceType: item.job.workplaceType,

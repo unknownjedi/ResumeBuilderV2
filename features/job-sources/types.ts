@@ -2,9 +2,15 @@ export type ConnectorSourceType =
   | "greenhouse"
   | "lever"
   | "ashby"
-  | "generic_career_page";
+  | "generic_career_page"
+  | "rss_feed"
+  | "json_feed";
 
-export type JobSourceType = ConnectorSourceType | "manual" | "gmail";
+export type JobSourceType =
+  | ConnectorSourceType
+  | "adzuna"
+  | "manual"
+  | "gmail";
 
 export type SourceHealthState =
   | "healthy"
@@ -59,6 +65,32 @@ export interface DiscoveryScanSummary {
   completedAt: string | null;
   createdAt: string;
   errorMessage: string | null;
+}
+
+export interface AdzunaCredentialStatus {
+  configured: boolean;
+  appIdMasked: string | null;
+  appKeyMasked: string | null;
+  country: string;
+  updatedAt: string | null;
+}
+
+export interface AdzunaTestResult {
+  ok: boolean;
+  message: string;
+  sampleCount: number;
+  country: string;
+}
+
+export function normalizeAdzunaStatus(raw: unknown): AdzunaCredentialStatus {
+  const rec = asRecord(raw);
+  return {
+    configured: rec ? pickBoolean(rec, ["configured"]) ?? false : false,
+    appIdMasked: rec ? pickString(rec, ["appIdMasked", "app_id_masked"]) : null,
+    appKeyMasked: rec ? pickString(rec, ["appKeyMasked", "app_key_masked"]) : null,
+    country: rec ? pickString(rec, ["country"]) ?? "in" : "in",
+    updatedAt: rec ? pickString(rec, ["updatedAt", "updated_at"]) : null,
+  };
 }
 
 export interface SourceRunItem {
@@ -169,6 +201,28 @@ export const SOURCE_TYPE_META: Record<
     helperText:
       "Supports public career pages with Schema.org JobPosting JSON-LD or RSS 2.0 / Atom feeds. JS-rendered portals without structured data are unsupported — use Manual Import instead.",
   },
+  rss_feed: {
+    label: "RSS / Atom job feed",
+    shortLabel: "RSS Feed",
+    defaultIntervalMinutes: 360,
+    minIntervalMinutes: 60,
+    identifierLabel: "Feed label (optional)",
+    identifierPlaceholder: "Optional label",
+    urlPlaceholder: "https://company.com/jobs.rss",
+    helperText:
+      "Reads an RSS 2.0 or Atom feed. The feed must contain job items with a title and link/description; arbitrary HTML or JSON is rejected during testing.",
+  },
+  json_feed: {
+    label: "JSON job feed",
+    shortLabel: "JSON Feed",
+    defaultIntervalMinutes: 360,
+    minIntervalMinutes: 60,
+    identifierLabel: "Feed label (optional)",
+    identifierPlaceholder: "Optional label",
+    urlPlaceholder: "https://company.com/api/jobs.json",
+    helperText:
+      'Reads a JSON array or an object with a "jobs" array. Common keys: title, company/company_name, url/apply_url, description/content, location, posted_at/date, salary_min/max/currency.',
+  },
 };
 
 export function getSourceTypeLabel(type: JobSourceType): string {
@@ -181,6 +235,12 @@ export function getSourceTypeLabel(type: JobSourceType): string {
       return "Ashby";
     case "generic_career_page":
       return "Generic Career Page";
+    case "rss_feed":
+      return "RSS / Atom Feed";
+    case "json_feed":
+      return "JSON Feed";
+    case "adzuna":
+      return "Adzuna (discovery)";
     case "manual":
       return "Manual Import";
     case "gmail":
@@ -252,6 +312,9 @@ function isSourceType(val: string | null): val is JobSourceType {
     val === "lever" ||
     val === "ashby" ||
     val === "generic_career_page" ||
+    val === "rss_feed" ||
+    val === "json_feed" ||
+    val === "adzuna" ||
     val === "manual" ||
     val === "gmail"
   );
