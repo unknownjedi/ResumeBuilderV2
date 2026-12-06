@@ -1,13 +1,18 @@
 import {
   asRecord,
   extractApiErrorMessage,
+  normalizeExclusion,
   normalizeSearchProfile,
   normalizeSearchProfileSkill,
+  normalizeSkillGapReport,
+  type ExclusionKind,
+  type SearchProfileExclusion,
   type SearchProfileFormInput,
   type SearchProfilePersonaOption,
   type SearchProfileRecord,
   type SearchProfileSkill,
   type SearchProfileSkillInput,
+  type SkillGapReport,
 } from "./types";
 
 async function parseJsonSafe(response: Response): Promise<unknown> {
@@ -421,4 +426,158 @@ export async function deleteSearchProfileSkill(
       )
     );
   }
+}
+
+export async function listExclusions(
+  profileId: string
+): Promise<SearchProfileExclusion[]> {
+  const response = await fetch(
+    `/api/search-profiles/${encodeURIComponent(profileId)}/exclusions`,
+    {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiErrorMessage(
+        data,
+        `Failed to load exclusion rules (HTTP ${response.status}).`
+      )
+    );
+  }
+  const root = asRecord(data);
+  const rawList = Array.isArray(data)
+    ? data
+    : Array.isArray(root?.items)
+      ? root.items
+      : Array.isArray(root?.exclusions)
+        ? root.exclusions
+        : [];
+  return rawList
+    .map(normalizeExclusion)
+    .filter((item): item is SearchProfileExclusion => item !== null);
+}
+
+export async function createExclusion(
+  profileId: string,
+  input: { kind: ExclusionKind; value: string; enabled?: boolean }
+): Promise<SearchProfileExclusion> {
+  const response = await fetch(
+    `/api/search-profiles/${encodeURIComponent(profileId)}/exclusions`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        kind: input.kind,
+        value: input.value.trim(),
+        enabled: input.enabled ?? true,
+      }),
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiErrorMessage(
+        data,
+        `Failed to create exclusion rule (HTTP ${response.status}).`
+      )
+    );
+  }
+  const root = asRecord(data);
+  const normalized = normalizeExclusion(root?.exclusion ?? root?.item ?? data);
+  if (!normalized) {
+    throw new Error("Server returned an unexpected exclusion response.");
+  }
+  return normalized;
+}
+
+export async function updateExclusion(
+  profileId: string,
+  exclusionId: string,
+  patch: { kind?: ExclusionKind; value?: string; enabled?: boolean }
+): Promise<SearchProfileExclusion> {
+  const body: Record<string, unknown> = {};
+  if (patch.kind !== undefined) body.kind = patch.kind;
+  if (patch.value !== undefined) body.value = patch.value.trim();
+  if (patch.enabled !== undefined) body.enabled = patch.enabled;
+
+  const response = await fetch(
+    `/api/search-profiles/${encodeURIComponent(profileId)}/exclusions/${encodeURIComponent(exclusionId)}`,
+    {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(body),
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiErrorMessage(
+        data,
+        `Failed to update exclusion rule (HTTP ${response.status}).`
+      )
+    );
+  }
+  const root = asRecord(data);
+  const normalized = normalizeExclusion(root?.exclusion ?? root?.item ?? data);
+  if (!normalized) {
+    throw new Error("Server returned an unexpected exclusion response.");
+  }
+  return normalized;
+}
+
+export async function deleteExclusion(
+  profileId: string,
+  exclusionId: string
+): Promise<void> {
+  const response = await fetch(
+    `/api/search-profiles/${encodeURIComponent(profileId)}/exclusions/${encodeURIComponent(exclusionId)}`,
+    {
+      method: "DELETE",
+      headers: { Accept: "application/json" },
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiErrorMessage(
+        data,
+        `Failed to delete exclusion rule (HTTP ${response.status}).`
+      )
+    );
+  }
+}
+
+export async function getSkillGap(profileId: string): Promise<SkillGapReport> {
+  const response = await fetch(
+    `/api/search-profiles/${encodeURIComponent(profileId)}/skill-gap`,
+    {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiErrorMessage(
+        data,
+        `Failed to load skill gap (HTTP ${response.status}).`
+      )
+    );
+  }
+  const normalized = normalizeSkillGapReport(data);
+  if (!normalized) {
+    throw new Error("Server returned an unexpected skill gap payload.");
+  }
+  return normalized;
 }

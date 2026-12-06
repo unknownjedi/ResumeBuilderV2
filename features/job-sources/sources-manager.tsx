@@ -162,7 +162,9 @@ function sourceToForm(source: JobSourceItem): SourceFormInput {
     source.sourceType === "greenhouse" ||
     source.sourceType === "lever" ||
     source.sourceType === "ashby" ||
-    source.sourceType === "generic_career_page"
+    source.sourceType === "generic_career_page" ||
+    source.sourceType === "rss_feed" ||
+    source.sourceType === "json_feed"
       ? source.sourceType
       : "generic_career_page";
   return {
@@ -451,12 +453,23 @@ export function SourcesManager() {
     const identifier = form.sourceIdentifier?.trim() || "";
     const baseUrl = form.baseUrl?.trim() || "";
 
-    if (form.sourceType === "generic_career_page" && !baseUrl) {
-      setFormError("A public career page or RSS/Atom feed URL is required.");
+    const requiresBaseUrl =
+      form.sourceType === "generic_career_page" ||
+      form.sourceType === "rss_feed" ||
+      form.sourceType === "json_feed";
+
+    if (requiresBaseUrl && !baseUrl) {
+      setFormError(
+        form.sourceType === "rss_feed"
+          ? "A public RSS or Atom feed URL is required."
+          : form.sourceType === "json_feed"
+            ? "A public JSON feed URL is required."
+            : "A public career page or RSS/Atom feed URL is required."
+      );
       return;
     }
 
-    if (form.sourceType !== "generic_career_page" && !identifier && !baseUrl) {
+    if (!requiresBaseUrl && !identifier && !baseUrl) {
       setFormError(
         `Provide either a ${SOURCE_TYPE_META[form.sourceType].identifierLabel.toLowerCase()} or a public board URL.`
       );
@@ -1325,6 +1338,8 @@ export function SourcesManager() {
                   <SelectItem value="generic_career_page">
                     Generic Career Page (JSON-LD / RSS / Atom)
                   </SelectItem>
+                  <SelectItem value="rss_feed">RSS / Atom job feed</SelectItem>
+                  <SelectItem value="json_feed">JSON job feed</SelectItem>
                 </SelectContent>
               </Select>
               <p className="text-[12px] text-[var(--text-tertiary)]">
@@ -1349,7 +1364,9 @@ export function SourcesManager() {
               />
             </div>
 
-            {form.sourceType !== "generic_career_page" ? (
+            {form.sourceType !== "generic_career_page" &&
+            form.sourceType !== "rss_feed" &&
+            form.sourceType !== "json_feed" ? (
               <div className="space-y-1.5">
                 <label
                   htmlFor="source-identifier"
@@ -1379,7 +1396,11 @@ export function SourcesManager() {
               >
                 {form.sourceType === "generic_career_page"
                   ? "Career page or feed URL"
-                  : "Public board URL (optional if token provided)"}
+                  : form.sourceType === "rss_feed"
+                    ? "RSS / Atom feed URL"
+                    : form.sourceType === "json_feed"
+                      ? "JSON feed URL"
+                      : "Public board URL (optional if token provided)"}
               </label>
               <Input
                 id="source-base-url"

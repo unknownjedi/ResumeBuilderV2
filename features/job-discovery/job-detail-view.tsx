@@ -59,6 +59,7 @@ import type { ApplicationRecord } from "@/features/applications/types";
 import { tailorResumeForJob } from "@/features/resume-builder/api";
 import {
   analyzeJob,
+  createWatchlistCompany,
   deleteCompensationOverride,
   exportJobPacket,
   getJobDetail,
@@ -304,6 +305,7 @@ export function JobDetailView({
   const [tailoringResume, setTailoringResume] = React.useState(false);
   const [preparingApplication, setPreparingApplication] = React.useState(false);
   const [exportingPacket, setExportingPacket] = React.useState(false);
+  const [watchingCompany, setWatchingCompany] = React.useState(false);
   const [openingAppliedModal, setOpeningAppliedModal] = React.useState(false);
   const [activeApplication, setActiveApplication] =
     React.useState<ApplicationRecord | null>(null);
@@ -831,6 +833,30 @@ export function JobDetailView({
       setOpeningAppliedModal(false);
     }
   };
+
+  const handleWatchCompany = async () => {
+    setWatchingCompany(true);
+    try {
+      const entry = await createWatchlistCompany({
+        companyName: job.companyName,
+        website: null,
+      });
+      toast({
+        title: "Company added to watchlist",
+        description: `Open Discover → Target companies to resolve ${entry.companyName}'s board.`,
+        tone: "accent",
+      });
+    } catch (err) {
+      toast({
+        title: "Could not watch company",
+        description: err instanceof Error ? err.message : "Request failed.",
+        tone: "danger",
+      });
+    } finally {
+      setWatchingCompany(false);
+    }
+  };
+
   const freshness = computeFreshness(job.employerPostedAt);
   const statusMeta = jobStatusBadge(job.status);
 
@@ -1036,6 +1062,18 @@ export function JobDetailView({
               Save job
             </Button>
           )}
+
+          <Button
+            variant="secondary"
+            size="md"
+            loading={watchingCompany}
+            disabled={pendingAction || watchingCompany}
+            onClick={() => void handleWatchCompany()}
+            title="Add this company to your target-company watchlist"
+          >
+            <Building2 className="h-4 w-4" aria-hidden="true" />
+            Watch company
+          </Button>
 
           <Button
             variant="secondary"

@@ -38,6 +38,8 @@ import { useToast } from "@/components/ui/toast";
 import { useWorkspace } from "@/components/shell/workspace-context";
 import { listSources } from "@/features/job-sources/api";
 import type { JobSourceItem } from "@/features/job-sources/types";
+import { ExclusionsPanel } from "./exclusions-panel";
+import { SkillGapPanel } from "./skill-gap-panel";
 import {
   addSearchProfileSkill,
   createSearchProfile,
@@ -2612,6 +2614,13 @@ export function SearchProfilesWorkbench() {
                   </div>
                 </div>
               </section>
+
+              {selectedId && selectedId !== "new" ? (
+                <>
+                  <ExclusionsPanel profileId={selectedId} />
+                  <SkillGapPanel profileId={selectedId} />
+                </>
+              ) : null}
             </>
           )}
         </div>

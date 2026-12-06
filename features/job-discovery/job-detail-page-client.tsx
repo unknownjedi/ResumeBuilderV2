@@ -11,6 +11,7 @@ import { useWorkspace } from "@/components/shell/workspace-context";
 import { getJobDetail, updateJobDiscoveryState } from "./api";
 import { DuplicateReviewDialog } from "./duplicate-review-dialog";
 import { JobDetailView } from "./job-detail-view";
+import { RememberMismatchDialog } from "./remember-mismatch-dialog";
 import type { JobDetailItem, UserJobDiscoveryState } from "./types";
 
 export interface JobDetailPageClientProps {
@@ -31,6 +32,7 @@ export function JobDetailPageClient({ jobId }: JobDetailPageClientProps) {
   const [error, setError] = React.useState<string | null>(null);
   const [pendingAction, setPendingAction] = React.useState(false);
   const [duplicateDialogOpen, setDuplicateDialogOpen] = React.useState(false);
+  const [mismatchOpen, setMismatchOpen] = React.useState(false);
 
   const loadJob = React.useCallback(
     async (quiet = false) => {
@@ -123,6 +125,9 @@ export function JobDetailPageClient({ jobId }: JobDetailPageClientProps) {
         description: job.title,
         tone: nextNormalized === "saved" ? "accent" : "neutral",
       });
+      if (nextNormalized === "rejected_fit") {
+        setMismatchOpen(true);
+      }
     } catch (err) {
       setJob(prevJob);
       toast({
@@ -216,6 +221,14 @@ export function JobDetailPageClient({ jobId }: JobDetailPageClientProps) {
         open={duplicateDialogOpen}
         onOpenChange={setDuplicateDialogOpen}
         onResolved={() => void loadJob(true)}
+      />
+
+      <RememberMismatchDialog
+        open={mismatchOpen}
+        onOpenChange={setMismatchOpen}
+        jobTitle={job?.title ?? null}
+        companyName={job?.companyName ?? null}
+        searchProfileId={activeProfileId}
       />
     </div>
   );

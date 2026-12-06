@@ -41,6 +41,8 @@ import {
 } from "../connectors/index";
 import { redactPaths, redactString } from "../security/redaction";
 import type { DnsLookupFn } from "../security/ssrf";
+import { buildExclusionMatcher } from "./exclusions";
+import { detectLanguage } from "./language";
 import { classifyJobSeniority } from "./seniority";
 
 export class JobServiceError extends Error {
@@ -141,6 +143,7 @@ export const ManualJobImportSchema = z
       .union([z.string().trim().max(64), z.null()])
       .optional()
       .transform((v) => (v === "" ? null : v)),
+    searchProfileId: z.string().trim().min(1).max(128).optional(),
   })
   .strict()
   .refine(
@@ -178,6 +181,7 @@ export interface NormalizedJobInput {
   descriptionText: string;
   descriptionHtmlSanitized?: string | null;
   descriptionHash?: string;
+  language?: string | null;
   locationText?: string | null;
   countryCode?: string | null;
   workplaceType?: WorkplaceType;
@@ -1234,6 +1238,11 @@ export function ingestSourceBatch(
           ? item.detectedMaxYears
           : classifiedSeniority?.maxYears ?? null;
       const discoveryScanId = item.discoveryScanId ?? null;
+      const detectedLanguage =
+        typeof item.language === "string" && item.language.trim()
+          ? item.language.trim()
+          : detectLanguage(`${title}\n${descriptionText}`);
+      const language = detectedLanguage === "unknown" ? null : detectedLanguage;
 
       // (1) Exact (sourceId, externalId) in job_source_records
       const existingSourceRecord = sqlite
@@ -1314,6 +1323,7 @@ export function ingestSourceBatch(
                      description_text = ?,
                      description_html_sanitized = COALESCE(?, description_html_sanitized),
                      description_hash = ?,
+                     language = COALESCE(?, language),
                      location_text = COALESCE(?, location_text),
                      country_code = COALESCE(?, country_code),
                      workplace_type = CASE WHEN ? != 'unspecified' THEN ? ELSE workplace_type END,
@@ -1346,6 +1356,7 @@ export function ingestSourceBatch(
                 descriptionText,
                 item.descriptionHtmlSanitized ?? null,
                 descriptionHash,
+                language,
                 item.locationText ?? null,
                 item.countryCode ?? null,
                 workplaceType,
@@ -1545,7 +1556,7 @@ export function ingestSourceBatch(
         .prepare(
           `INSERT INTO jobs (
             id, company_id, company_name, primary_source_id, title,
-            description_text, description_html_sanitized, description_hash,
+            description_text, description_html_sanitized, description_hash, language,
             location_text, country_code, workplace_type, employment_type,
             seniority_level, seniority_min_years, seniority_max_years,
             detected_seniority, detected_min_years, detected_max_years, discovery_scan_id,
@@ -1553,7 +1564,7 @@ export function ingestSourceBatch(
             employer_posted_at, date_conflict_json, source_updated_at,
             first_seen_at, last_seen_at, last_verified_at, status,
             canonical_url, apply_url, analysis_status, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
         )
         .run(
           jobId,
@@ -1564,6 +1575,7 @@ export function ingestSourceBatch(
           descriptionText,
           item.descriptionHtmlSanitized ?? null,
           descriptionHash,
+          language,
           item.locationText ?? null,
           item.countryCode ?? null,
           workplaceType,
@@ -1932,6 +1944,32 @@ export async function ingestManualJob(
   const jobId = batchResult.touchedJobIds[0];
   const detail = jobId ? getJobDetail(jobId, resolvedDb) : null;
 
+  const requestedProfile = input.searchProfileId
+    ? resolvedDb
+        .select({ id: searchProfiles.id })
+        .from(searchProfiles)
+        .where(eq(searchProfiles.id, input.searchProfileId))
+        .get() ?? null
+    : null;
+  const defaultProfile =
+    requestedProfile ??
+    resolvedDb
+      .select({ id: searchProfiles.id })
+      .from(searchProfiles)
+      .orderBy(asc(searchProfiles.createdAt))
+      .get();
+  const exclusionHit = defaultProfile
+    ? buildExclusionMatcher(defaultProfile.id, resolvedDb)({
+        title: normalized.title,
+        companyName: normalized.companyName,
+        locationText: normalized.locationText,
+        descriptionText: normalized.descriptionText,
+        language: detectLanguage(
+          `${normalized.title}\n${normalized.descriptionText}`
+        ),
+      })
+    : null;
+
   return {
     job: detail?.job ?? null,
     detail,
@@ -1939,6 +1977,14 @@ export async function ingestManualJob(
     deduplicated:
       batchResult.autoMergedCount > 0 || batchResult.updatedCount > 0,
     duplicateCandidatesCreated: batchResult.duplicateCandidatesCreated,
+    exclusion: exclusionHit
+      ? {
+          searchProfileId: defaultProfile?.id ?? null,
+          kind: exclusionHit.kind,
+          value: exclusionHit.value,
+          reason: exclusionHit.reason,
+        }
+      : null,
   };
 }
 
@@ -2181,6 +2227,8 @@ export function searchJobs(
         j.company_name,
         j.primary_source_id,
         j.title,
+        j.description_text,
+        j.language,
         j.location_text,
         j.country_code,
         j.workplace_type,
@@ -2224,6 +2272,8 @@ export function searchJobs(
     company_name: string;
     primary_source_id: string | null;
     title: string;
+    description_text: string;
+    language: string | null;
     location_text: string | null;
     country_code: string | null;
     workplace_type: WorkplaceType;
@@ -2258,7 +2308,25 @@ export function searchJobs(
     discovery_state: UserJobDiscoveryState | null;
   }>;
 
-  const items = rows.map((row) => {
+  const exclusionMatcher = searchProfileId
+    ? buildExclusionMatcher(searchProfileId, db)
+    : null;
+  const visibleRows = exclusionMatcher
+    ? rows.filter((row) => {
+        // Never hide a job the user explicitly saved.
+        if (row.discovery_state === "saved") return true;
+        return !exclusionMatcher({
+          title: row.title,
+          companyName: row.company_name,
+          locationText: row.location_text,
+          descriptionText: row.description_text,
+          language: row.language,
+        });
+      })
+    : rows;
+  const excludedHiddenCount = rows.length - visibleRows.length;
+
+  const items = visibleRows.map((row) => {
     let dateConflict: DateConflictRecord | null = null;
     if (row.date_conflict_json) {
       try {
@@ -2276,6 +2344,7 @@ export function searchJobs(
       title: row.title,
       locationText: row.location_text,
       countryCode: row.country_code,
+      language: row.language,
       workplaceType: row.workplace_type,
       employmentType: row.employment_type,
       seniorityLevel: row.seniority_level,
@@ -2327,7 +2396,7 @@ export function searchJobs(
 
   return {
     items,
-    total: countRow.total,
+    total: Math.max(0, countRow.total - excludedHiddenCount),
     limit,
     offset,
   };

@@ -1,3 +1,4 @@
+import { adzunaConnector } from "./adzuna";
 import { ashbyConnector, parseAshbyBoardName } from "./ashby";
 import {
   extractStructuredJobsFromDocument,
@@ -7,7 +8,17 @@ import {
   greenhouseConnector,
   parseGreenhouseBoardToken,
 } from "./greenhouse";
+import {
+  jsonFeedConnector,
+  normalizeJsonFeedItem,
+  parseJsonFeedDocument,
+} from "./json-feed";
 import { leverConnector, parseLeverSiteIdentifier } from "./lever";
+import {
+  normalizeRssFeedItem,
+  parseRssFeed,
+  rssFeedConnector,
+} from "./rss-feed";
 import {
   isRestrictedAutomatedSourceUrl,
   manualImportConnector,
@@ -35,6 +46,9 @@ const CONNECTORS: Record<ConnectorSourceType, JobSourceConnector> = {
   lever: leverConnector,
   ashby: ashbyConnector,
   generic_career_page: genericCareersConnector,
+  rss_feed: rssFeedConnector,
+  json_feed: jsonFeedConnector,
+  adzuna: adzunaConnector,
   manual: manualImportConnector,
 };
 
@@ -76,6 +90,7 @@ export async function validateSourceConfig(
 }
 
 export {
+  adzunaConnector,
   ashbyConnector,
   canonicalizeJobUrl,
   ConnectorError,
@@ -83,14 +98,31 @@ export {
   genericCareersConnector,
   greenhouseConnector,
   isRestrictedAutomatedSourceUrl,
+  jsonFeedConnector,
   leverConnector,
   manualImportConnector,
+  normalizeJsonFeedItem,
+  normalizeRssFeedItem,
   parseAshbyBoardName,
   parseGreenhouseBoardToken,
+  parseJsonFeedDocument,
   parseLeverSiteIdentifier,
   parseManualJobImport,
+  parseRssFeed,
+  rssFeedConnector,
   sanitizeJobHtml,
 };
+export {
+  buildAdzunaSearchUrl,
+  fetchAdzunaSearch,
+  normalizeAdzunaCountry,
+  parseAdzunaResults,
+} from "./adzuna";
+export type {
+  AdzunaCountry,
+  AdzunaCredentials,
+  AdzunaJobCandidate,
+} from "./adzuna";
 
 export type {
   ConnectorErrorCode,

@@ -318,12 +318,50 @@ export interface ImportJobInput {
   locationText?: string;
   workplaceType?: WorkplaceType;
   employmentType?: string;
+  searchProfileId?: string | null;
+}
+
+export interface WatchlistSourceSummary {
+  id: string;
+  displayName: string;
+  sourceType: string;
+  enabled: boolean;
+  healthState: string;
+  refreshIntervalMinutes: number;
+  lastSuccessAt: string | null;
+  lastErrorDetail: string | null;
+  baseUrl: string | null;
+}
+
+export type WatchlistStatus = "pending" | "resolved" | "failed";
+
+export interface WatchlistItem {
+  id: string;
+  companyName: string;
+  normalizedCompanyName: string;
+  website: string | null;
+  sourceId: string | null;
+  status: WatchlistStatus;
+  autoScan: boolean;
+  notes: string | null;
+  lastResolvedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  source: WatchlistSourceSummary | null;
+}
+
+export interface ImportJobResponseExclusion {
+  searchProfileId: string | null;
+  kind: string;
+  value: string;
+  reason: string;
 }
 
 export interface ImportJobResponse {
   job: JobDetailItem;
   duplicateCandidates: DuplicateCandidateItem[];
   created: boolean;
+  exclusion: ImportJobResponseExclusion | null;
 }
 
 export function asRecord(value: unknown): Record<string, unknown> | null {
@@ -344,6 +382,19 @@ function pickNumber(obj: Record<string, unknown>, keys: string[]): number | null
   for (const key of keys) {
     const val = obj[key];
     if (typeof val === "number" && Number.isFinite(val)) return val;
+  }
+  return null;
+}
+
+function pickBoolean(
+  obj: Record<string, unknown>,
+  keys: string[]
+): boolean | null {
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "boolean") return val;
+    if (val === 1) return true;
+    if (val === 0) return false;
   }
   return null;
 }
@@ -507,6 +558,55 @@ export function normalizeCompensationOverride(
     provenance: pickString(rec, ["provenance"]) ?? "user_supplied",
     note,
     updatedAt: pickString(rec, ["updatedAt", "updated_at"]),
+  };
+}
+
+function normalizeWatchlistSource(raw: unknown): WatchlistSourceSummary | null {
+  const rec = asRecord(raw);
+  if (!rec) return null;
+  const id = pickString(rec, ["id"]);
+  if (!id) return null;
+  return {
+    id,
+    displayName:
+      pickString(rec, ["displayName", "display_name", "name"]) ?? "Job source",
+    sourceType: pickString(rec, ["sourceType", "source_type"]) ?? "generic_career_page",
+    enabled: pickBoolean(rec, ["enabled"]) ?? false,
+    healthState:
+      pickString(rec, ["healthState", "health_state"]) ?? "untested",
+    refreshIntervalMinutes:
+      pickNumber(rec, ["refreshIntervalMinutes", "refresh_interval_minutes"]) ??
+      360,
+    lastSuccessAt: pickString(rec, ["lastSuccessAt", "last_success_at"]),
+    lastErrorDetail: pickString(rec, ["lastErrorDetail", "last_error_detail"]),
+    baseUrl: pickString(rec, ["baseUrl", "base_url"]),
+  };
+}
+
+export function normalizeWatchlistItem(raw: unknown): WatchlistItem | null {
+  const rec = asRecord(raw);
+  if (!rec) return null;
+  const id = pickString(rec, ["id"]);
+  const companyName = pickString(rec, ["companyName", "company_name"]);
+  if (!id || !companyName) return null;
+  const rawStatus = pickString(rec, ["status"]);
+  const status: WatchlistStatus =
+    rawStatus === "resolved" || rawStatus === "failed" ? rawStatus : "pending";
+  return {
+    id,
+    companyName,
+    normalizedCompanyName:
+      pickString(rec, ["normalizedCompanyName", "normalized_company_name"]) ??
+      companyName.toLowerCase(),
+    website: pickString(rec, ["website"]),
+    sourceId: pickString(rec, ["sourceId", "source_id"]),
+    status,
+    autoScan: pickBoolean(rec, ["autoScan", "auto_scan"]) ?? true,
+    notes: pickString(rec, ["notes"]),
+    lastResolvedAt: pickString(rec, ["lastResolvedAt", "last_resolved_at"]),
+    createdAt: pickString(rec, ["createdAt", "created_at"]) ?? "",
+    updatedAt: pickString(rec, ["updatedAt", "updated_at"]) ?? "",
+    source: normalizeWatchlistSource(rec.source),
   };
 }
 

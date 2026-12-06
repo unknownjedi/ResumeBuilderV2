@@ -415,11 +415,24 @@ export function createSource(
     }
   }
 
-  if (input.sourceType === "generic_career_page" && !baseUrl) {
+  if (input.sourceType === "adzuna") {
+    throw new SourceServiceError(
+      "ADZUNA_NOT_A_JOB_SOURCE",
+      400,
+      "Adzuna is a discovery provider, not a job source. Save Adzuna credentials in Settings instead."
+    );
+  }
+
+  if (
+    (input.sourceType === "generic_career_page" ||
+      input.sourceType === "rss_feed" ||
+      input.sourceType === "json_feed") &&
+    !baseUrl
+  ) {
     throw new SourceServiceError(
       "VALIDATION_ERROR",
       400,
-      "baseUrl is required for generic_career_page sources."
+      `baseUrl is required for ${input.sourceType} sources.`
     );
   }
 

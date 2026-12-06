@@ -204,6 +204,77 @@ export interface SearchProfileSkillInput {
   weight?: number | null;
 }
 
+export const EXCLUSION_KINDS = [
+  "title",
+  "keyword",
+  "company",
+  "location",
+  "source",
+  "language",
+] as const;
+export type ExclusionKind = (typeof EXCLUSION_KINDS)[number];
+
+export const EXCLUSION_KIND_LABELS: Record<ExclusionKind, string> = {
+  title: "Job title",
+  keyword: "Keyword",
+  company: "Company",
+  location: "Location",
+  source: "Source",
+  language: "Language",
+};
+
+export interface SearchProfileExclusion {
+  id: string;
+  searchProfileId: string;
+  kind: ExclusionKind;
+  value: string;
+  normalizedValue: string;
+  enabled: boolean;
+  createdAt: string;
+}
+
+export interface SkillGapCoveredSkill {
+  skill: string;
+  display: string;
+  count: number;
+  share: number;
+}
+
+export interface SkillGapSampleJob {
+  id: string;
+  title: string;
+  companyName: string;
+}
+
+export interface SkillGapItem {
+  skill: string;
+  display: string;
+  count: number;
+  frequency: number;
+  weightedScore: number;
+  sampleJobTitles: string[];
+  sampleJobs: SkillGapSampleJob[];
+}
+
+export interface SkillGapLearnNextItem {
+  rank: number;
+  skill: string;
+  display: string;
+  score: number;
+  reason: string;
+}
+
+export interface SkillGapReport {
+  searchProfileId: string;
+  generatedAt: string;
+  totalJobsConsidered: number;
+  totalRequirementsAnalyzed: number;
+  jobSource: "match_runs" | "title_fallback" | "mixed" | "empty";
+  coveredSkills: SkillGapCoveredSkill[];
+  gaps: SkillGapItem[];
+  learnNext: SkillGapLearnNextItem[];
+}
+
 export const DEFAULT_RANKING_WEIGHTS: SearchProfileRankingWeights = {
   documentedFit: 45,
   searchSkillAlignment: 15,
@@ -498,6 +569,143 @@ export function normalizeResumePreferences(
     allowCompanyResearch:
       pickBoolean(rec, ["allowCompanyResearch", "allow_company_research"]) ??
       false,
+  };
+}
+
+export function normalizeExclusion(raw: unknown): SearchProfileExclusion | null {
+  const rec = asRecord(raw);
+  if (!rec) return null;
+  const id = pickString(rec, ["id"]);
+  const kindRaw = pickString(rec, ["kind"]);
+  const value = pickString(rec, ["value"]);
+  if (!id || !value) return null;
+  const kind: ExclusionKind = (EXCLUSION_KINDS as readonly string[]).includes(
+    kindRaw ?? ""
+  )
+    ? (kindRaw as ExclusionKind)
+    : "keyword";
+  return {
+    id,
+    searchProfileId:
+      pickString(rec, ["searchProfileId", "search_profile_id"]) ?? "",
+    kind,
+    value,
+    normalizedValue:
+      pickString(rec, ["normalizedValue", "normalized_value"]) ??
+      value.toLowerCase(),
+    enabled: pickBoolean(rec, ["enabled"]) ?? true,
+    createdAt: pickString(rec, ["createdAt", "created_at"]) ?? "",
+  };
+}
+
+export function normalizeSkillGapReport(raw: unknown): SkillGapReport | null {
+  const root = asRecord(raw);
+  if (!root) return null;
+  const searchProfileId = pickString(root, [
+    "searchProfileId",
+    "search_profile_id",
+  ]);
+  if (!searchProfileId) return null;
+
+  const rawSource = pickString(root, ["jobSource", "job_source"]);
+  const jobSource: SkillGapReport["jobSource"] =
+    rawSource === "match_runs" ||
+    rawSource === "title_fallback" ||
+    rawSource === "mixed" ||
+    rawSource === "empty"
+      ? rawSource
+      : "empty";
+
+  const coveredSkills = Array.isArray(root.coveredSkills)
+    ? root.coveredSkills
+        .map((item) => {
+          const rec = asRecord(item);
+          if (!rec) return null;
+          const display = pickString(rec, ["display", "skill"]);
+          if (!display) return null;
+          return {
+            skill: pickString(rec, ["skill", "display"]) ?? display,
+            display,
+            count: pickNumber(rec, ["count"]) ?? 0,
+            share: pickNumber(rec, ["share", "frequency"]) ?? 0,
+          };
+        })
+        .filter((item): item is SkillGapCoveredSkill => item !== null)
+    : [];
+
+  const gaps = Array.isArray(root.gaps)
+    ? root.gaps
+        .map((item) => {
+          const rec = asRecord(item);
+          if (!rec) return null;
+          const display = pickString(rec, ["display", "skill"]);
+          if (!display) return null;
+          const sampleJobs = Array.isArray(rec.sampleJobs)
+            ? rec.sampleJobs
+                .map((job) => {
+                  const jr = asRecord(job);
+                  if (!jr) return null;
+                  const id = pickString(jr, ["id"]);
+                  const title = pickString(jr, ["title"]);
+                  if (!id || !title) return null;
+                  return {
+                    id,
+                    title,
+                    companyName:
+                      pickString(jr, ["companyName", "company_name"]) ?? "",
+                  };
+                })
+                .filter((job): job is SkillGapSampleJob => job !== null)
+            : [];
+          return {
+            skill: pickString(rec, ["skill", "display"]) ?? display,
+            display,
+            count: pickNumber(rec, ["count"]) ?? 0,
+            frequency: pickNumber(rec, ["frequency"]) ?? 0,
+            weightedScore: pickNumber(rec, ["weightedScore", "weighted_score"]) ?? 0,
+            sampleJobTitles: Array.isArray(rec.sampleJobTitles)
+              ? rec.sampleJobTitles.filter(
+                  (t): t is string => typeof t === "string"
+                )
+              : sampleJobs.map((job) => job.title),
+            sampleJobs,
+          };
+        })
+        .filter((item): item is SkillGapItem => item !== null)
+    : [];
+
+  const learnNext = Array.isArray(root.learnNext)
+    ? root.learnNext
+        .map((item, index) => {
+          const rec = asRecord(item);
+          if (!rec) return null;
+          const display = pickString(rec, ["display", "skill"]);
+          if (!display) return null;
+          return {
+            rank: pickNumber(rec, ["rank"]) ?? index + 1,
+            skill: pickString(rec, ["skill", "display"]) ?? display,
+            display,
+            score: pickNumber(rec, ["score"]) ?? 0,
+            reason: pickString(rec, ["reason"]) ?? "",
+          };
+        })
+        .filter((item): item is SkillGapLearnNextItem => item !== null)
+    : [];
+
+  return {
+    searchProfileId,
+    generatedAt: pickString(root, ["generatedAt", "generated_at"]) ?? "",
+    totalJobsConsidered:
+      pickNumber(root, ["totalJobsConsidered", "total_jobs_considered"]) ?? 0,
+    totalRequirementsAnalyzed:
+      pickNumber(root, [
+        "totalRequirementsAnalyzed",
+        "total_requirements_analyzed",
+      ]) ?? 0,
+    jobSource,
+    coveredSkills,
+    gaps,
+    learnNext,
   };
 }
 
