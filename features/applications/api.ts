@@ -13,18 +13,31 @@ import {
   type UserEditedState,
 } from "@/features/resume-builder/types";
 import {
+  normalizeAnswerBankEntry,
   normalizeApplicationAnswer,
   normalizeApplicationFollowup,
   normalizeApplicationRecord,
   normalizeCoverLetter,
+  normalizeInterviewRound,
+  normalizeOffer,
+  normalizeOfferComparison,
+  type AnswerBankEntryRecord,
   type ApplicationAnswerRecord,
   type ApplicationFollowupRecord,
+  type ApplicationOfferRecord,
   type ApplicationRecord,
   type ApplicationStatus,
   type CoverLetterLength,
   type CoverLetterRecord,
   type CoverLetterStructuredContent,
   type CoverLetterTone,
+  type InterviewOutcome,
+  type InterviewRoundRecord,
+  type InterviewRoundType,
+  type OfferComparisonGroup,
+  type OfferSalaryPeriod,
+  type OfferStatus,
+  type OfferWorkplaceType,
 } from "./types";
 
 async function parseJsonSafe(response: Response): Promise<unknown> {
@@ -671,4 +684,474 @@ export async function updateApplicationFollowup(
     ...followup,
     ...(application ? { application } : {}),
   };
+}
+
+export async function listInterviewRounds(
+  applicationId: string
+): Promise<InterviewRoundRecord[]> {
+  const response = await fetch(
+    `/api/applications/${encodeURIComponent(applicationId)}/interviews`,
+    {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw buildError(
+      data,
+      response.status,
+      `Failed to load interview rounds (HTTP ${response.status}).`
+    );
+  }
+  const root = asRecord(data);
+  const rawList = Array.isArray(root?.items)
+    ? root.items
+    : Array.isArray(root?.interviews)
+      ? root.interviews
+      : Array.isArray(data)
+        ? data
+        : [];
+  return rawList
+    .map(normalizeInterviewRound)
+    .filter((round): round is InterviewRoundRecord => round !== null);
+}
+
+export interface InterviewRoundInput {
+  roundType?: InterviewRoundType;
+  scheduledAt?: string | null;
+  durationMinutes?: number | null;
+  interviewer?: string | null;
+  location?: string | null;
+  notes?: string | null;
+  outcome?: InterviewOutcome;
+  completedAt?: string | null;
+}
+
+export async function createInterviewRound(
+  applicationId: string,
+  body: InterviewRoundInput
+): Promise<{
+  interview: InterviewRoundRecord;
+  application: ApplicationRecord | null;
+}> {
+  const response = await fetch(
+    `/api/applications/${encodeURIComponent(applicationId)}/interviews`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(body),
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw buildError(
+      data,
+      response.status,
+      `Failed to create interview round (HTTP ${response.status}).`
+    );
+  }
+  const root = asRecord(data);
+  const interview = normalizeInterviewRound(root?.interview ?? root);
+  if (!interview) {
+    throw new ResumeApiError(
+      "Server returned an invalid interview round record.",
+      response.status
+    );
+  }
+  return {
+    interview,
+    application: root?.application
+      ? normalizeApplicationRecord(root.application)
+      : null,
+  };
+}
+
+export async function updateInterviewRound(
+  applicationId: string,
+  roundId: string,
+  patch: InterviewRoundInput & { roundNumber?: number }
+): Promise<InterviewRoundRecord> {
+  const response = await fetch(
+    `/api/applications/${encodeURIComponent(applicationId)}/interviews/${encodeURIComponent(roundId)}`,
+    {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(patch),
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw buildError(
+      data,
+      response.status,
+      `Failed to update interview round (HTTP ${response.status}).`
+    );
+  }
+  const root = asRecord(data);
+  const interview = normalizeInterviewRound(root?.interview ?? root);
+  if (!interview) {
+    throw new ResumeApiError(
+      "Updated interview round response could not be parsed.",
+      response.status
+    );
+  }
+  return interview;
+}
+
+export async function deleteInterviewRound(
+  applicationId: string,
+  roundId: string
+): Promise<void> {
+  const response = await fetch(
+    `/api/applications/${encodeURIComponent(applicationId)}/interviews/${encodeURIComponent(roundId)}`,
+    {
+      method: "DELETE",
+      headers: { Accept: "application/json" },
+    }
+  );
+  if (!response.ok) {
+    const data = await parseJsonSafe(response);
+    throw buildError(
+      data,
+      response.status,
+      `Failed to delete interview round (HTTP ${response.status}).`
+    );
+  }
+}
+
+export interface OfferInput {
+  status?: OfferStatus;
+  baseAmount?: number | null;
+  bonusAmount?: number | null;
+  equityAmount?: number | null;
+  equityVesting?: string | null;
+  currency?: string | null;
+  period?: OfferSalaryPeriod | null;
+  location?: string | null;
+  workplaceType?: OfferWorkplaceType | null;
+  startDate?: string | null;
+  decisionDeadline?: string | null;
+  notes?: string | null;
+}
+
+export async function listOffers(applicationId: string): Promise<{
+  offers: ApplicationOfferRecord[];
+  comparison: OfferComparisonGroup[];
+}> {
+  const response = await fetch(
+    `/api/applications/${encodeURIComponent(applicationId)}/offers`,
+    {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw buildError(
+      data,
+      response.status,
+      `Failed to load offers (HTTP ${response.status}).`
+    );
+  }
+  const root = asRecord(data);
+  const rawList = Array.isArray(root?.items)
+    ? root.items
+    : Array.isArray(root?.offers)
+      ? root.offers
+      : [];
+  return {
+    offers: rawList
+      .map(normalizeOffer)
+      .filter((offer): offer is ApplicationOfferRecord => offer !== null),
+    comparison: normalizeOfferComparison(root?.comparison),
+  };
+}
+
+export async function createOffer(
+  applicationId: string,
+  body: OfferInput
+): Promise<{
+  offer: ApplicationOfferRecord;
+  offers: ApplicationOfferRecord[];
+  comparison: OfferComparisonGroup[];
+  application: ApplicationRecord | null;
+}> {
+  const response = await fetch(
+    `/api/applications/${encodeURIComponent(applicationId)}/offers`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(body),
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw buildError(
+      data,
+      response.status,
+      `Failed to save offer (HTTP ${response.status}).`
+    );
+  }
+  const root = asRecord(data);
+  const offer = normalizeOffer(root?.offer ?? root);
+  if (!offer) {
+    throw new ResumeApiError(
+      "Server returned an invalid offer record.",
+      response.status
+    );
+  }
+  const rawList = Array.isArray(root?.items) ? root.items : [root?.offer];
+  return {
+    offer,
+    offers: rawList
+      .map(normalizeOffer)
+      .filter((item): item is ApplicationOfferRecord => item !== null),
+    comparison: normalizeOfferComparison(root?.comparison),
+    application: root?.application
+      ? normalizeApplicationRecord(root.application)
+      : null,
+  };
+}
+
+export async function updateOffer(
+  applicationId: string,
+  offerId: string,
+  patch: OfferInput
+): Promise<{
+  offer: ApplicationOfferRecord;
+  offers: ApplicationOfferRecord[];
+  comparison: OfferComparisonGroup[];
+}> {
+  const response = await fetch(
+    `/api/applications/${encodeURIComponent(applicationId)}/offers/${encodeURIComponent(offerId)}`,
+    {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(patch),
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw buildError(
+      data,
+      response.status,
+      `Failed to update offer (HTTP ${response.status}).`
+    );
+  }
+  const root = asRecord(data);
+  const offer = normalizeOffer(root?.offer ?? root);
+  if (!offer) {
+    throw new ResumeApiError(
+      "Updated offer response could not be parsed.",
+      response.status
+    );
+  }
+  const rawList = Array.isArray(root?.items) ? root.items : [root?.offer];
+  return {
+    offer,
+    offers: rawList
+      .map(normalizeOffer)
+      .filter((item): item is ApplicationOfferRecord => item !== null),
+    comparison: normalizeOfferComparison(root?.comparison),
+  };
+}
+
+export async function deleteOffer(
+  applicationId: string,
+  offerId: string
+): Promise<{
+  offers: ApplicationOfferRecord[];
+  comparison: OfferComparisonGroup[];
+}> {
+  const response = await fetch(
+    `/api/applications/${encodeURIComponent(applicationId)}/offers/${encodeURIComponent(offerId)}`,
+    {
+      method: "DELETE",
+      headers: { Accept: "application/json" },
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw buildError(
+      data,
+      response.status,
+      `Failed to delete offer (HTTP ${response.status}).`
+    );
+  }
+  const root = asRecord(data);
+  const rawList = Array.isArray(root?.items) ? root.items : [];
+  return {
+    offers: rawList
+      .map(normalizeOffer)
+      .filter((item): item is ApplicationOfferRecord => item !== null),
+    comparison: normalizeOfferComparison(root?.comparison),
+  };
+}
+
+export async function listAnswerBankEntries(
+  params: { query?: string; tag?: string; limit?: number } = {}
+): Promise<AnswerBankEntryRecord[]> {
+  const qs = new URLSearchParams();
+  if (params.query?.trim()) qs.set("q", params.query.trim());
+  if (params.tag?.trim()) qs.set("tag", params.tag.trim());
+  if (params.limit) qs.set("limit", String(params.limit));
+  const query = qs.toString();
+  const response = await fetch(`/api/answer-bank${query ? `?${query}` : ""}`, {
+    method: "GET",
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw buildError(
+      data,
+      response.status,
+      `Failed to load the answer bank (HTTP ${response.status}).`
+    );
+  }
+  const root = asRecord(data);
+  const rawList = Array.isArray(root?.items)
+    ? root.items
+    : Array.isArray(root?.entries)
+      ? root.entries
+      : [];
+  return rawList
+    .map(normalizeAnswerBankEntry)
+    .filter((entry): entry is AnswerBankEntryRecord => entry !== null);
+}
+
+export async function saveAnswerToAnswerBank(body: {
+  applicationAnswerId?: string;
+  question?: string;
+  answerText?: string;
+  tags?: string[];
+  sourceApplicationId?: string | null;
+}): Promise<{ entry: AnswerBankEntryRecord; created: boolean }> {
+  const response = await fetch("/api/answer-bank", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw buildError(
+      data,
+      response.status,
+      `Failed to save answer to the bank (HTTP ${response.status}).`
+    );
+  }
+  const root = asRecord(data);
+  const entry = normalizeAnswerBankEntry(root?.entry ?? root);
+  if (!entry) {
+    throw new ResumeApiError(
+      "Server returned an invalid answer bank entry.",
+      response.status
+    );
+  }
+  return { entry, created: Boolean(root?.created) };
+}
+
+export async function updateAnswerBankEntry(
+  id: string,
+  patch: { question?: string; answerText?: string; tags?: string[] }
+): Promise<AnswerBankEntryRecord> {
+  const response = await fetch(
+    `/api/answer-bank/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(patch),
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw buildError(
+      data,
+      response.status,
+      `Failed to update answer bank entry (HTTP ${response.status}).`
+    );
+  }
+  const root = asRecord(data);
+  const entry = normalizeAnswerBankEntry(root?.entry ?? root);
+  if (!entry) {
+    throw new ResumeApiError(
+      "Updated answer bank entry could not be parsed.",
+      response.status
+    );
+  }
+  return entry;
+}
+
+export async function deleteAnswerBankEntry(id: string): Promise<void> {
+  const response = await fetch(`/api/answer-bank/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    headers: { Accept: "application/json" },
+  });
+  if (!response.ok) {
+    const data = await parseJsonSafe(response);
+    throw buildError(
+      data,
+      response.status,
+      `Failed to delete answer bank entry (HTTP ${response.status}).`
+    );
+  }
+}
+
+export async function applyAnswerBankEntry(
+  entryId: string,
+  applicationAnswerId: string
+): Promise<{
+  entry: AnswerBankEntryRecord;
+  answer: ApplicationAnswerRecord;
+}> {
+  const response = await fetch(
+    `/api/answer-bank/${encodeURIComponent(entryId)}`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({ applicationAnswerId }),
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw buildError(
+      data,
+      response.status,
+      `Failed to insert answer from the bank (HTTP ${response.status}).`
+    );
+  }
+  const root = asRecord(data);
+  const entry = normalizeAnswerBankEntry(root?.entry ?? root);
+  const answer = normalizeApplicationAnswer(root?.answer);
+  if (!entry || !answer) {
+    throw new ResumeApiError(
+      "Inserted answer bank response could not be parsed.",
+      response.status
+    );
+  }
+  return { entry, answer };
 }

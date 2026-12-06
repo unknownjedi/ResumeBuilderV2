@@ -42,6 +42,7 @@ import {
   fetchCoverLetterPdfPreview,
   generateApplicationAnswers,
   generateCoverLetter,
+  saveAnswerToAnswerBank,
   updateApplicationAnswer,
   updateCoverLetter,
 } from "./api";
@@ -211,6 +212,9 @@ export function CoverLetterAnswersPanel({
     Record<string, { baseText: string; draftText: string }>
   >({});
   const [savingAnswerIds, setSavingAnswerIds] = React.useState<
+    Record<string, boolean>
+  >({});
+  const [savingToBankIds, setSavingToBankIds] = React.useState<
     Record<string, boolean>
   >({});
   const [exportingAnswersFormat, setExportingAnswersFormat] = React.useState<
@@ -649,6 +653,43 @@ export function CoverLetterAnswersPanel({
       });
     } finally {
       setSavingAnswerIds((prev) => {
+        const copy = { ...prev };
+        delete copy[ans.id];
+        return copy;
+      });
+    }
+  };
+
+  const handleSaveAnswerToBank = async (ans: ApplicationAnswerRecord) => {
+    const text = getAnswerDraftText(ans);
+    if (!text.trim()) {
+      toast({
+        title: "Answer is empty",
+        description: "Write an answer before saving it to the bank.",
+        tone: "warning",
+      });
+      return;
+    }
+    setSavingToBankIds((prev) => ({ ...prev, [ans.id]: true }));
+    try {
+      const { entry, created } = await saveAnswerToAnswerBank({
+        question: ans.promptText,
+        answerText: text,
+        sourceApplicationId: ans.applicationId,
+      });
+      toast({
+        title: created ? "Saved to answer bank" : "Answer bank entry updated",
+        description: entry.question,
+        tone: "accent",
+      });
+    } catch (err) {
+      toast({
+        title: "Could not save to answer bank",
+        description: err instanceof Error ? err.message : "Save failed.",
+        tone: "danger",
+      });
+    } finally {
+      setSavingToBankIds((prev) => {
         const copy = { ...prev };
         delete copy[ans.id];
         return copy;
@@ -1252,6 +1293,7 @@ export function CoverLetterAnswersPanel({
               const currentText = getAnswerDraftText(ans);
               const isDirty = currentText !== ans.answerText;
               const isSaving = Boolean(savingAnswerIds[ans.id]);
+              const isBankSaving = Boolean(savingToBankIds[ans.id]);
               return (
                 <div
                   key={ans.id}
@@ -1310,15 +1352,27 @@ export function CoverLetterAnswersPanel({
                     <span className="font-data text-[11px] text-[var(--text-tertiary)]">
                       {ans.userEditedState} · {formatShortDate(ans.updatedAt)}
                     </span>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      loading={isSaving}
-                      disabled={!isDirty}
-                      onClick={() => void handleSaveAnswer(ans)}
-                    >
-                      {isDirty ? "Save answer" : "Saved"}
-                    </Button>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        loading={isBankSaving}
+                        disabled={!currentText.trim()}
+                        onClick={() => void handleSaveAnswerToBank(ans)}
+                      >
+                        <BookOpen className="h-3 w-3" aria-hidden="true" />
+                        <span>Save to bank</span>
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        loading={isSaving}
+                        disabled={!isDirty}
+                        onClick={() => void handleSaveAnswer(ans)}
+                      >
+                        {isDirty ? "Save answer" : "Saved"}
+                      </Button>
+                    </div>
                   </div>
                 </div>
               );

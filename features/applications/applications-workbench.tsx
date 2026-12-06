@@ -7,6 +7,7 @@ import {
   ArrowRight,
   ArrowUpRight,
   Bell,
+  CalendarDays,
   CalendarPlus,
   Check,
   CheckCircle2,
@@ -51,6 +52,9 @@ import {
 } from "./api";
 import { ConfirmAppliedDialog } from "./confirm-applied-dialog";
 import { CoverLetterAnswersPanel } from "./cover-letter-answers-panel";
+import { InterviewPanel } from "./interview-panel";
+import { OfferPanel } from "./offer-panel";
+import { AnswerBankPanel } from "./answer-bank-panel";
 import {
   APPLICATION_STATUSES,
   APPLICATION_STATUS_META,
@@ -206,6 +210,9 @@ export function ApplicationsWorkbench({
       ready_to_apply: 0,
       applied: 0,
       response_received: 0,
+      interviewing: 0,
+      offer: 0,
+      accepted: 0,
       rejected: 0,
       withdrawn: 0,
       archived: 0,
@@ -655,6 +662,39 @@ export function ApplicationsWorkbench({
         })}
       </div>
 
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[var(--text-secondary)]">
+        <span>
+          <strong className="font-data font-medium text-[var(--text-primary)]">
+            {countsByStatus.applied}
+          </strong>{" "}
+          applied
+        </span>
+        <span>
+          <strong className="font-data font-medium text-[var(--text-primary)]">
+            {countsByStatus.response_received}
+          </strong>{" "}
+          responded
+        </span>
+        <span>
+          <strong className="font-data font-medium text-[var(--text-primary)]">
+            {countsByStatus.interviewing}
+          </strong>{" "}
+          interviewing
+        </span>
+        <span>
+          <strong className="font-data font-medium text-[var(--text-primary)]">
+            {countsByStatus.offer}
+          </strong>{" "}
+          offers
+        </span>
+        <span>
+          <strong className="font-data font-medium text-[var(--text-primary)]">
+            {countsByStatus.accepted}
+          </strong>{" "}
+          accepted
+        </span>
+      </div>
+
       {error ? (
         <div
           role="alert"
@@ -839,6 +879,22 @@ export function ApplicationsWorkbench({
                         <FileArchive className="h-3.5 w-3.5 text-[#416653]" aria-hidden="true" />
                         <span>Export Packet (.zip)</span>
                       </Button>
+                      <a
+                        href={`/api/applications/${encodeURIComponent(selectedApplication.id)}/calendar.ics`}
+                        download
+                        className="inline-flex h-8 items-center gap-1 rounded-[4px] border border-[var(--control-border)] bg-[var(--surface)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-muted)]"
+                      >
+                        <CalendarDays className="h-3.5 w-3.5 text-[#416653]" aria-hidden="true" />
+                        <span>This calendar (.ics)</span>
+                      </a>
+                      <a
+                        href="/api/calendar.ics"
+                        download
+                        className="inline-flex h-8 items-center gap-1 rounded-[4px] border border-[var(--control-border)] bg-[var(--surface)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-muted)]"
+                      >
+                        <CalendarDays className="h-3.5 w-3.5 text-[#416653]" aria-hidden="true" />
+                        <span>All applications (.ics)</span>
+                      </a>
                       <Link
                         href={`/jobs/${encodeURIComponent(selectedApplication.jobId)}`}
                         className="inline-flex h-8 items-center gap-1 rounded-[4px] border border-[var(--control-border)] bg-[var(--surface)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-muted)]"
@@ -1053,6 +1109,30 @@ export function ApplicationsWorkbench({
                       coverLetter: nextLetter,
                     })
                   }
+                  onAnswersUpdated={(nextAnswers) =>
+                    upsertApplicationInState({
+                      ...selectedApplication,
+                      answers: nextAnswers,
+                    })
+                  }
+                />
+
+                <InterviewPanel
+                  applicationId={selectedApplication.id}
+                  onApplicationChanged={(updated) => {
+                    if (updated) upsertApplicationInState(updated);
+                  }}
+                />
+
+                <OfferPanel
+                  applicationId={selectedApplication.id}
+                  onApplicationChanged={(updated) => {
+                    if (updated) upsertApplicationInState(updated);
+                  }}
+                />
+
+                <AnswerBankPanel
+                  answers={selectedApplication.answers}
                   onAnswersUpdated={(nextAnswers) =>
                     upsertApplicationInState({
                       ...selectedApplication,

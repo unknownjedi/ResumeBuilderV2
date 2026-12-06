@@ -14,6 +14,9 @@ export const APPLICATION_STATUSES = [
   "ready_to_apply",
   "applied",
   "response_received",
+  "interviewing",
+  "offer",
+  "accepted",
   "rejected",
   "withdrawn",
   "archived",
@@ -43,6 +46,21 @@ export const APPLICATION_STATUS_META: Record<
     label: "Response received",
     tone: "accent",
     description: "Employer replied or scheduled next step.",
+  },
+  interviewing: {
+    label: "Interviewing",
+    tone: "accent",
+    description: "Active interview rounds in progress.",
+  },
+  offer: {
+    label: "Offer",
+    tone: "accent",
+    description: "Offer received and under review or negotiation.",
+  },
+  accepted: {
+    label: "Accepted",
+    tone: "accent",
+    description: "Offer accepted — pipeline complete.",
   },
   rejected: {
     label: "Rejected",
@@ -165,6 +183,155 @@ export interface ApplicationFollowupRecord {
   updatedAt: string;
 }
 
+export const INTERVIEW_ROUND_TYPES = [
+  "recruiter_screen",
+  "phone_screen",
+  "technical",
+  "coding",
+  "system_design",
+  "behavioral",
+  "hiring_manager",
+  "onsite",
+  "final",
+  "other",
+] as const;
+export type InterviewRoundType = (typeof INTERVIEW_ROUND_TYPES)[number];
+
+export const INTERVIEW_ROUND_TYPE_LABELS: Record<InterviewRoundType, string> = {
+  recruiter_screen: "Recruiter screen",
+  phone_screen: "Phone screen",
+  technical: "Technical",
+  coding: "Coding",
+  system_design: "System design",
+  behavioral: "Behavioral",
+  hiring_manager: "Hiring manager",
+  onsite: "Onsite",
+  final: "Final round",
+  other: "Other",
+};
+
+export const INTERVIEW_OUTCOMES = [
+  "scheduled",
+  "completed",
+  "passed",
+  "failed",
+  "cancelled",
+  "no_show",
+] as const;
+export type InterviewOutcome = (typeof INTERVIEW_OUTCOMES)[number];
+
+export const INTERVIEW_OUTCOME_LABELS: Record<InterviewOutcome, string> = {
+  scheduled: "Scheduled",
+  completed: "Completed",
+  passed: "Passed",
+  failed: "Failed",
+  cancelled: "Cancelled",
+  no_show: "No show",
+};
+
+export interface InterviewRoundRecord {
+  id: string;
+  applicationId: string;
+  roundNumber: number;
+  roundType: InterviewRoundType;
+  scheduledAt: string | null;
+  durationMinutes: number | null;
+  interviewer: string | null;
+  location: string | null;
+  notes: string | null;
+  outcome: InterviewOutcome;
+  completedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const OFFER_STATUSES = [
+  "received",
+  "negotiating",
+  "accepted",
+  "declined",
+  "expired",
+] as const;
+export type OfferStatus = (typeof OFFER_STATUSES)[number];
+
+export const OFFER_STATUS_LABELS: Record<OfferStatus, string> = {
+  received: "Received",
+  negotiating: "Negotiating",
+  accepted: "Accepted",
+  declined: "Declined",
+  expired: "Expired",
+};
+
+export const OFFER_SALARY_PERIODS = ["hour", "month", "year", "unknown"] as const;
+export type OfferSalaryPeriod = (typeof OFFER_SALARY_PERIODS)[number];
+
+export const OFFER_SALARY_PERIOD_LABELS: Record<OfferSalaryPeriod, string> = {
+  hour: "per hour",
+  month: "per month",
+  year: "per year",
+  unknown: "period unknown",
+};
+
+export const OFFER_WORKPLACE_TYPES = [
+  "remote",
+  "hybrid",
+  "onsite",
+  "unspecified",
+] as const;
+export type OfferWorkplaceType = (typeof OFFER_WORKPLACE_TYPES)[number];
+
+export const OFFER_WORKPLACE_LABELS: Record<OfferWorkplaceType, string> = {
+  remote: "Remote",
+  hybrid: "Hybrid",
+  onsite: "Onsite",
+  unspecified: "Unspecified",
+};
+
+export interface ApplicationOfferRecord {
+  id: string;
+  applicationId: string;
+  status: OfferStatus;
+  baseAmount: number | null;
+  bonusAmount: number | null;
+  equityAmount: number | null;
+  equityVesting: string | null;
+  currency: string | null;
+  period: OfferSalaryPeriod | null;
+  location: string | null;
+  workplaceType: OfferWorkplaceType | null;
+  startDate: string | null;
+  decisionDeadline: string | null;
+  notes: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OfferComparisonEntry {
+  offerId: string;
+  annualizedTotal: number | null;
+  isBest: boolean;
+}
+
+export interface OfferComparisonGroup {
+  currency: string | null;
+  bestOfferId: string | null;
+  bestAnnualizedTotal: number | null;
+  offers: OfferComparisonEntry[];
+}
+
+export interface AnswerBankEntryRecord {
+  id: string;
+  question: string;
+  normalizedQuestion: string;
+  answerText: string;
+  tags: string[];
+  sourceApplicationId: string | null;
+  timesUsed: number;
+  lastUsedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface SubmittedMaterialsSnapshot {
   resumeVersionId: string | null;
   resumeVersionNumber: number | null;
@@ -221,6 +388,10 @@ function asNullableString(value: unknown): string | null {
 
 function asNumber(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function asNullableNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 const SENSITIVE_QUESTION_PATTERN =
@@ -647,6 +818,132 @@ export function normalizeApplicationFollowup(
     note: asNullableString(obj.note),
     completedAt: asNullableString(obj.completedAt),
     dismissedAt: asNullableString(obj.dismissedAt),
+    createdAt: asString(obj.createdAt),
+    updatedAt: asString(obj.updatedAt),
+  };
+}
+
+export function normalizeInterviewRound(
+  raw: unknown
+): InterviewRoundRecord | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const id = asString(obj.id);
+  if (!id) return null;
+  const roundType = asString(
+    obj.roundType,
+    "technical"
+  ) as InterviewRoundType;
+  const outcome = asString(obj.outcome, "scheduled") as InterviewOutcome;
+  return {
+    id,
+    applicationId: asString(obj.applicationId),
+    roundNumber: asNumber(obj.roundNumber, 1),
+    roundType: INTERVIEW_ROUND_TYPES.includes(roundType)
+      ? roundType
+      : "technical",
+    scheduledAt: asNullableString(obj.scheduledAt),
+    durationMinutes: asNullableNumber(obj.durationMinutes),
+    interviewer: asNullableString(obj.interviewer),
+    location: asNullableString(obj.location),
+    notes: asNullableString(obj.notes),
+    outcome: INTERVIEW_OUTCOMES.includes(outcome) ? outcome : "scheduled",
+    completedAt: asNullableString(obj.completedAt),
+    createdAt: asString(obj.createdAt),
+    updatedAt: asString(obj.updatedAt),
+  };
+}
+
+export function normalizeOffer(raw: unknown): ApplicationOfferRecord | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const id = asString(obj.id);
+  if (!id) return null;
+  const status = asString(obj.status, "received") as OfferStatus;
+  const periodRaw = asNullableString(obj.period);
+  const period = OFFER_SALARY_PERIODS.includes(
+    periodRaw as OfferSalaryPeriod
+  )
+    ? (periodRaw as OfferSalaryPeriod)
+    : null;
+  const workplaceRaw = asNullableString(obj.workplaceType);
+  const workplaceType = OFFER_WORKPLACE_TYPES.includes(
+    workplaceRaw as OfferWorkplaceType
+  )
+    ? (workplaceRaw as OfferWorkplaceType)
+    : null;
+  return {
+    id,
+    applicationId: asString(obj.applicationId),
+    status: OFFER_STATUSES.includes(status) ? status : "received",
+    baseAmount: asNullableNumber(obj.baseAmount),
+    bonusAmount: asNullableNumber(obj.bonusAmount),
+    equityAmount: asNullableNumber(obj.equityAmount),
+    equityVesting: asNullableString(obj.equityVesting),
+    currency: asNullableString(obj.currency)?.toUpperCase() ?? null,
+    period,
+    location: asNullableString(obj.location),
+    workplaceType,
+    startDate: asNullableString(obj.startDate),
+    decisionDeadline: asNullableString(obj.decisionDeadline),
+    notes: asNullableString(obj.notes),
+    createdAt: asString(obj.createdAt),
+    updatedAt: asString(obj.updatedAt),
+  };
+}
+
+export function normalizeOfferComparison(
+  raw: unknown
+): OfferComparisonGroup[] {
+  if (!Array.isArray(raw)) return [];
+  const groups: OfferComparisonGroup[] = [];
+  for (const item of raw) {
+    const obj = asRecord(item);
+    if (!obj) continue;
+    const currency = asNullableString(obj.currency);
+    const entriesRaw = Array.isArray(obj.offers) ? obj.offers : [];
+    groups.push({
+      currency,
+      bestOfferId: asNullableString(obj.bestOfferId),
+      bestAnnualizedTotal: asNullableNumber(obj.bestAnnualizedTotal),
+      offers: entriesRaw
+        .map((entry) => {
+          const entryObj = asRecord(entry);
+          if (!entryObj) return null;
+          const offerId = asString(entryObj.offerId);
+          if (!offerId) return null;
+          return {
+            offerId,
+            annualizedTotal: asNullableNumber(entryObj.annualizedTotal),
+            isBest: Boolean(entryObj.isBest),
+          };
+        })
+        .filter((entry): entry is OfferComparisonEntry => entry !== null),
+    });
+  }
+  return groups;
+}
+
+export function normalizeAnswerBankEntry(
+  raw: unknown
+): AnswerBankEntryRecord | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const id = asString(obj.id);
+  const question = asString(obj.question);
+  if (!id || !question) return null;
+  const tags = Array.isArray(obj.tags)
+    ? obj.tags.filter((tag): tag is string => typeof tag === "string")
+    : [];
+  return {
+    id,
+    question,
+    normalizedQuestion: asString(obj.normalizedQuestion),
+    answerText: asString(obj.answerText),
+    tags,
+    sourceApplicationId: asNullableString(obj.sourceApplicationId),
+    timesUsed: asNumber(obj.timesUsed, 0),
+    lastUsedAt: asNullableString(obj.lastUsedAt),
     createdAt: asString(obj.createdAt),
     updatedAt: asString(obj.updatedAt),
   };
