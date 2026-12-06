@@ -517,6 +517,36 @@ function inferLinePriority(
   return sectionPriority;
 }
 
+function inferDescriptionSkillPriority(
+  descriptionText: string,
+  skill: string
+): RequirementPriority {
+  const aliases = expandSkillAliases(skill, [skill]);
+  if (aliases.length === 0) return "unspecified";
+  const sentences = descriptionText
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const sentence of sentences) {
+    if (!textContainsSkillAlias(sentence, aliases)) continue;
+    if (
+      /\b(preferred|nice to have|bonus|a plus|ideally|desired|optional)\b/i.test(
+        sentence
+      )
+    ) {
+      return "preferred";
+    }
+    if (
+      /\b(need|needs|needed|require|required|requires|must|essential|minimum|expert|strong|deep|proficien|hands[- ]on)\b/i.test(
+        sentence
+      )
+    ) {
+      return "must_have";
+    }
+  }
+  return "unspecified";
+}
+
 function inferLineCategory(
   text: string,
   normalizedSkill: string | null,
@@ -731,7 +761,7 @@ function buildDeterministicAnalysis(
       text: skill,
       normalizedSkill: skill,
       category: "skill",
-      priority: "unspecified",
+      priority: inferDescriptionSkillPriority(job.descriptionText, skill),
       extractionConfidence: 0.72,
     });
   }

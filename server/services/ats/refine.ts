@@ -33,7 +33,7 @@ import {
   resumeClaims,
   resumeDrafts,
 } from "../../db/schema/applications";
-import { bulletVariants, evidenceLinks } from "../../db/schema/career";
+import { bulletVariants, careerPersonaItems, evidenceLinks } from "../../db/schema/career";
 import { jobRequirements, jobs } from "../../db/schema/jobs";
 import { getFullCareerProfile, type FullCareerProfile } from "../profile";
 import { getSettings } from "../settings";
@@ -265,6 +265,17 @@ function formatDateRange(
   return null;
 }
 
+function buildDegreeHeading(
+  qualification: string | null | undefined,
+  fieldOfStudy: string | null | undefined
+): string {
+  const degree = qualification?.trim() || "Degree";
+  const field = fieldOfStudy?.trim() || "";
+  if (!field) return degree;
+  if (degree.toLowerCase().includes(field.toLowerCase())) return degree;
+  return `${degree} in ${field}`;
+}
+
 function tokenizeTargets(terms: readonly string[]): string[] {
   const tokens = new Set<string>();
   for (const term of terms) {
@@ -384,9 +395,79 @@ function ensureSection(
   return existing;
 }
 
+interface PersonaExclusions {
+  experienceIds: Set<string>;
+  projectIds: Set<string>;
+  achievementIds: Set<string>;
+  skillIds: Set<string>;
+  educationIds: Set<string>;
+  certificationIds: Set<string>;
+  languageIds: Set<string>;
+}
+
+function emptyPersonaExclusions(): PersonaExclusions {
+  return {
+    experienceIds: new Set(),
+    projectIds: new Set(),
+    achievementIds: new Set(),
+    skillIds: new Set(),
+    educationIds: new Set(),
+    certificationIds: new Set(),
+    languageIds: new Set(),
+  };
+}
+
+function loadPersonaExclusions(
+  db: AppDatabase,
+  personaId: string | null | undefined
+): PersonaExclusions {
+  if (!personaId) return emptyPersonaExclusions();
+  const rows = db
+    .select()
+    .from(careerPersonaItems)
+    .where(eq(careerPersonaItems.personaId, personaId))
+    .all();
+  const exclusions = emptyPersonaExclusions();
+  for (const row of rows) {
+    if (row.included) continue;
+    switch (row.itemType) {
+      case "experience":
+        exclusions.experienceIds.add(row.itemId);
+        break;
+      case "project":
+        exclusions.projectIds.add(row.itemId);
+        break;
+      case "achievement":
+        exclusions.achievementIds.add(row.itemId);
+        break;
+      case "skill":
+        exclusions.skillIds.add(row.itemId);
+        break;
+      case "education":
+        exclusions.educationIds.add(row.itemId);
+        break;
+      case "certification":
+        exclusions.certificationIds.add(row.itemId);
+        break;
+      case "language":
+        exclusions.languageIds.add(row.itemId);
+        break;
+      default:
+        break;
+    }
+  }
+  return exclusions;
+}
+
+interface AppliedEvidenceItem {
+  key: string;
+  text: string;
+}
+
 interface CandidateEvidenceResult {
   doc: StructuredResumeDocument;
   appliedKeys: string[];
+  appliedItems: AppliedEvidenceItem[];
 }
 
 /**
@@ -405,6 +486,7 @@ function applyGroundedEvidencePass(params: {
   db: AppDatabase;
   scope?: CanonicalAiUpdateScope;
   targetEntryId?: string;
+  personaExclusions?: PersonaExclusions;
 }): CandidateEvidenceResult {
   const {
     baseDoc,
@@ -418,11 +500,13 @@ function applyGroundedEvidencePass(params: {
     db,
     scope = "full_resume",
     targetEntryId,
+    personaExclusions = emptyPersonaExclusions(),
   } = params;
 
   const doc = cloneDoc(baseDoc);
   const sig = collectExistingDocSignatures(doc);
   const appliedKeys: string[] = [];
+  const appliedItems: AppliedEvidenceItem[] = [];
 
   const allowSkills = scope === "full_resume" || scope === "skills";
   const allowExp = scope === "full_resume" || scope === "experience_entry";
@@ -435,6 +519,7 @@ function applyGroundedEvidencePass(params: {
       .filter(
         (sk) =>
           sk.verificationStatus === "verified" &&
+          !personaExclusions.skillIds.has(sk.id) &&
           !sig.skillFactIds.has(sk.id) &&
           !triedKeys.has(`skill:${sk.id}`) &&
           Boolean(catalog.byKey[makeFactCatalogKey("skill", sk.id)])
@@ -478,6 +563,10 @@ function applyGroundedEvidencePass(params: {
         const key = `skill:${sk.id}`;
         triedKeys.add(key);
         appliedKeys.push(key);
+        appliedItems.push({
+          key,
+          text: [sk.canonicalName, sk.normalizedKey, ...sk.aliases].join(" "),
+        });
       }
     }
   }
@@ -495,6 +584,24 @@ function applyGroundedEvidencePass(params: {
       .filter((v) => {
         if (v.parentType === "experience" && !allowExp) return false;
         if (v.parentType === "project" && !allowProj) return false;
+        if (
+          v.parentType === "experience" &&
+          personaExclusions.experienceIds.has(v.parentId)
+        ) {
+          return false;
+        }
+        if (
+          v.parentType === "project" &&
+          personaExclusions.projectIds.has(v.parentId)
+        ) {
+          return false;
+        }
+        if (
+          v.parentType === "achievement" &&
+          personaExclusions.achievementIds.has(v.parentId)
+        ) {
+          return false;
+        }
         if (targetEntryId) {
           const expectedEntryId =
             v.parentType === "experience"
@@ -607,6 +714,11 @@ function applyGroundedEvidencePass(params: {
         targetEntry.bullets.push(candidateBullet);
         sig.bulletTexts.add(v.text.trim().toLowerCase());
         appliedKeys.push(key);
+        const focusTags = safeJsonParse<string[]>(v.focusTagsJson, []);
+        appliedItems.push({
+          key,
+          text: `${v.variantLabel} ${v.text} ${focusTags.join(" ")}`,
+        });
       }
     }
   }
@@ -625,6 +737,7 @@ function applyGroundedEvidencePass(params: {
 
     for (const exp of careerProfile.experiences) {
       if (exp.verificationStatus !== "verified") continue;
+      if (personaExclusions.experienceIds.has(exp.id)) continue;
       if (
         targetEntryId &&
         targetEntryId !== `entry-exp-${exp.id}` &&
@@ -661,7 +774,8 @@ function applyGroundedEvidencePass(params: {
       for (const ach of careerProfile.achievements) {
         if (
           ach.verificationStatus !== "verified" ||
-          ach.experienceId !== exp.id
+          ach.experienceId !== exp.id ||
+          personaExclusions.achievementIds.has(ach.id)
         ) {
           continue;
         }
@@ -728,6 +842,10 @@ function applyGroundedEvidencePass(params: {
       sig.bulletTexts.add(item.text.trim().toLowerCase());
       triedKeys.add(item.lineKey);
       appliedKeys.push(item.lineKey);
+      appliedItems.push({
+        key: item.lineKey,
+        text: `${exp.title} ${item.text}`,
+      });
     }
   }
 
@@ -743,6 +861,7 @@ function applyGroundedEvidencePass(params: {
 
     for (const proj of careerProfile.projects) {
       if (proj.verificationStatus !== "verified") continue;
+      if (personaExclusions.projectIds.has(proj.id)) continue;
       if (
         targetEntryId &&
         targetEntryId !== `entry-proj-${proj.id}` &&
@@ -787,7 +906,8 @@ function applyGroundedEvidencePass(params: {
       for (const ach of careerProfile.achievements) {
         if (
           ach.verificationStatus !== "verified" ||
-          ach.projectId !== proj.id
+          ach.projectId !== proj.id ||
+          personaExclusions.achievementIds.has(ach.id)
         ) {
           continue;
         }
@@ -854,6 +974,10 @@ function applyGroundedEvidencePass(params: {
         sig.bulletTexts.add(item.text.trim().toLowerCase());
         triedKeys.add(item.lineKey);
         appliedKeys.push(item.lineKey);
+        appliedItems.push({
+          key: item.lineKey,
+          text: `${proj.name} ${item.text}`,
+        });
       }
     }
   }
@@ -867,6 +991,7 @@ function applyGroundedEvidencePass(params: {
       const verifiedEdu = careerProfile.education.filter(
         (ed) =>
           ed.verificationStatus === "verified" &&
+          !personaExclusions.educationIds.has(ed.id) &&
           !triedKeys.has(`edu:${ed.id}`)
       );
       if (verifiedEdu.length > 0) {
@@ -892,9 +1017,7 @@ function applyGroundedEvidencePass(params: {
           }
           eduSection.entries.push({
             id: entryId,
-            heading: [ed.qualification, ed.fieldOfStudy]
-              .filter(Boolean)
-              .join(" in "),
+            heading: buildDegreeHeading(ed.qualification, ed.fieldOfStudy),
             subheading: ed.institution,
             location: null,
             dateRange: formatDateRange(ed.startDate, ed.endDate, false),
@@ -903,6 +1026,12 @@ function applyGroundedEvidencePass(params: {
           });
           triedKeys.add(`edu:${ed.id}`);
           appliedKeys.push(`edu:${ed.id}`);
+          appliedItems.push({
+            key: `edu:${ed.id}`,
+            text: [ed.qualification, ed.fieldOfStudy, ed.institution, ed.details]
+              .filter(Boolean)
+              .join(" "),
+          });
         }
       }
     }
@@ -910,6 +1039,7 @@ function applyGroundedEvidencePass(params: {
     const standaloneAchs = careerProfile.achievements.filter(
       (ach) =>
         ach.verificationStatus === "verified" &&
+        !personaExclusions.achievementIds.has(ach.id) &&
         !ach.experienceId &&
         !ach.projectId &&
         !triedKeys.has(`ach:${ach.id}`) &&
@@ -958,6 +1088,10 @@ function applyGroundedEvidencePass(params: {
         });
         triedKeys.add(`ach:${ach.id}`);
         appliedKeys.push(`ach:${ach.id}`);
+        appliedItems.push({
+          key: `ach:${ach.id}`,
+          text: ach.text,
+        });
       }
     }
   }
@@ -970,7 +1104,11 @@ function applyGroundedEvidencePass(params: {
 
     if (!locked) {
       const targetSkills = careerProfile.skills
-        .filter((sk) => sk.verificationStatus === "verified")
+        .filter(
+          (sk) =>
+            sk.verificationStatus === "verified" &&
+            !personaExclusions.skillIds.has(sk.id)
+        )
         .map((sk) => ({
           sk,
           score: scoreCorpusAgainstTargets(
@@ -1037,6 +1175,10 @@ function applyGroundedEvidencePass(params: {
           }
           triedKeys.add("summary:enrich");
           appliedKeys.push("summary:enrich");
+          appliedItems.push({
+            key: "summary:enrich",
+            text: nextSummaryText,
+          });
         }
       }
     }
@@ -1044,7 +1186,7 @@ function applyGroundedEvidencePass(params: {
 
   // Normalize sortOrders cleanly
   doc.sections = doc.sections.map((sec, idx) => ({ ...sec, sortOrder: idx }));
-  return { doc, appliedKeys };
+  return { doc, appliedKeys, appliedItems };
 }
 
 function mergeAiUpdateIntoDoc(params: {
@@ -1351,6 +1493,7 @@ export async function refineResumeToAtsThreshold(
 
   const careerProfile = getFullCareerProfile(db);
   const catalog = buildVerifiedFactCatalog(careerProfile);
+  const personaExclusions = loadPersonaExclusions(db, draft.personaId);
   const existingEvalRows = listAtsEvaluationsForDraft(draft.id, db);
   const recordedEvaluations: AtsEvaluationRecord[] = [];
   const rejectedPasses: RejectedRefinementPass[] = [];
@@ -1364,8 +1507,16 @@ export async function refineResumeToAtsThreshold(
     existingEvalRows.length > 0
       ? existingEvalRows[existingEvalRows.length - 1]
       : null;
+  const draftChangedSinceLastEval = Boolean(
+    lastExistingEval &&
+      Number.isFinite(Date.parse(draft.updatedAt)) &&
+      Number.isFinite(Date.parse(lastExistingEval.createdAt)) &&
+      Date.parse(draft.updatedAt) > Date.parse(lastExistingEval.createdAt)
+  );
   const shouldPersistBaseline =
-    !lastExistingEval || lastExistingEval.thresholdTarget !== targetThreshold;
+    !lastExistingEval ||
+    lastExistingEval.thresholdTarget !== targetThreshold ||
+    draftChangedSinceLastEval;
   const baselinePassNumber = !lastExistingEval
     ? 0
     : shouldPersistBaseline
@@ -1446,6 +1597,7 @@ export async function refineResumeToAtsThreshold(
       instructionTerms,
       triedKeys,
       db,
+      personaExclusions,
     });
 
     let candidateDoc = deterministicPass.doc;
@@ -1555,6 +1707,41 @@ export async function refineResumeToAtsThreshold(
     // Accept monotonic improvement and persist draft + evaluation
     bestDoc = candidateDoc;
     evidenceUsed.push(...passEvidence);
+    const resolvedKeywords = Array.from(
+      new Set([
+        ...bestEval.stage2LexicalBm25.missingRequired,
+        ...bestEval.stage2LexicalBm25.missingPreferred,
+      ])
+    ).filter(
+      (keyword) =>
+        !candidateEval.stage2LexicalBm25.missingRequired.includes(keyword) &&
+        !candidateEval.stage2LexicalBm25.missingPreferred.includes(keyword)
+    );
+    const resolvedKeywordsByFact: Record<string, string[]> = {};
+    for (const item of deterministicPass.appliedItems) {
+      const matched = resolvedKeywords.filter((keyword) => {
+        const normalized = normalizeSkillTerm(keyword);
+        const aliases = normalized
+          ? expandSkillAliases(normalized, [keyword])
+          : [keyword.toLowerCase()];
+        return (
+          item.text.toLowerCase().includes(keyword.toLowerCase()) ||
+          textContainsSkillAlias(item.text, aliases)
+        );
+      });
+      if (matched.length > 0) {
+        resolvedKeywordsByFact[item.key] = matched;
+      }
+    }
+    const assignedKeywords = new Set(
+      Object.values(resolvedKeywordsByFact).flat()
+    );
+    const unassignedResolved = resolvedKeywords.filter(
+      (keyword) => !assignedKeywords.has(keyword)
+    );
+    if (unassignedResolved.length > 0) {
+      resolvedKeywordsByFact.ai_refinement = unassignedResolved;
+    }
     const nowIso = now().toISOString();
     persistDraftDocumentAndClaims(db, draft.id, bestDoc, catalog, nowIso);
 
@@ -1568,6 +1755,7 @@ export async function refineResumeToAtsThreshold(
       includePdfCheck,
       targetThresholdOverride: targetThreshold,
       evidenceUsed,
+      resolvedKeywordsByFact,
       db,
       now,
     });
@@ -1751,6 +1939,7 @@ export async function proposeAiResumeUpdate(
   const settings = getSettings(db);
   const careerProfile = getFullCareerProfile(db);
   const catalog = buildVerifiedFactCatalog(careerProfile);
+  const personaExclusions = loadPersonaExclusions(db, draft.personaId);
 
   const currentEval = await evaluateResumeDraftAts({
     doc: currentDoc,
@@ -1843,6 +2032,7 @@ export async function proposeAiResumeUpdate(
         db,
         scope: canonicalScope,
         targetEntryId: input.targetEntryId,
+        personaExclusions,
       }).doc;
     }
   } else {
@@ -1861,6 +2051,7 @@ export async function proposeAiResumeUpdate(
       db,
       scope: canonicalScope,
       targetEntryId: input.targetEntryId,
+      personaExclusions,
     }).doc;
   }
 
@@ -1898,6 +2089,34 @@ export async function proposeAiResumeUpdate(
       existingEvals.length > 0
         ? existingEvals[existingEvals.length - 1].passNumber + 1
         : 1;
+    const resolvedKeywords = Array.from(
+      new Set([
+        ...currentEval.stage2LexicalBm25.missingRequired,
+        ...currentEval.stage2LexicalBm25.missingPreferred,
+      ])
+    ).filter(
+      (keyword) =>
+        !projectedEvaluation.stage2LexicalBm25.missingRequired.includes(keyword) &&
+        !projectedEvaluation.stage2LexicalBm25.missingPreferred.includes(keyword)
+    );
+    const resolvedKeywordsByFact: Record<string, string[]> = {};
+    for (const diff of diffItems) {
+      const matched = resolvedKeywords.filter((keyword) =>
+        diff.newText.toLowerCase().includes(keyword.toLowerCase())
+      );
+      if (matched.length > 0) {
+        resolvedKeywordsByFact[diff.claimId] = matched;
+      }
+    }
+    const assignedKeywords = new Set(
+      Object.values(resolvedKeywordsByFact).flat()
+    );
+    const remaining = resolvedKeywords.filter(
+      (keyword) => !assignedKeywords.has(keyword)
+    );
+    if (remaining.length > 0) {
+      resolvedKeywordsByFact.proposal = remaining;
+    }
     await evaluateResumeDraftAts({
       draftId: draft.id,
       doc: candidateDoc,
@@ -1907,6 +2126,7 @@ export async function proposeAiResumeUpdate(
       passNumber: nextPass,
       includePdfCheck: false,
       evidenceUsed: diffItems.map((d) => d.claimId),
+      resolvedKeywordsByFact,
       db,
       now,
     });

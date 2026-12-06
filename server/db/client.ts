@@ -667,6 +667,7 @@ CREATE TABLE IF NOT EXISTS ats_evaluations (
   parse_warnings_json TEXT NOT NULL DEFAULT '[]',
   mismatch_diagnosis_json TEXT,
   evidence_used_json TEXT NOT NULL DEFAULT '[]',
+  resolved_keywords_json TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL
 );
 
@@ -997,6 +998,11 @@ const V2_ADDITIVE_COLUMN_MIGRATIONS: ReadonlyArray<{
     table: "resume_drafts",
     column: "ats_evaluation_id",
     definition: "TEXT",
+  },
+  {
+    table: "ats_evaluations",
+    column: "resolved_keywords_json",
+    definition: "TEXT NOT NULL DEFAULT '{}'",
   },
 ];
 

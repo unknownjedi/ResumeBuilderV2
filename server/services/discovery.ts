@@ -41,7 +41,6 @@ import { enqueueTask, type BackgroundTask } from "../queue/task-queue";
 import { redactPaths, redactString } from "../security/redaction";
 import { safeFetchPublicUrl, type DnsLookupFn } from "../security/ssrf";
 import {
-  ensureManualSourceSync,
   ingestSourceBatch,
   normalizeCompanyName,
   type NormalizedJobInput,
@@ -58,6 +57,7 @@ import {
 } from "./seniority";
 import { getSettings } from "./settings";
 import {
+  isNonOriginalCareerPortalUrl,
   resolveCompanyCareerPortal,
   upsertDiscoveredCompanySource,
   type SerializedSource,
@@ -204,6 +204,73 @@ const BROAD_REMOTE_PATTERNS = [
   /\bremote\b/i,
 ];
 
+const PREFERRED_US_PATTERNS = [
+  /\bunited states\b/i,
+  /\busa\b/i,
+  /\bu\.s\.\b/i,
+  /\bsan francisco\b/i,
+  /\bcalifornia\b/i,
+  /\bnew york\b/i,
+  /\bseattle\b/i,
+  /\baustin\b/i,
+  /\bboston\b/i,
+  /\bchicago\b/i,
+  /\blos angeles\b/i,
+  /\bdenver\b/i,
+  /\batlanta\b/i,
+  /\bmiami\b/i,
+  /\bdallas\b/i,
+  /\bhouston\b/i,
+  /\bphoenix\b/i,
+  /\bsan diego\b/i,
+  /\bsan jose\b/i,
+  /\bwashington\b/i,
+  /\bny\b/i,
+  /\bca\b/i,
+  /\bwa\b/i,
+  /\btx\b/i,
+  /\bma\b/i,
+  /\bil\b/i,
+  /\bco\b/i,
+  /\bga\b/i,
+  /\bfl\b/i,
+];
+
+const PREFERRED_INDIA_PATTERNS = [
+  /\bindia\b/i,
+  /\bbengaluru\b/i,
+  /\bbangalore\b/i,
+  /\bhyderabad\b/i,
+  /\bpune\b/i,
+  /\bmumbai\b/i,
+  /\bchennai\b/i,
+  /\bdelhi\b/i,
+  /\bnoida\b/i,
+  /\bgurugram\b/i,
+  /\bgurgaon\b/i,
+];
+
+const PREFERRED_UK_PATTERNS = [
+  /\bunited kingdom\b/i,
+  /\buk\b/i,
+  /\blondon\b/i,
+  /\bengland\b/i,
+];
+
+const PREFERRED_GERMANY_PATTERNS = [
+  /\bgermany\b/i,
+  /\bberlin\b/i,
+  /\bmunich\b/i,
+  /\bfrankfurt\b/i,
+];
+
+const PREFERRED_CANADA_PATTERNS = [
+  /\bcanada\b/i,
+  /\btoronto\b/i,
+  /\bvancouver\b/i,
+  /\bmontreal\b/i,
+];
+
 const FOREIGN_ONLY_RESTRICTIONS = [
   /\bus\s+only\b/i,
   /\busa\s+only\b/i,
@@ -236,6 +303,85 @@ const DEFAULT_ENGINEERING_KEYWORDS = [
   "infrastructure",
   "cloud",
 ];
+
+const ENGINEERING_ROLE_SIGNAL_RE =
+  /\b(engineer|engineering|developer|programmer|architect|sde|swe|devops|sre|site reliability|member of technical staff|technical staff)\b/i;
+
+const NON_ENGINEERING_TITLE_RE =
+  /\b(sales|sale|account executive|account manager|business development|business manager|new business|marketing|marketer|growth|customer success|customer support|customer service|technical support|service desk|help desk|desktop support|tier\s+(?:i|ii|iii|1|2|3)|recruiter|talent acquisition|talent partner|finance|accounting|legal|compliance|human resources|people operations|office manager|office assistant|executive assistant|product manager|program manager|project manager|program management|project management|scrum master|designer|ux|ui designer|content|copywriter|editor|social media|community manager|physician|medical|clinical|nurse|assistant|consultant|sap|business central|erp|data entry|call center|unsolicited|initiativbewerbung|civil|structural|forensic|mechanical|electrical|chemical|industrial|transmission|substation|geotechnical|environmental|construction|manufacturing|process engineer)\b/i;
+
+const NON_TARGET_ENGINEERING_TITLE_RE =
+  /\b(test engineer|qa engineer|quality assurance|automation qa|solutions engineer|sales engineer|developer relations|developer advocate|support engineer|technical writer|engineering manager|engineering director|vp engineering|head of engineering)\b/i;
+
+const GENERIC_ROLE_TOKENS = new Set([
+  "senior",
+  "sr",
+  "staff",
+  "principal",
+  "lead",
+  "junior",
+  "jr",
+  "mid",
+  "entry",
+  "level",
+  "engineer",
+  "engineering",
+  "developer",
+  "software",
+  "sde",
+  "swe",
+  "ii",
+  "iii",
+  "iv",
+  "i",
+  "the",
+  "and",
+  "for",
+  "with",
+  "role",
+  "roles",
+  "position",
+  "remote",
+]);
+
+const AI_ROLE_TOKEN_ALIASES = [
+  "ai",
+  "ml",
+  "machine",
+  "learning",
+  "llm",
+  "genai",
+  "deep",
+];
+
+export function deriveRoleCoreTokens(titles: readonly string[]): string[] {
+  const tokens = new Set<string>();
+  for (const rawTitle of titles) {
+    const title = rawTitle.toLowerCase();
+    if (
+      /\bai\b|\bml\b|machine learning|\bllm\b|genai|deep learning/.test(title)
+    ) {
+      for (const alias of AI_ROLE_TOKEN_ALIASES) tokens.add(alias);
+    }
+    const matches =
+      title.match(/[a-z0-9]+(?:[+#./-][a-z0-9]+)*/g) ?? [];
+    for (const token of matches) {
+      if (token.length < 2) continue;
+      if (GENERIC_ROLE_TOKENS.has(token)) continue;
+      tokens.add(token);
+      if (token === "full-stack" || token === "fullstack") {
+        tokens.add("full-stack");
+        tokens.add("fullstack");
+        tokens.add("full stack");
+      }
+    }
+  }
+  return Array.from(tokens);
+}
+
+function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 function resolveDbPair(
   dbArg?: AppDatabase,
@@ -281,6 +427,77 @@ function parseJsonObject(raw: string | null | undefined): Record<string, unknown
   } catch {
     return {};
   }
+}
+
+const DISCOVERY_FEED_LABELS: Record<
+  "remotive" | "arbeitnow" | "remoteok",
+  string
+> = {
+  remotive: "Remotive",
+  arbeitnow: "Arbeitnow",
+  remoteok: "RemoteOK",
+};
+
+/**
+ * Returns a stable, non-scannable provenance source for jobs ingested directly
+ * from an aggregator feed. These jobs are not "manual imports"; the feed source
+ * keeps provenance honest while staying disabled for scheduler scans.
+ */
+function ensureDiscoveryFeedSource(
+  db: AppDatabase,
+  provider: "remotive" | "arbeitnow" | "remoteok",
+  nowIso: string
+): SourceRecordForIngestion {
+  const id = `discovery-feed-${provider}`;
+  const existing = db
+    .select()
+    .from(jobSources)
+    .where(eq(jobSources.id, id))
+    .get();
+  if (existing) {
+    return {
+      id: existing.id,
+      sourceType: existing.sourceType,
+      displayName: existing.displayName,
+      companyId: existing.companyId,
+      refreshIntervalMinutes: existing.refreshIntervalMinutes,
+      lastSuccessfulFullScanAt: existing.lastSuccessfulFullScanAt,
+    };
+  }
+
+  const displayName = `Discovery Feed (${DISCOVERY_FEED_LABELS[provider]})`;
+  db.insert(jobSources)
+    .values({
+      id,
+      sourceType: "manual",
+      displayName,
+      companyId: null,
+      sourceIdentifier: id,
+      baseUrl: null,
+      configJson: JSON.stringify({
+        archived: false,
+        feedOnly: true,
+        feedProvider: provider,
+      }),
+      enabled: false,
+      refreshIntervalMinutes: 43_200,
+      healthState: "paused",
+      consecutiveFailures: 0,
+      origin: "manual",
+      approvalStatus: "approved",
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    })
+    .run();
+
+  return {
+    id,
+    sourceType: "manual",
+    displayName,
+    companyId: null,
+    refreshIntervalMinutes: 43_200,
+    lastSuccessfulFullScanAt: null,
+  };
 }
 
 function serializeDiscoveryScanRow(
@@ -388,18 +605,38 @@ function resolveProfileAndPersonaContext(
   let experienceMinYears: number | null = null;
   let experienceMaxYears: number | null = null;
   let experienceHardFilter = false;
+  const targetTitles: string[] = [];
+  const excludedLocations: string[] = [];
+  const excludedCompanies: string[] = [];
+  const excludedIndustries: string[] = [];
+  const excludedKeywords: string[] = [];
 
   if (profile) {
     for (const t of parseJsonArray<string>(profile.targetTitlesJson)) {
       const clean = typeof t === "string" ? t.trim().toLowerCase() : "";
-      if (clean) keywordSet.add(clean);
+      if (clean) {
+        keywordSet.add(clean);
+        targetTitles.push(clean);
+      }
     }
 
     const hardFilters = parseJsonObject(profile.hardFiltersJson);
+    const readStringArray = (value: unknown): string[] =>
+      Array.isArray(value)
+        ? value
+            .map((v) => (typeof v === "string" ? v.trim().toLowerCase() : ""))
+            .filter(Boolean)
+        : [];
+    excludedLocations.push(...readStringArray(hardFilters.excludedLocations));
+    excludedCompanies.push(...readStringArray(hardFilters.excludedCompanies));
+    excludedIndustries.push(...readStringArray(hardFilters.excludedIndustries));
+    excludedKeywords.push(...readStringArray(hardFilters.excludedKeywords));
     if (Array.isArray(hardFilters.titleAliases)) {
       for (const alias of hardFilters.titleAliases) {
         if (typeof alias === "string" && alias.trim()) {
-          keywordSet.add(alias.trim().toLowerCase());
+          const clean = alias.trim().toLowerCase();
+          keywordSet.add(clean);
+          targetTitles.push(clean);
         }
       }
     }
@@ -443,10 +680,14 @@ function resolveProfileAndPersonaContext(
 
   if (persona) {
     if (persona.targetRoleFocus?.trim()) {
-      keywordSet.add(persona.targetRoleFocus.trim().toLowerCase());
+      const clean = persona.targetRoleFocus.trim().toLowerCase();
+      keywordSet.add(clean);
+      targetTitles.push(clean);
     }
     if (persona.customHeadline?.trim()) {
-      keywordSet.add(persona.customHeadline.trim().toLowerCase());
+      const clean = persona.customHeadline.trim().toLowerCase();
+      keywordSet.add(clean);
+      targetTitles.push(clean);
     }
     const personaItems = db
       .select({
@@ -476,8 +717,14 @@ function resolveProfileAndPersonaContext(
     profile,
     persona,
     keywords: Array.from(keywordSet),
+    targetTitles,
+    roleCoreTokens: deriveRoleCoreTokens(targetTitles),
     profileLocations,
     profileWorkplaceTypes,
+    excludedLocations,
+    excludedCompanies,
+    excludedIndustries,
+    excludedKeywords,
     seniorityConfig: {
       allowedSeniorities,
       seniorityHardFilter,
@@ -560,7 +807,180 @@ export function matchesRegionAndWorkplaceFilter(
 }
 
 /**
- * Checks whether a candidate job title, tags, or description match role/skill keywords.
+ * Evaluates preferred/excluded locations and workplace types for discovery.
+ * Unlike the legacy region string, this understands a real list of preferred
+ * locations and respects excluded locations from the search profile.
+ */
+export function matchesDiscoveryLocation(
+  candidate: {
+    locationText: string | null;
+    countryCode: string | null;
+    workplaceType: WorkplaceType;
+  },
+  preferences: {
+    locations: readonly string[];
+    excludedLocations?: readonly string[];
+    regionFilter?: string | null;
+  },
+  allowedWorkplaceTypes: readonly WorkplaceType[]
+): boolean {
+  if (
+    candidate.workplaceType !== "unspecified" &&
+    allowedWorkplaceTypes.length > 0 &&
+    !allowedWorkplaceTypes.includes(candidate.workplaceType)
+  ) {
+    return false;
+  }
+
+  const locLower = (candidate.locationText ?? "").toLowerCase();
+  const country = (candidate.countryCode ?? "").trim().toUpperCase();
+  const remoteCandidate =
+    candidate.workplaceType === "remote" || /\bremote\b/.test(locLower);
+
+  const tokenMatches = (token: string): boolean => {
+    const clean = token.trim().toLowerCase();
+    if (!clean) return false;
+    if (clean === "remote") return remoteCandidate;
+    if (clean === "worldwide" || clean === "anywhere" || clean === "global") {
+      return /\b(worldwide|anywhere|global)\b/.test(locLower);
+    }
+    if (
+      clean === "united states" ||
+      clean === "usa" ||
+      clean === "us" ||
+      clean === "u.s."
+    ) {
+      return country === "US" || /\b(usa|u\.s\.|united states)\b/.test(locLower);
+    }
+    if (clean === "uk" || clean === "united kingdom") {
+      return (
+        country === "GB" ||
+        /\b(uk|u\.k\.|united kingdom|england|london)\b/.test(locLower)
+      );
+    }
+    if (clean === "canada") {
+      return country === "CA" || /\bcanada\b/.test(locLower);
+    }
+    if (clean === "india") {
+      return (
+        country === "IN" ||
+        INDIA_LOCATION_PATTERNS.some((re) => re.test(locLower))
+      );
+    }
+    if (clean === "europe" || clean === "eu") {
+      return (
+        /\b(europe|european union|emea)\b/.test(locLower) ||
+        [
+          "DE",
+          "FR",
+          "NL",
+          "ES",
+          "IT",
+          "IE",
+          "PT",
+          "PL",
+          "SE",
+          "CH",
+          "AT",
+          "BE",
+          "DK",
+          "FI",
+          "NO",
+        ].includes(country)
+      );
+    }
+    return locLower.includes(clean) || country.toLowerCase() === clean;
+  };
+
+  for (const excluded of preferences.excludedLocations ?? []) {
+    if (tokenMatches(excluded)) return false;
+  }
+
+  const preferred = (preferences.locations ?? [])
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const preferredImpliesCountry = (countryCode: string): boolean => {
+    const patterns =
+      countryCode === "US"
+        ? PREFERRED_US_PATTERNS
+        : countryCode === "IN"
+          ? PREFERRED_INDIA_PATTERNS
+          : countryCode === "GB"
+            ? PREFERRED_UK_PATTERNS
+            : countryCode === "DE"
+              ? PREFERRED_GERMANY_PATTERNS
+              : countryCode === "CA"
+                ? PREFERRED_CANADA_PATTERNS
+                : [];
+    if (patterns.length === 0) return false;
+    return preferred.some((p) => patterns.some((re) => re.test(p)));
+  };
+
+  if (preferred.length === 0) {
+    const region = (preferences.regionFilter ?? "").trim();
+    if (!region) return true;
+    const parsed = region
+      .split(/\s*\+\s*|\s*,\s*/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+    if (parsed.length === 0) return true;
+    if (remoteCandidate && parsed.some((p) => /remote|anywhere/i.test(p))) {
+      return true;
+    }
+    return parsed.some(tokenMatches);
+  }
+
+  const restrictedForeign = FOREIGN_ONLY_RESTRICTIONS.some((re) =>
+    re.test(locLower)
+  );
+  if (remoteCandidate && restrictedForeign) {
+    const inferredCountry =
+      country ||
+      (/\b(usa|u\.s\.|united states|us only)\b/i.test(locLower) ? "US" : "");
+    const countryMatched = preferredImpliesCountry(inferredCountry);
+    const specificPreferences = preferred.filter(
+      (p) => !/remote|anywhere|worldwide|global/i.test(p)
+    );
+    if (
+      !countryMatched &&
+      specificPreferences.length > 0 &&
+      !specificPreferences.some(tokenMatches) &&
+      !/\b(worldwide|anywhere|global)\b/.test(locLower)
+    ) {
+      return false;
+    }
+  }
+
+  if (preferred.some((p) => tokenMatches(p))) return true;
+
+  const wantsRemote = preferred.some((p) =>
+    /remote|anywhere|worldwide/i.test(p)
+  );
+  if (remoteCandidate && wantsRemote) {
+    // "Remote" in the profile is a broad remote preference. Only reject clearly
+    // excluded regions; the profile can add a specific country to narrow it.
+    return true;
+  }
+
+  // If a remote candidate is restricted to a preferred region, accept broad
+  // remote/worldwide listings.
+  if (
+    remoteCandidate &&
+    /\b(worldwide|anywhere|global)\b/.test(locLower) &&
+    preferred.length > 0
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Checks whether a candidate job is a relevant engineering role for the active
+ * persona/search profile. Title/tag relevance only: aggregator descriptions are
+ * noisy and often contain every technology keyword, so they must not be used to
+ * decide whether a Sales/Account Executive posting is an engineering role.
  */
 export function matchesRoleKeywords(
   candidate: {
@@ -568,37 +988,71 @@ export function matchesRoleKeywords(
     descriptionText: string;
     tags: string[];
   },
-  keywords: readonly string[]
+  options: {
+    keywords: readonly string[];
+    targetTitles?: readonly string[];
+    roleCoreTokens?: readonly string[];
+    excludedKeywords?: readonly string[];
+  }
 ): boolean {
-  const titleLower = candidate.title.toLowerCase();
+  const titleLower = candidate.title.toLowerCase().trim();
   const tagsLower = candidate.tags.map((t) => t.toLowerCase());
-  const haystack = `${titleLower}\n${tagsLower.join(" ")}\n${candidate.descriptionText.slice(0, 1200).toLowerCase()}`;
-
-  if (keywords.length === 0) {
-    return DEFAULT_ENGINEERING_KEYWORDS.some((kw) => titleLower.includes(kw));
-  }
-
-  for (const kw of keywords) {
-    if (haystack.includes(kw)) {
-      return true;
-    }
-    const tokens = kw
-      .split(/[\s,/()-]+/)
-      .map((t) => t.trim())
-      .filter((t) => t.length >= 3 && t !== "engineer" && t !== "developer");
-    if (tokens.length > 0 && tokens.some((tok) => titleLower.includes(tok))) {
-      return true;
-    }
-  }
-
-  return DEFAULT_ENGINEERING_KEYWORDS.some(
-    (kw) =>
-      titleLower.includes(kw) &&
-      (titleLower.includes("software") ||
-        titleLower.includes("backend") ||
-        titleLower.includes("full") ||
-        titleLower.includes("sde"))
+  const titleAndTags = `${titleLower}\n${tagsLower.join(" ")}`;
+  const targetTitles = (options.targetTitles ?? []).map((t) =>
+    t.toLowerCase().trim()
   );
+  const targetText = targetTitles.join(" ");
+
+  if (!titleLower) return false;
+  if (NON_ENGINEERING_TITLE_RE.test(titleLower)) return false;
+  if (
+    NON_TARGET_ENGINEERING_TITLE_RE.test(titleLower) &&
+    !NON_TARGET_ENGINEERING_TITLE_RE.test(targetText)
+  ) {
+    return false;
+  }
+
+  const engineeringSignal = ENGINEERING_ROLE_SIGNAL_RE.test(titleLower);
+  if (!engineeringSignal) return false;
+
+  const excludedKeywords = options.excludedKeywords ?? [];
+  if (
+    excludedKeywords.some(
+      (kw) => kw.length >= 3 && titleAndTags.includes(kw.toLowerCase())
+    )
+  ) {
+    return false;
+  }
+
+  for (const title of targetTitles) {
+    if (title.length >= 3 && titleLower.includes(title)) return true;
+  }
+
+  const coreTokens = options.roleCoreTokens ?? [];
+  if (coreTokens.length > 0) {
+    if (
+      coreTokens.some((token) => {
+        const re = new RegExp(
+          `(?<![a-z0-9])${escapeRegExpLiteral(token)}(?![a-z0-9])`
+        );
+        return re.test(titleAndTags);
+      })
+    ) {
+      return true;
+    }
+    // A generic target title (e.g. "Senior Software Engineer") makes the
+    // search broad. A profile that only has specialised targets (e.g. "AI
+    // Engineer") stays narrow unless another generic target is present.
+    const hasBroadTarget = targetTitles.some(
+      (title) =>
+        ENGINEERING_ROLE_SIGNAL_RE.test(title) &&
+        deriveRoleCoreTokens([title]).length === 0
+    );
+    return hasBroadTarget;
+  }
+
+  // No explicit target titles: keep the historical engineering fallback.
+  return DEFAULT_ENGINEERING_KEYWORDS.some((kw) => titleLower.includes(kw));
 }
 
 function parseRemotiveJobs(raw: unknown): AggregatorCandidateJob[] {
@@ -966,13 +1420,24 @@ export async function runActiveJobDiscoveryScan(
         }
       : settings;
 
-  const regionFilter = options.regionFilter ?? settings.discovery.defaultRegion;
+  const regionFilter =
+    options.regionFilter ??
+    (context.profileLocations.length > 0
+      ? context.profileLocations.join(" + ")
+      : settings.discovery.defaultRegion);
   const allowedWorkplaceTypes =
     options.workplaceTypes && options.workplaceTypes.length > 0
       ? options.workplaceTypes
       : context.profileWorkplaceTypes.length > 0
         ? context.profileWorkplaceTypes
         : settings.discovery.defaultWorkplaceTypes;
+  const effectivePreferredLocations =
+    context.profileLocations.length > 0
+      ? context.profileLocations
+      : regionFilter
+          .split(/\s*\+\s*|\s*,\s*/)
+          .map((t) => t.trim())
+          .filter(Boolean);
 
   const scanId = options.scanId ?? crypto.randomUUID();
   const existingScan = db
@@ -1012,6 +1477,28 @@ export async function runActiveJobDiscoveryScan(
         createdAt: startedAt,
       })
       .run();
+  }
+
+  // Self-heal legacy auto-promoted sources that point directly at aggregator
+  // job-detail pages. These were created by older discovery builds and must
+  // never be scanned on a daily cadence.
+  const legacyAutoSources = db
+    .select()
+    .from(jobSources)
+    .where(eq(jobSources.origin, "discovery_scan"))
+    .all();
+  for (const source of legacyAutoSources) {
+    if (source.baseUrl && isNonOriginalCareerPortalUrl(source.baseUrl)) {
+      db.update(jobSources)
+        .set({
+          enabled: false,
+          approvalStatus: "rejected",
+          healthState: "paused",
+          updatedAt: startedAt,
+        })
+        .where(eq(jobSources.id, source.id))
+        .run();
+    }
   }
 
   options.onProgress?.({
@@ -1121,18 +1608,56 @@ export async function runActiveJobDiscoveryScan(
       regionMismatch: 0,
       seniorityMismatch: 0,
       duplicateInScan: 0,
+      excludedCompany: 0,
+      excludedIndustry: 0,
     };
 
     for (const candidate of allRawCandidates) {
-      if (!matchesRoleKeywords(candidate, context.keywords)) {
+      const candidateCompanyKey = normalizeCompanyName(candidate.companyName);
+      if (
+        context.excludedCompanies.some((excluded) => {
+          const key = normalizeCompanyName(excluded);
+          return (
+            key.length > 0 &&
+            (candidateCompanyKey.includes(key) ||
+              key.includes(candidateCompanyKey))
+          );
+        })
+      ) {
+        skippedReasons.excludedCompany++;
+        continue;
+      }
+
+      const industryHaystack = `${candidate.title} ${candidate.tags.join(" ")} ${candidate.descriptionText.slice(0, 1200)}`.toLowerCase();
+      if (
+        context.excludedIndustries.some(
+          (industry) => industry.length >= 3 && industryHaystack.includes(industry)
+        )
+      ) {
+        skippedReasons.excludedIndustry++;
+        continue;
+      }
+
+      if (
+        !matchesRoleKeywords(candidate, {
+          keywords: context.keywords,
+          targetTitles: context.targetTitles,
+          roleCoreTokens: context.roleCoreTokens,
+          excludedKeywords: context.excludedKeywords,
+        })
+      ) {
         skippedReasons.keywordMismatch++;
         continue;
       }
 
       if (
-        !matchesRegionAndWorkplaceFilter(
+        !matchesDiscoveryLocation(
           candidate,
-          regionFilter,
+          {
+            locations: effectivePreferredLocations,
+            excludedLocations: context.excludedLocations,
+            regionFilter,
+          },
           allowedWorkplaceTypes
         )
       ) {
@@ -1155,7 +1680,7 @@ export async function runActiveJobDiscoveryScan(
         continue;
       }
 
-      const dedupeKey = `${normalizeCompanyName(candidate.companyName)}|${candidate.title.trim().toLowerCase()}|${candidate.applyUrl ?? candidate.canonicalUrl ?? ""}`;
+      const dedupeKey = `${normalizeCompanyName(candidate.companyName)}|${candidate.title.trim().toLowerCase()}|${(candidate.locationText ?? "").trim().toLowerCase()}`;
       if (seenDedupeKeys.has(dedupeKey)) {
         skippedReasons.duplicateInScan++;
         continue;
@@ -1274,13 +1799,24 @@ export async function runActiveJobDiscoveryScan(
       string,
       { source: SourceRecordForIngestion; jobs: NormalizedJobInput[] }
     >();
-    let fallbackSource: SourceRecordForIngestion | null = null;
+    const feedSourceCache = new Map<
+      "remotive" | "arbeitnow" | "remoteok",
+      SourceRecordForIngestion
+    >();
 
     for (const item of matched) {
       const companyKey =
         normalizeCompanyName(item.job.companyName) ||
         item.job.companyName.trim().toLowerCase();
       const companySource = companyPortalCache.get(companyKey) ?? null;
+
+      const getFeedSource = (): SourceRecordForIngestion => {
+        const cached = feedSourceCache.get(item.job.provider);
+        if (cached) return cached;
+        const created = ensureDiscoveryFeedSource(db, item.job.provider, nowIso);
+        feedSourceCache.set(item.job.provider, created);
+        return created;
+      };
 
       const targetSource: SourceRecordForIngestion = companySource
         ? {
@@ -1291,7 +1827,7 @@ export async function runActiveJobDiscoveryScan(
             refreshIntervalMinutes: companySource.refreshIntervalMinutes,
             lastSuccessfulFullScanAt: companySource.lastSuccessfulFullScanAt,
           }
-        : (fallbackSource ??= ensureManualSourceSync(sqlite, nowIso));
+        : getFeedSource();
 
       const normalizedInput: NormalizedJobInput = {
         externalId: item.job.externalId,

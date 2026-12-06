@@ -1,11 +1,15 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import BetterSqlite3 from "better-sqlite3";
+import { drizzle } from "drizzle-orm/better-sqlite3";
 import {
   closeDatabase,
+  getDb,
   getSqlite,
+  type AppDatabase,
   type SqliteDatabase,
 } from "../server/db/client";
+import * as schema from "../server/db/schema/index";
 import type { MaintenanceState } from "../server/db/schema/system";
 import { pruneOldEvents } from "../server/events/task-events";
 import { ensureAppDirectories } from "../server/files/paths";
@@ -29,6 +33,7 @@ import {
   type TaskHandler,
   type TaskHandlerRegistry,
 } from "./handlers/index";
+import { createMcpHttpSupervisor } from "./mcp-http-supervisor";
 import { runSchedulerTick } from "./scheduler";
 
 export const WORKER_IDLE_MIN_MS = 500;
@@ -52,6 +57,8 @@ export interface StartWorkerOptions {
   leaseRenewalIntervalMs?: number;
   schedulerIntervalMs?: number;
   heartbeatIntervalMs?: number;
+  enableMcpHttpSupervisor?: boolean;
+  mcpHttpSupervisorIntervalMs?: number;
 }
 
 export interface WorkerHandle {
@@ -198,6 +205,12 @@ export function startWorker(options: StartWorkerOptions = {}): WorkerHandle {
     ? ensureAppDirectories().databaseFile
     : null;
   let sqlite = options.sqlite ?? getSqlite();
+  // Custom connections (tests / embedded use) keep a stable Drizzle handle;
+  // the owned singleton resolves through `getDb()` each tick so maintenance
+  // re-opens are picked up.
+  const customDb: AppDatabase | null = options.sqlite
+    ? drizzle(options.sqlite, { schema })
+    : null;
   let openedIno = getFileIno(dbFilePath);
   const workerId =
     options.workerId ??
@@ -532,6 +545,17 @@ export function startWorker(options: StartWorkerOptions = {}): WorkerHandle {
 
   const loopDone = runLoop();
 
+  const mcpHttpSupervisor =
+    options.enableMcpHttpSupervisor === false
+      ? null
+      : createMcpHttpSupervisor({
+          resolveDb: () => customDb ?? getDb(),
+          ...(customDb ? { serverDb: customDb } : {}),
+          appDataDir: process.env.APP_DATA_DIR?.trim() || undefined,
+          intervalMs: options.mcpHttpSupervisorIntervalMs,
+          isAvailable: () => sqlite.open,
+        });
+
   const onSigInt = () => {
     void shutdown("SIGINT").then(() => {
       if (exitOnSignal) {
@@ -562,6 +586,17 @@ export function startWorker(options: StartWorkerOptions = {}): WorkerHandle {
       stopping = true;
       wakeLoop();
       logWorker("info", "Worker shutting down", { workerId, reason });
+
+      if (mcpHttpSupervisor) {
+        try {
+          await mcpHttpSupervisor.stop();
+        } catch (err) {
+          logWorker("warn", "Failed stopping MCP HTTP supervisor", {
+            workerId,
+            errorCode: err instanceof Error ? err.name : "MCP_HTTP_STOP_ERROR",
+          });
+        }
+      }
 
       if (activeTaskPromise) {
         await Promise.race([

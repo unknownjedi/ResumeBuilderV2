@@ -223,8 +223,8 @@ describe("V2 MCP Server, Tools, Guardrails, Bearer Auth & Audit Logging", () => 
       expect(eeoRes.items[0]?.requiresHumanInput).toBe(true);
       expect(eeoRes.items[0]?.answerText).toBe("");
 
-      const normalItem = res.items.find((item) =>
-        item.promptKey === "why_interested"
+      const normalItem = res.items.find(
+        (item) => item.promptKey === "why_this_role"
       );
       expect(normalItem?.requiresHumanInput).toBe(false);
       expect(normalItem?.answerText.length).toBeGreaterThan(0);

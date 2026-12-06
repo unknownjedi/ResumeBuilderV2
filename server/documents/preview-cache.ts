@@ -17,6 +17,8 @@ export interface PdfPreviewExtractAudit {
   charCount: number;
   pageCount: number;
   warnings: string[];
+  /** Bounded (first 4000 chars) reading-order text extracted from the PDF. */
+  textPreview: string;
 }
 
 export interface PreviewCacheKeyInput {
@@ -46,6 +48,7 @@ export const PREVIEW_CACHE_MAX_ENTRIES = 50;
 const CACHE_KEY_HEX_LENGTH = 32;
 const CACHE_KEY_RE = /^[a-f0-9]{16,64}$/;
 const MIN_SELECTABLE_TEXT_CHARS = 20;
+export const PDF_TEXT_PREVIEW_MAX_CHARS = 4000;
 const isPosix = process.platform !== "win32";
 
 function canonicalizeValue(value: unknown): unknown {
@@ -178,6 +181,7 @@ export async function extractPdfPreviewSummary(
       charCount,
       pageCount,
       warnings,
+      textPreview: combinedText.slice(0, PDF_TEXT_PREVIEW_MAX_CHARS),
     };
   } finally {
     await doc.cleanup();

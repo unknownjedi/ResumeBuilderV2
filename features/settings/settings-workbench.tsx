@@ -6,6 +6,7 @@ import {
   Archive,
   CheckCircle2,
   ClipboardCopy,
+  Download,
   KeyRound,
   RefreshCw,
   Terminal,
@@ -77,6 +78,7 @@ interface SettingsFormState {
   atsEnableLocalEmbeddings: boolean;
   atsLocalEmbeddingModelDownloaded: boolean;
   atsEnableHiringAgentRubric: boolean;
+  atsHiringAgentCommand: string;
   // V2 Discovery settings
   discoveryDefaultRegion: string;
   discoveryWorkplaceTypes: WorkplaceOption[];
@@ -88,6 +90,9 @@ interface SettingsFormState {
   // V2 MCP settings
   mcpHttpEnabled: boolean;
   mcpHttpPort: number;
+  // V2 follow-up rules
+  followupAppliedStaleDays: number;
+  followupReadyStaleDays: number;
 }
 
 interface McpStatusInfo {
@@ -135,6 +140,33 @@ interface AiTestResult {
   message: string;
 }
 
+type LocalEmbeddingState = "ready" | "not_downloaded" | "tfidf_fallback";
+
+interface LocalEmbeddingStatusInfo {
+  state: LocalEmbeddingState;
+  enabled: boolean;
+  downloaded: boolean;
+  modelPresent: boolean;
+  packageInstalled: boolean;
+  modelId: string;
+  modelDirLabel: string;
+}
+
+interface HiringAgentProbeResult {
+  ok: boolean;
+  command?: string;
+  executable?: string;
+  message: string;
+  probe?: {
+    flag: string;
+    exitCode: number | null;
+    signal: string | null;
+    timedOut: boolean;
+    stdoutPreview: string;
+    stderrPreview: string;
+  };
+}
+
 const DEFAULT_FORM: SettingsFormState = {
   aiProvider: "none",
   aiModel: "",
@@ -155,6 +187,7 @@ const DEFAULT_FORM: SettingsFormState = {
   atsEnableLocalEmbeddings: true,
   atsLocalEmbeddingModelDownloaded: false,
   atsEnableHiringAgentRubric: true,
+  atsHiringAgentCommand: "",
   discoveryDefaultRegion: "India + Remote",
   discoveryWorkplaceTypes: ["remote", "hybrid", "onsite"],
   discoveryPromotionMode: "auto_enable",
@@ -164,6 +197,8 @@ const DEFAULT_FORM: SettingsFormState = {
   discoveryResolveOriginalCareerPage: true,
   mcpHttpEnabled: false,
   mcpHttpPort: 3105,
+  followupAppliedStaleDays: 7,
+  followupReadyStaleDays: 3,
 };
 
 const AI_PRESETS: Array<{
@@ -281,6 +316,7 @@ function parseSettingsPayload(payload: unknown): {
   const ats = asRecord(settings.ats) ?? {};
   const discovery = asRecord(settings.discovery) ?? {};
   const mcp = asRecord(settings.mcp) ?? {};
+  const followup = asRecord(settings.followup) ?? {};
 
   const rawProvider = pickString(ai, ["provider", "aiProvider", "ai_provider"]);
   const rawPaper = pickString(resume, [
@@ -367,6 +403,7 @@ function parseSettingsPayload(payload: unknown): {
       pickBoolean(ats, ["localEmbeddingModelDownloaded"]) ?? false,
     atsEnableHiringAgentRubric:
       pickBoolean(ats, ["enableHiringAgentRubric"]) ?? true,
+    atsHiringAgentCommand: pickString(ats, ["hiringAgentCommand"]) ?? "",
     discoveryDefaultRegion:
       pickString(discovery, ["defaultRegion"]) ?? "India + Remote",
     discoveryWorkplaceTypes:
@@ -383,6 +420,9 @@ function parseSettingsPayload(payload: unknown): {
       pickBoolean(discovery, ["resolveOriginalCareerPage"]) ?? true,
     mcpHttpEnabled: pickBoolean(mcp, ["httpEnabled"]) ?? false,
     mcpHttpPort: pickNumber(mcp, ["httpPort"]) ?? 3105,
+    followupAppliedStaleDays:
+      pickNumber(followup, ["appliedStaleDays"]) ?? 7,
+    followupReadyStaleDays: pickNumber(followup, ["readyStaleDays"]) ?? 3,
   };
 
   const cliAvailability: Record<string, CliAvailabilityEntry> = {};
@@ -475,6 +515,39 @@ export function SettingsWorkbench() {
   const [testingAi, setTestingAi] = React.useState(false);
   const [aiTestResult, setAiTestResult] = React.useState<AiTestResult | null>(null);
 
+  const [embeddingStatus, setEmbeddingStatus] =
+    React.useState<LocalEmbeddingStatusInfo | null>(null);
+  const [embeddingStatusLoading, setEmbeddingStatusLoading] =
+    React.useState(true);
+  const [downloadingEmbeddings, setDownloadingEmbeddings] =
+    React.useState(false);
+
+  const [testingHiringAgent, setTestingHiringAgent] = React.useState(false);
+  const [hiringAgentResult, setHiringAgentResult] =
+    React.useState<HiringAgentProbeResult | null>(null);
+  const [hiringAgentDrafts, setHiringAgentDrafts] = React.useState<
+    Array<{ id: string; title: string; companyName: string }>
+  >([]);
+  const [hiringAgentDraftId, setHiringAgentDraftId] = React.useState("");
+  const [runningHiringAgent, setRunningHiringAgent] = React.useState(false);
+  const [hiringAgentRunResult, setHiringAgentRunResult] = React.useState<{
+    ok: boolean;
+    pdf?: {
+      fileName: string;
+      paperSize: string;
+      bytes: number;
+    };
+    result?: {
+      exitCode: number | null;
+      signal: string | null;
+      timedOut: boolean;
+      stdout: string;
+      stderr: string;
+      errorCode: string | null;
+    };
+    error?: { code?: string; message?: string };
+  } | null>(null);
+
   const [confirmingBackup, setConfirmingBackup] = React.useState(false);
   const [runningBackup, setRunningBackup] = React.useState(false);
   const [backupRefreshTrigger, setBackupRefreshTrigger] = React.useState(0);
@@ -484,6 +557,21 @@ export function SettingsWorkbench() {
   );
   const [diagnosticsLoading, setDiagnosticsLoading] = React.useState(true);
   const [diagnosticsError, setDiagnosticsError] = React.useState<string | null>(null);
+  const [legacyCleanupPreview, setLegacyCleanupPreview] = React.useState<{
+    searchProfileName: string;
+    irrelevantDiscoveredJobCount: number;
+    duplicateAnswerCount: number;
+    irrelevantDiscoveredJobs: Array<{
+      jobId: string;
+      title: string;
+      companyName: string;
+    }>;
+  } | null>(null);
+  const [legacyCleanupLoading, setLegacyCleanupLoading] = React.useState(false);
+  const [legacyCleanupResult, setLegacyCleanupResult] = React.useState<{
+    dismissedJobCount: number;
+    deletedAnswerCount: number;
+  } | null>(null);
 
   const [tasks, setTasks] = React.useState<BackgroundTaskItem[]>([]);
   const [tasksLoading, setTasksLoading] = React.useState(true);
@@ -522,6 +610,45 @@ export function SettingsWorkbench() {
       };
     }
   }, []);
+
+  const fetchEmbeddingStatusRequest = React.useCallback(async () => {
+    try {
+      const response = await fetch("/api/settings/embeddings/status", {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+      });
+      if (!response.ok) return null;
+      const data = asRecord(await response.json().catch(() => null));
+      const status = asRecord(data?.status);
+      if (!status) return null;
+      const state = pickString(status, ["state"]);
+      return {
+        state:
+          state === "ready"
+            ? "ready"
+            : state === "tfidf_fallback"
+              ? "tfidf_fallback"
+              : "not_downloaded",
+        enabled: pickBoolean(status, ["enabled"]) ?? false,
+        downloaded: pickBoolean(status, ["downloaded"]) ?? false,
+        modelPresent: pickBoolean(status, ["modelPresent"]) ?? false,
+        packageInstalled: pickBoolean(status, ["packageInstalled"]) ?? false,
+        modelId: pickString(status, ["modelId"]) ?? "Xenova/bge-small-en-v1.5",
+        modelDirLabel:
+          pickString(status, ["modelDirLabel"]) ?? "APP_DATA_DIR/runtime/models",
+      } satisfies LocalEmbeddingStatusInfo;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const loadEmbeddingStatus = React.useCallback(async () => {
+    setEmbeddingStatusLoading(true);
+    const status = await fetchEmbeddingStatusRequest();
+    if (status) setEmbeddingStatus(status);
+    setEmbeddingStatusLoading(false);
+  }, [fetchEmbeddingStatusRequest]);
 
   const fetchDiagnosticsRequest = React.useCallback(async () => {
     try {
@@ -624,6 +751,82 @@ export function SettingsWorkbench() {
     applyDiagnosticsResult(result);
   }, [applyDiagnosticsResult, fetchDiagnosticsRequest]);
 
+  const loadLegacyCleanupPreview = React.useCallback(async () => {
+    setLegacyCleanupLoading(true);
+    try {
+      const response = await fetch("/api/maintenance/cleanup-legacy", {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+      });
+      const data = (await response.json().catch(() => null)) as
+        | { ok?: boolean; preview?: typeof legacyCleanupPreview }
+        | null;
+      if (!response.ok || !data?.preview) {
+        throw new Error(
+          `Cleanup preview failed (HTTP ${response.status}).`
+        );
+      }
+      setLegacyCleanupPreview(data.preview);
+    } catch (err) {
+      toast({
+        title: "Could not preview legacy cleanup",
+        description: err instanceof Error ? err.message : "Request failed.",
+        tone: "danger",
+      });
+    } finally {
+      setLegacyCleanupLoading(false);
+    }
+  }, [toast]);
+
+  const applyLegacyCleanupAction = React.useCallback(async () => {
+    setLegacyCleanupLoading(true);
+    try {
+      const response = await fetch("/api/maintenance/cleanup-legacy", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({}),
+      });
+      const data = (await response.json().catch(() => null)) as
+        | {
+            ok?: boolean;
+            result?: {
+              dismissedJobCount: number;
+              deletedAnswerCount: number;
+            };
+            error?: { message?: string };
+          }
+        | null;
+      if (!response.ok || !data?.result) {
+        throw new Error(
+          data?.error?.message ??
+            `Cleanup failed (HTTP ${response.status}).`
+        );
+      }
+      setLegacyCleanupResult({
+        dismissedJobCount: data.result.dismissedJobCount,
+        deletedAnswerCount: data.result.deletedAnswerCount,
+      });
+      toast({
+        title: "Legacy data cleaned",
+        description: `${data.result.dismissedJobCount} discovered job(s) dismissed · ${data.result.deletedAnswerCount} duplicate answer(s) removed.`,
+        tone: "accent",
+      });
+      await loadLegacyCleanupPreview();
+    } catch (err) {
+      toast({
+        title: "Could not clean legacy data",
+        description: err instanceof Error ? err.message : "Request failed.",
+        tone: "danger",
+      });
+    } finally {
+      setLegacyCleanupLoading(false);
+    }
+  }, [loadLegacyCleanupPreview, toast]);
+
   const applySettingsResult = React.useCallback(
     (res: Awaited<ReturnType<typeof fetchSettingsRequest>>) => {
       setSettingsUnavailable(res.unavailable);
@@ -716,6 +919,12 @@ export function SettingsWorkbench() {
       applySettingsResult(res);
     });
 
+    void fetchEmbeddingStatusRequest().then((status) => {
+      if (!active) return;
+      if (status) setEmbeddingStatus(status);
+      setEmbeddingStatusLoading(false);
+    });
+
     void fetchDiagnosticsRequest().then((res) => {
       if (!active) return;
       applyDiagnosticsResult(res);
@@ -740,6 +949,7 @@ export function SettingsWorkbench() {
     applySettingsResult,
     applyTasksResult,
     fetchDiagnosticsRequest,
+    fetchEmbeddingStatusRequest,
     fetchMcpDataRequest,
     fetchSettingsRequest,
     fetchTasksRequest,
@@ -764,7 +974,7 @@ export function SettingsWorkbench() {
     !budgetOverrideConfirmed;
 
   const handleSaveSettings = async (
-    section: "ai" | "defaults" | "ats" | "discovery" | "mcp"
+    section: "ai" | "defaults" | "ats" | "discovery" | "mcp" | "followup"
   ) => {
     if (section === "ai") {
       if (
@@ -853,6 +1063,7 @@ export function SettingsWorkbench() {
               autoRefineOnTailor: form.atsAutoRefineOnTailor,
               enableLocalEmbeddings: form.atsEnableLocalEmbeddings,
               enableHiringAgentRubric: form.atsEnableHiringAgentRubric,
+              hiringAgentCommand: form.atsHiringAgentCommand.trim(),
             },
           };
           break;
@@ -905,10 +1116,28 @@ export function SettingsWorkbench() {
           };
           break;
         }
+        case "followup": {
+          payload = {
+            followup: {
+              appliedStaleDays: Math.min(
+                90,
+                Math.max(
+                  1,
+                  Math.round(form.followupAppliedStaleDays || 7)
+                )
+              ),
+              readyStaleDays: Math.min(
+                90,
+                Math.max(1, Math.round(form.followupReadyStaleDays || 3))
+              ),
+            },
+          };
+          break;
+        }
       }
 
       const response = await fetch("/api/settings", {
-        method: "POST",
+        method: section === "followup" ? "PATCH" : "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
@@ -932,6 +1161,7 @@ export function SettingsWorkbench() {
         ats: "ATS engine settings saved",
         discovery: "Discovery settings saved",
         mcp: "MCP server settings saved",
+        followup: "Follow-up rules saved",
       };
       toast({
         title: sectionLabel[section],
@@ -940,6 +1170,9 @@ export function SettingsWorkbench() {
       void loadDiagnostics();
       if (section === "mcp") {
         void loadMcpData();
+      }
+      if (section === "ats") {
+        void loadEmbeddingStatus();
       }
     } catch (error) {
       toast({
@@ -1055,6 +1288,220 @@ export function SettingsWorkbench() {
     }
   };
 
+  const handleDownloadEmbeddings = async () => {
+    setDownloadingEmbeddings(true);
+    try {
+      const response = await fetch("/api/settings/embeddings/download", {
+        method: "POST",
+        headers: { Accept: "application/json" },
+      });
+      const body = asRecord(await response.json().catch(() => null));
+      if (!response.ok) {
+        const nestedErr = body ? asRecord(body.error) : null;
+        const msg =
+          (nestedErr &&
+            typeof nestedErr.message === "string" &&
+            nestedErr.message) ||
+          (body && typeof body.error === "string" && body.error) ||
+          `Download failed with HTTP ${response.status}.`;
+        throw new Error(msg);
+      }
+
+      setForm((prev) => ({
+        ...prev,
+        atsLocalEmbeddingModelDownloaded: true,
+        atsEnableLocalEmbeddings: true,
+      }));
+      toast({
+        title: "Local embeddings ready",
+        description:
+          "The ONNX model is downloaded and local semantic scoring is enabled.",
+        tone: "accent",
+      });
+      void loadEmbeddingStatus();
+      void loadDiagnostics();
+    } catch (error) {
+      toast({
+        title: "Could not set up local embeddings",
+        description:
+          error instanceof Error ? error.message : "Request failed.",
+        tone: "danger",
+      });
+      void loadEmbeddingStatus();
+    } finally {
+      setDownloadingEmbeddings(false);
+    }
+  };
+
+  const handleTestHiringAgent = async () => {
+    setTestingHiringAgent(true);
+    setHiringAgentResult(null);
+    try {
+      const response = await fetch("/api/settings/hiring-agent/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          command: form.atsHiringAgentCommand.trim(),
+        }),
+      });
+      const body = asRecord(await response.json().catch(() => null));
+      const probe = body ? asRecord(body.probe) : null;
+      const nestedErr = body ? asRecord(body.error) : null;
+      const message =
+        (body && typeof body.message === "string" && body.message) ||
+        (nestedErr &&
+          typeof nestedErr.message === "string" &&
+          nestedErr.message) ||
+        `Hiring-agent probe failed with HTTP ${response.status}.`;
+
+      setHiringAgentResult({
+        ok: Boolean(response.ok && body?.ok),
+        command:
+          body && typeof body.command === "string" ? body.command : undefined,
+        executable:
+          body && typeof body.executable === "string"
+            ? body.executable
+            : undefined,
+        message,
+        probe: probe
+          ? {
+              flag:
+                typeof probe.flag === "string" ? probe.flag : "--version",
+              exitCode:
+                typeof probe.exitCode === "number" ? probe.exitCode : null,
+              signal: typeof probe.signal === "string" ? probe.signal : null,
+              timedOut: Boolean(probe.timedOut),
+              stdoutPreview:
+                typeof probe.stdoutPreview === "string"
+                  ? probe.stdoutPreview
+                  : "",
+              stderrPreview:
+                typeof probe.stderrPreview === "string"
+                  ? probe.stderrPreview
+                  : "",
+            }
+          : undefined,
+      });
+    } catch {
+      setHiringAgentResult({
+        ok: false,
+        message:
+          "Could not reach POST /api/settings/hiring-agent/test. Verify the local server is running.",
+      });
+    } finally {
+      setTestingHiringAgent(false);
+    }
+  };
+
+  React.useEffect(() => {
+    let active = true;
+    fetch("/api/resumes", {
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active || !data) return;
+        const rawDrafts = Array.isArray(data.drafts) ? data.drafts : [];
+        const drafts = rawDrafts
+          .map((item: unknown) => {
+            const rec = asRecord(item);
+            const id = rec && typeof rec.id === "string" ? rec.id : "";
+            const title =
+              rec && typeof rec.jobTitle === "string" ? rec.jobTitle : "Resume";
+            const companyName =
+              rec && typeof rec.companyName === "string"
+                ? rec.companyName
+                : "";
+            return id ? { id, title, companyName } : null;
+          })
+          .filter(
+            (
+              d: { id: string; title: string; companyName: string } | null
+            ): d is { id: string; title: string; companyName: string } =>
+              d !== null
+          );
+        setHiringAgentDrafts(drafts);
+        setHiringAgentDraftId((current) => current || drafts[0]?.id || "");
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleRunHiringAgent = async () => {
+    if (!hiringAgentDraftId) {
+      toast({
+        title: "No resume draft selected",
+        description: "Create or tailor a resume first.",
+        tone: "warning",
+      });
+      return;
+    }
+    setRunningHiringAgent(true);
+    setHiringAgentRunResult(null);
+    try {
+      const response = await fetch("/api/settings/hiring-agent/run", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({ resumeDraftId: hiringAgentDraftId }),
+      });
+      const body = asRecord(await response.json().catch(() => null));
+      const result = body ? asRecord(body.result) : null;
+      const pdf = body ? asRecord(body.pdf) : null;
+      const error = body ? asRecord(body.error) : null;
+      setHiringAgentRunResult({
+        ok: Boolean(response.ok && body?.ok),
+        pdf: pdf
+          ? {
+              fileName:
+                typeof pdf.fileName === "string" ? pdf.fileName : "resume.pdf",
+              paperSize:
+                typeof pdf.paperSize === "string" ? pdf.paperSize : "A4",
+              bytes: typeof pdf.bytes === "number" ? pdf.bytes : 0,
+            }
+          : undefined,
+        result: result
+          ? {
+              exitCode:
+                typeof result.exitCode === "number" ? result.exitCode : null,
+              signal: typeof result.signal === "string" ? result.signal : null,
+              timedOut: Boolean(result.timedOut),
+              stdout: typeof result.stdout === "string" ? result.stdout : "",
+              stderr: typeof result.stderr === "string" ? result.stderr : "",
+              errorCode:
+                typeof result.errorCode === "string"
+                  ? result.errorCode
+                  : null,
+            }
+          : undefined,
+        error: error
+          ? {
+              code: typeof error.code === "string" ? error.code : undefined,
+              message:
+                typeof error.message === "string" ? error.message : undefined,
+            }
+          : undefined,
+      });
+    } catch (err) {
+      setHiringAgentRunResult({
+        ok: false,
+        error: {
+          message:
+            err instanceof Error
+              ? err.message
+              : "Could not reach the hiring-agent runner.",
+        },
+      });
+    } finally {
+      setRunningHiringAgent(false);
+    }
+  };
+
   const handleCancelTask = async (taskId: string) => {
     setCancellingTaskId(taskId);
     try {
@@ -1156,6 +1603,13 @@ export function SettingsWorkbench() {
 
   const activePresetMeta =
     AI_PRESETS.find((preset) => preset.value === form.aiProvider) ?? AI_PRESETS[0];
+  const localEmbeddingState: LocalEmbeddingState =
+    embeddingStatus?.state ??
+    (form.atsLocalEmbeddingModelDownloaded && form.atsEnableLocalEmbeddings
+      ? "ready"
+      : form.atsEnableLocalEmbeddings
+        ? "not_downloaded"
+        : "tfidf_fallback");
   const isCliPreset =
     form.aiProvider === "claude" ||
     form.aiProvider === "codex" ||
@@ -1875,6 +2329,82 @@ export function SettingsWorkbench() {
             ) : null}
           </section>
 
+          {/* Legacy Data Cleanup */}
+          <section className="space-y-3 border-t border-[var(--border)] pt-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
+                  Legacy data cleanup
+                </h3>
+                <p className="text-[13px] text-[var(--text-secondary)]">
+                  Non-destructive cleanup for older discovery scans and duplicate
+                  application answers. Saved, applied, and user-reviewed jobs are
+                  never touched.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void loadLegacyCleanupPreview()}
+                  loading={legacyCleanupLoading}
+                >
+                  Preview
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => void applyLegacyCleanupAction()}
+                  loading={legacyCleanupLoading}
+                  disabled={
+                    !legacyCleanupPreview ||
+                    (legacyCleanupPreview.irrelevantDiscoveredJobCount === 0 &&
+                      legacyCleanupPreview.duplicateAnswerCount === 0)
+                  }
+                >
+                  Clean now
+                </Button>
+              </div>
+            </div>
+
+            {legacyCleanupPreview ? (
+              <div className="rounded-[6px] border border-[var(--border)] bg-[var(--surface)] p-3.5 text-[13px] text-[var(--text-secondary)]">
+                <p>
+                  <span className="font-medium text-[var(--text-primary)]">
+                    {legacyCleanupPreview.searchProfileName}
+                  </span>
+                  {" · "}
+                  {legacyCleanupPreview.irrelevantDiscoveredJobCount} irrelevant
+                  discovered job(s) ·{" "}
+                  {legacyCleanupPreview.duplicateAnswerCount} duplicate answer(s).
+                </p>
+                {legacyCleanupPreview.irrelevantDiscoveredJobs.length > 0 ? (
+                  <ul className="mt-2 list-disc space-y-0.5 pl-4 text-[12px]">
+                    {legacyCleanupPreview.irrelevantDiscoveredJobs
+                      .slice(0, 8)
+                      .map((job) => (
+                        <li key={job.jobId}>
+                          {job.title}
+                          {job.companyName ? ` · ${job.companyName}` : ""}
+                        </li>
+                      ))}
+                  </ul>
+                ) : null}
+                {legacyCleanupResult ? (
+                  <p className="mt-2 text-[12px] text-[var(--accent)]">
+                    Last cleanup: dismissed {legacyCleanupResult.dismissedJobCount}{" "}
+                    job(s) and removed{" "}
+                    {legacyCleanupResult.deletedAnswerCount} duplicate answer(s).
+                  </p>
+                ) : null}
+              </div>
+            ) : (
+              <p className="text-[12px] text-[var(--text-tertiary)]">
+                Run Preview to see what would be cleaned.
+              </p>
+            )}
+          </section>
+
           {/* Active & Recent Background Tasks */}
           <section className="space-y-3 border-t border-[var(--border)] pt-6">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -2132,40 +2662,84 @@ export function SettingsWorkbench() {
                 />
               </div>
 
-              <div className="flex items-start justify-between gap-4 border-t border-[#DAD9D2] pt-3">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <label
-                      htmlFor="ats-local-embeddings"
-                      className="text-[13px] font-medium text-[#22231F]"
-                    >
-                      Enable local semantic embeddings
-                    </label>
-                    <Badge
-                      tone={
-                        form.atsLocalEmbeddingModelDownloaded ? "accent" : "neutral"
-                      }
-                      className="text-[10px]"
-                    >
-                      {form.atsLocalEmbeddingModelDownloaded
-                        ? "ONNX Model Ready"
-                        : "TF-IDF Bigram Fallback"}
-                    </Badge>
+              <div className="border-t border-[#DAD9D2] pt-3">
+                <div className="flex items-start justify-between gap-4">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label
+                        htmlFor="ats-local-embeddings"
+                        className="text-[13px] font-medium text-[#22231F]"
+                      >
+                        Enable local semantic embeddings
+                      </label>
+                      <Badge
+                        tone={
+                          localEmbeddingState === "ready"
+                            ? "accent"
+                            : localEmbeddingState === "not_downloaded"
+                              ? "warning"
+                              : "neutral"
+                        }
+                        className="text-[10px]"
+                      >
+                        {embeddingStatusLoading
+                          ? "Checking…"
+                          : localEmbeddingState === "ready"
+                            ? "Ready"
+                            : localEmbeddingState === "tfidf_fallback"
+                              ? "TF-IDF fallback"
+                              : "Not downloaded"}
+                      </Badge>
+                      {!embeddingStatusLoading &&
+                      embeddingStatus &&
+                      !embeddingStatus.packageInstalled ? (
+                        <Badge tone="warning" className="text-[10px]">
+                          Optional package missing
+                        </Badge>
+                      ) : null}
+                    </div>
+                    <p className="mt-0.5 text-[12px] text-[#55584F]">
+                      Uses local ONNX runtime when downloaded inside{" "}
+                      <span className="font-mono">
+                        {embeddingStatus?.modelDirLabel ??
+                          "APP_DATA_DIR/runtime/models"}
+                      </span>
+                      . Optional — until then semantic scoring falls back
+                      deterministically to TF-IDF bigram cosine.
+                    </p>
                   </div>
-                  <p className="text-[12px] text-[#55584F]">
-                    Uses local ONNX runtime when available inside APP_DATA_DIR/runtime/models, falling back deterministically to TF-IDF bigram cosine.
-                  </p>
+                  <Switch
+                    id="ats-local-embeddings"
+                    checked={form.atsEnableLocalEmbeddings}
+                    onCheckedChange={(checked) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        atsEnableLocalEmbeddings: checked,
+                      }))
+                    }
+                  />
                 </div>
-                <Switch
-                  id="ats-local-embeddings"
-                  checked={form.atsEnableLocalEmbeddings}
-                  onCheckedChange={(checked) =>
-                    setForm((prev) => ({
-                      ...prev,
-                      atsEnableLocalEmbeddings: checked,
-                    }))
-                  }
-                />
+
+                <div className="mt-3 flex flex-wrap items-center gap-3">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    loading={downloadingEmbeddings}
+                    onClick={() => void handleDownloadEmbeddings()}
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Download &amp; enable local embeddings</span>
+                  </Button>
+                  <span className="font-data text-[11px] text-[#55584F]">
+                    {embeddingStatus?.modelId ?? "Xenova/bge-small-en-v1.5"}
+                  </span>
+                </div>
+                <p className="mt-2 text-[11px] text-[#55584F]">
+                  Downloading requires the optional{" "}
+                  <code className="font-mono">@huggingface/transformers</code>{" "}
+                  package and network access. It only runs when you click the
+                  button above; otherwise TF-IDF is used.
+                </p>
               </div>
 
               <div className="flex items-start justify-between gap-4 border-t border-[#DAD9D2] pt-3">
@@ -2190,6 +2764,218 @@ export function SettingsWorkbench() {
                     }))
                   }
                 />
+              </div>
+
+              <div className="space-y-3 border-t border-[#DAD9D2] pt-3">
+                <div>
+                  <label
+                    htmlFor="ats-hiring-agent-command"
+                    className="text-[13px] font-medium text-[#22231F]"
+                  >
+                    Hiring-agent command (optional)
+                  </label>
+                  <p className="text-[12px] text-[#55584F]">
+                    External executable used by the optional hiring-agent
+                    diagnostic. Commands are tokenized and never run through a
+                    shell. <strong>Test command</strong> only asks for{" "}
+                    <code className="font-mono">--version</code> or{" "}
+                    <code className="font-mono">--help</code>.{" "}
+                    <strong>Run diagnostic</strong> renders a temporary PDF under{" "}
+                    <code className="font-mono">APP_DATA_DIR/tmp</code>, deletes
+                    it afterwards, and never modifies your resume or Master
+                    Vault.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-start gap-2">
+                  <Input
+                    id="ats-hiring-agent-command"
+                    className="min-w-[220px] flex-1 font-data"
+                    maxLength={512}
+                    value={form.atsHiringAgentCommand}
+                    onChange={(e) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        atsHiringAgentCommand: e.target.value,
+                      }))
+                    }
+                    placeholder="/usr/local/bin/hiring-agent"
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    loading={testingHiringAgent}
+                    onClick={() => void handleTestHiringAgent()}
+                  >
+                    <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Test command</span>
+                  </Button>
+                </div>
+
+                {hiringAgentResult ? (
+                  <div
+                    role="status"
+                    className={cn(
+                      "rounded-[6px] border p-3 text-[12px]",
+                      hiringAgentResult.ok
+                        ? "border-[#C4D6CA] bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                        : "border-[#E4B8B4] bg-[#F8EAE8] text-[var(--text-primary)]"
+                    )}
+                  >
+                    <div className="flex items-start gap-2">
+                      {hiringAgentResult.ok ? (
+                        <CheckCircle2
+                          className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent)]"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <XCircle
+                          className="mt-0.5 h-4 w-4 shrink-0 text-[var(--danger)]"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold">
+                            {hiringAgentResult.ok
+                              ? "Hiring-agent probe passed"
+                              : "Hiring-agent probe failed"}
+                          </span>
+                          {hiringAgentResult.probe ? (
+                            <>
+                              <span className="font-data text-[11px] text-[var(--text-secondary)]">
+                                {hiringAgentResult.probe.flag}
+                              </span>
+                              {hiringAgentResult.probe.exitCode !== null ? (
+                                <span className="font-data text-[11px] text-[var(--text-tertiary)]">
+                                  exit {hiringAgentResult.probe.exitCode}
+                                </span>
+                              ) : null}
+                              {hiringAgentResult.probe.timedOut ? (
+                                <Badge tone="warning" className="text-[10px]">
+                                  Timed out
+                                </Badge>
+                              ) : null}
+                            </>
+                          ) : null}
+                        </div>
+                        <p className="text-[var(--text-secondary)]">
+                          {hiringAgentResult.message}
+                        </p>
+                        {hiringAgentResult.probe?.stdoutPreview ? (
+                          <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded-[4px] border border-[var(--border)] bg-white/70 p-2 font-mono text-[11px] text-[var(--text-primary)]">
+                            {hiringAgentResult.probe.stdoutPreview}
+                          </pre>
+                        ) : null}
+                        {hiringAgentResult.probe?.stderrPreview ? (
+                          <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded-[4px] border border-[var(--border)] bg-white/70 p-2 font-mono text-[11px] text-[var(--text-secondary)]">
+                            {hiringAgentResult.probe.stderrPreview}
+                          </pre>
+                        ) : null}
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+
+                <div className="space-y-2 border-t border-[#DAD9D2] pt-3">
+                  <div>
+                    <label className="text-[13px] font-medium text-[#22231F]">
+                      Run diagnostic on exported PDF
+                    </label>
+                    <p className="text-[12px] text-[#55584F]">
+                      Renders the selected resume draft to a temporary PDF and
+                      runs your command with the PDF path. Use{" "}
+                      <code className="font-mono">{"{pdf}"}</code> in the command
+                      to control where the path is inserted; otherwise it is
+                      appended as the last argument.
+                    </p>
+                  </div>
+                  {hiringAgentDrafts.length > 0 ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Select
+                        value={hiringAgentDraftId}
+                        onValueChange={setHiringAgentDraftId}
+                      >
+                        <SelectTrigger className="h-8 min-w-[220px] flex-1 text-[12px]">
+                          <SelectValue placeholder="Select a resume draft..." />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {hiringAgentDrafts.map((draft) => (
+                            <SelectItem key={draft.id} value={draft.id}>
+                              {draft.title}
+                              {draft.companyName ? ` · ${draft.companyName}` : ""}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        loading={runningHiringAgent}
+                        onClick={() => void handleRunHiringAgent()}
+                      >
+                        <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Run diagnostic</span>
+                      </Button>
+                    </div>
+                  ) : (
+                    <p className="text-[12px] text-[var(--text-tertiary)]">
+                      No resume drafts yet. Tailor a resume first.
+                    </p>
+                  )}
+
+                  {hiringAgentRunResult ? (
+                    <div
+                      role="status"
+                      className={cn(
+                        "rounded-[6px] border p-3 text-[12px]",
+                        hiringAgentRunResult.ok
+                          ? "border-[#C4D6CA] bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                          : "border-[#E4B8B4] bg-[#F8EAE8] text-[var(--text-primary)]"
+                      )}
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold">
+                          {hiringAgentRunResult.ok
+                            ? "Hiring-agent diagnostic completed"
+                            : "Hiring-agent diagnostic failed"}
+                        </span>
+                        {hiringAgentRunResult.pdf ? (
+                          <span className="font-data text-[11px] text-[var(--text-secondary)]">
+                            {hiringAgentRunResult.pdf.paperSize} ·{" "}
+                            {hiringAgentRunResult.pdf.bytes} bytes
+                          </span>
+                        ) : null}
+                        {hiringAgentRunResult.result?.exitCode !== null &&
+                        hiringAgentRunResult.result?.exitCode !== undefined ? (
+                          <span className="font-data text-[11px] text-[var(--text-tertiary)]">
+                            exit {hiringAgentRunResult.result.exitCode}
+                          </span>
+                        ) : null}
+                        {hiringAgentRunResult.result?.timedOut ? (
+                          <Badge tone="warning" className="text-[10px]">
+                            Timed out
+                          </Badge>
+                        ) : null}
+                      </div>
+                      {hiringAgentRunResult.error?.message ? (
+                        <p className="mt-1 text-[var(--danger)]">
+                          {hiringAgentRunResult.error.message}
+                        </p>
+                      ) : null}
+                      {hiringAgentRunResult.result?.stdout ? (
+                        <pre className="mt-2 max-h-60 overflow-auto whitespace-pre-wrap rounded-[4px] border border-[var(--border)] bg-white/70 p-2 font-mono text-[11px] text-[var(--text-primary)]">
+                          {hiringAgentRunResult.result.stdout}
+                        </pre>
+                      ) : null}
+                      {hiringAgentRunResult.result?.stderr ? (
+                        <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap rounded-[4px] border border-[var(--border)] bg-white/70 p-2 font-mono text-[11px] text-[var(--text-secondary)]">
+                          {hiringAgentRunResult.result.stderr}
+                        </pre>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
               </div>
             </div>
 
@@ -2424,6 +3210,85 @@ export function SettingsWorkbench() {
                 onClick={() => void handleSaveSettings("discovery")}
               >
                 Save discovery settings
+              </Button>
+            </div>
+          </section>
+
+          <section className="space-y-4 border-t border-[var(--border)] pt-6">
+            <div>
+              <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
+                Pipeline freshness
+              </h3>
+              <p className="text-[13px] text-[var(--text-secondary)]">
+                Follow-up rules flag stale applications so the pipeline stays
+                current. Thresholds apply to rows in the Applied and
+                Ready-to-apply stages.
+              </p>
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="followup-applied-stale"
+                  className="block text-[13px] font-medium text-[var(--text-primary)]"
+                >
+                  Applied rows stale after (days)
+                </label>
+                <Input
+                  id="followup-applied-stale"
+                  type="number"
+                  min={1}
+                  max={90}
+                  className="font-data"
+                  value={form.followupAppliedStaleDays}
+                  onChange={(e) =>
+                    setForm((prev) => ({
+                      ...prev,
+                      followupAppliedStaleDays:
+                        Number.parseInt(e.target.value, 10) || 7,
+                    }))
+                  }
+                />
+                <p className="text-[12px] text-[var(--text-tertiary)]">
+                  Default: 7 days. Range 1–90.
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="followup-ready-stale"
+                  className="block text-[13px] font-medium text-[var(--text-primary)]"
+                >
+                  Ready-to-apply stale after (days)
+                </label>
+                <Input
+                  id="followup-ready-stale"
+                  type="number"
+                  min={1}
+                  max={90}
+                  className="font-data"
+                  value={form.followupReadyStaleDays}
+                  onChange={(e) =>
+                    setForm((prev) => ({
+                      ...prev,
+                      followupReadyStaleDays:
+                        Number.parseInt(e.target.value, 10) || 3,
+                    }))
+                  }
+                />
+                <p className="text-[12px] text-[var(--text-tertiary)]">
+                  Default: 3 days. Range 1–90.
+                </p>
+              </div>
+            </div>
+
+            <div>
+              <Button
+                variant="primary"
+                loading={savingSettings}
+                onClick={() => void handleSaveSettings("followup")}
+              >
+                Save follow-up rules
               </Button>
             </div>
           </section>

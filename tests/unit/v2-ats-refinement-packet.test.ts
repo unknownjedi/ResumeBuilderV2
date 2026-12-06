@@ -173,7 +173,7 @@ describe("Track B: 4-Stage ATS Evaluator, Bounded Refinement, AI Diff & Applicat
         })
         .run();
 
-      // Persona initially excludes k8sSkill, kafkaSkill, and proj so Pass 0 starts lower
+      // Persona includes k8sSkill, kafkaSkill, and proj so refinement can surface them.
       const personaId = "persona-minimal";
       db.insert(careerPersonas)
         .values({
@@ -198,7 +198,7 @@ describe("Track B: 4-Stage ATS Evaluator, Bounded Refinement, AI Diff & Applicat
             personaId,
             itemType: "skill",
             itemId: k8sSkill.id,
-            included: false,
+            included: true,
             sortOrder: 0,
             priorityBoost: 0,
           },
@@ -207,7 +207,7 @@ describe("Track B: 4-Stage ATS Evaluator, Bounded Refinement, AI Diff & Applicat
             personaId,
             itemType: "skill",
             itemId: kafkaSkill.id,
-            included: false,
+            included: true,
             sortOrder: 1,
             priorityBoost: 0,
           },
@@ -216,7 +216,7 @@ describe("Track B: 4-Stage ATS Evaluator, Bounded Refinement, AI Diff & Applicat
             personaId,
             itemType: "project",
             itemId: proj.id,
-            included: false,
+            included: true,
             sortOrder: 2,
             priorityBoost: 0,
           },
@@ -294,6 +294,12 @@ describe("Track B: 4-Stage ATS Evaluator, Bounded Refinement, AI Diff & Applicat
       expect(refined.passesRun).toBeGreaterThanOrEqual(1);
       expect(refined.latestEvaluation.overallScore).toBeGreaterThan(initialScore);
       expect(refined.draft.latestAtsScore).toBe(refined.latestEvaluation.overallScore);
+      expect(
+        refined.evaluations.some(
+          (evaluation) =>
+            Object.keys(evaluation.resolvedKeywordsByFact ?? {}).length > 0
+        )
+      ).toBe(true);
 
       const history = getResumeAtsHistory(draft.id, db);
       expect(history.length).toBeGreaterThanOrEqual(2);
@@ -646,27 +652,35 @@ describe("Track B: 4-Stage ATS Evaluator, Bounded Refinement, AI Diff & Applicat
         appDataDir,
       });
 
+      const packetBaseName =
+        "Jordan_Patel_Cascade_Tools_Staff_Platform_Engineer";
       expect(packet.mimeType).toBe("application/zip");
-      expect(packet.filename).toBe("cascade-tools-staff-platform-engineer-packet.zip");
+      expect(packet.filename).toBe(`${packetBaseName}_Packet.zip`);
       expect(packet.includedFiles).toEqual(
         expect.arrayContaining([
-          "resume.pdf",
-          "resume.docx",
-          "cover-letter.pdf",
-          "cover-letter.docx",
-          "application-answers.md",
+          `${packetBaseName}_Resume.pdf`,
+          `${packetBaseName}_Resume.docx`,
+          `${packetBaseName}_Cover_Letter.pdf`,
+          `${packetBaseName}_Cover_Letter.docx`,
+          `${packetBaseName}_Application_Answers.md`,
         ])
       );
 
       const zip = await JSZip.loadAsync(packet.buffer);
-      const resumePdfBuf = await zip.file("resume.pdf")!.async("nodebuffer");
+      const resumePdfBuf = await zip
+        .file(`${packetBaseName}_Resume.pdf`)!
+        .async("nodebuffer");
       expect(resumePdfBuf.subarray(0, 5).toString("ascii")).toBe("%PDF-");
 
-      const resumeDocxBuf = await zip.file("resume.docx")!.async("nodebuffer");
+      const resumeDocxBuf = await zip
+        .file(`${packetBaseName}_Resume.docx`)!
+        .async("nodebuffer");
       const docxText = await mammoth.extractRawText({ buffer: resumeDocxBuf });
       expect(docxText.value).toContain("Jordan Patel");
 
-      const answersMd = await zip.file("application-answers.md")!.async("string");
+      const answersMd = await zip
+        .file(`${packetBaseName}_Application_Answers.md`)!
+        .async("string");
       expect(answersMd).toContain("Why are you interested in this role?");
       expect(answersMd).not.toContain("visa sponsorship");
 

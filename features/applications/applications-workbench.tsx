@@ -61,6 +61,29 @@ import {
 
 type PipelineFilter = "all" | ApplicationStatus;
 
+const QUICK_FOLLOWUP_ACTIONS = [
+  {
+    id: "linkedin_follow_up",
+    label: "Sent LinkedIn/recruiter follow-up",
+    note: "Sent LinkedIn/recruiter follow-up",
+    rescheduleDays: null,
+  },
+  {
+    id: "recruiter_screen_scheduled",
+    label: "Recruiter screen scheduled",
+    note: "Recruiter screen scheduled",
+    rescheduleDays: null,
+  },
+  {
+    id: "follow_up_again",
+    label: "Follow up again",
+    note: "Follow up again",
+    rescheduleDays: 7,
+  },
+] as const;
+
+type QuickFollowupAction = (typeof QUICK_FOLLOWUP_ACTIONS)[number];
+
 export function ApplicationsWorkbench({
   initialApplicationId = null,
 }: {
@@ -468,6 +491,74 @@ export function ApplicationsWorkbench({
     } catch (err) {
       toast({
         title: "Could not update follow-up",
+        description: err instanceof Error ? err.message : "Request failed.",
+        tone: "danger",
+      });
+    } finally {
+      setUpdatingFollowupId(null);
+    }
+  };
+
+  const handleQuickFollowupAction = async (
+    item: ApplicationFollowupRecord,
+    action: QuickFollowupAction
+  ) => {
+    if (!selectedApplication) return;
+    setUpdatingFollowupId(item.id);
+    const nowIso = new Date().toISOString();
+    try {
+      const updatedFollowup = await updateApplicationFollowup(
+        selectedApplication.id,
+        {
+          followupId: item.id,
+          status: "completed",
+          completedAt: nowIso,
+          applicationNote: action.note,
+        }
+      );
+      if (updatedFollowup.application) {
+        upsertApplicationInState(updatedFollowup.application);
+      }
+
+      let nextFollowup: ApplicationFollowupRecord | null = null;
+      if (action.rescheduleDays) {
+        nextFollowup = await createApplicationFollowup(
+          selectedApplication.id,
+          {
+            dueAt: new Date(
+              new Date(nowIso).getTime() +
+                action.rescheduleDays * 86_400_000
+            ).toISOString(),
+            reminderType: "check_in",
+            note: "Follow-up reminder rescheduled.",
+          }
+        );
+      }
+
+      setFollowupsState((prev) => {
+        const currentItems =
+          prev.appId === selectedApplication.id ? prev.items : [];
+        const updatedItems = currentItems.map((followup) =>
+          followup.id === item.id ? updatedFollowup : followup
+        );
+        return {
+          appId: selectedApplication.id,
+          items: nextFollowup
+            ? [nextFollowup, ...updatedItems]
+            : updatedItems,
+        };
+      });
+
+      toast({
+        title: action.note,
+        description: action.rescheduleDays
+          ? `Reminder completed and next check-in scheduled in ${action.rescheduleDays} days.`
+          : "Reminder completed and logged to the application timeline.",
+        tone: "accent",
+      });
+    } catch (err) {
+      toast({
+        title: "Could not log follow-up action",
         description: err instanceof Error ? err.message : "Request failed.",
         tone: "danger",
       });
@@ -1093,37 +1184,59 @@ export function ApplicationsWorkbench({
                             </div>
 
                             {!isClosed ? (
-                              <div className="flex items-center gap-1.5">
-                                <Button
-                                  variant="secondary"
-                                  size="sm"
-                                  className="h-7 px-2 text-[11px]"
-                                  loading={isUpdating}
-                                  onClick={() =>
-                                    void handleUpdateFollowupState(
-                                      item.id,
-                                      "complete"
-                                    )
-                                  }
-                                >
-                                  <Check className="h-3 w-3" aria-hidden="true" />
-                                  <span>Done</span>
-                                </Button>
-                                <Button
-                                  variant="ghost"
-                                  size="sm"
-                                  className="h-7 px-2 text-[11px]"
-                                  disabled={isUpdating}
-                                  onClick={() =>
-                                    void handleUpdateFollowupState(
-                                      item.id,
-                                      "dismiss"
-                                    )
-                                  }
-                                >
-                                  <X className="h-3 w-3" aria-hidden="true" />
-                                  <span>Dismiss</span>
-                                </Button>
+                              <div className="flex w-full flex-wrap items-center justify-between gap-2 border-t border-[#DAD9D2] pt-2">
+                                <span className="text-[11px] font-medium text-[#55584F]">
+                                  Quick log:
+                                </span>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {QUICK_FOLLOWUP_ACTIONS.map((quickAction) => (
+                                    <Button
+                                      key={quickAction.id}
+                                      variant="outline"
+                                      size="sm"
+                                      className="h-7 px-2 text-[11px]"
+                                      loading={isUpdating}
+                                      onClick={() =>
+                                        void handleQuickFollowupAction(
+                                          item,
+                                          quickAction
+                                        )
+                                      }
+                                    >
+                                      <span>{quickAction.label}</span>
+                                    </Button>
+                                  ))}
+                                  <Button
+                                    variant="secondary"
+                                    size="sm"
+                                    className="h-7 px-2 text-[11px]"
+                                    loading={isUpdating}
+                                    onClick={() =>
+                                      void handleUpdateFollowupState(
+                                        item.id,
+                                        "complete"
+                                      )
+                                    }
+                                  >
+                                    <Check className="h-3 w-3" aria-hidden="true" />
+                                    <span>Done</span>
+                                  </Button>
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    className="h-7 px-2 text-[11px]"
+                                    disabled={isUpdating}
+                                    onClick={() =>
+                                      void handleUpdateFollowupState(
+                                        item.id,
+                                        "dismiss"
+                                      )
+                                    }
+                                  >
+                                    <X className="h-3 w-3" aria-hidden="true" />
+                                    <span>Dismiss</span>
+                                  </Button>
+                                </div>
                               </div>
                             ) : null}
                           </div>

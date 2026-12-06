@@ -2,9 +2,11 @@ import {
   asRecord,
   formatSalaryRange,
   normalizeCompensationOverride,
+  normalizeLatestAts,
   normalizeLatestMatch,
   type AnalysisStatus,
   type CompensationOverrideItem,
+  type LatestAtsSummary,
   type LatestMatchDetail,
   type SalaryPeriod,
   type SalaryProvenance,
@@ -49,6 +51,7 @@ export interface OverviewRecommendationItem {
   weightsRenormalized: boolean;
   requirementCounts: OverviewRequirementCounts | null;
   latestMatch: LatestMatchDetail | null;
+  latestAts: LatestAtsSummary | null;
   userState: UserJobDiscoveryState | null;
 }
 
@@ -61,7 +64,8 @@ export interface NeedsAttentionItem {
     | "duplicate_candidate"
     | "profile_review"
     | "due_followup"
-    | "stale_application";
+    | "stale_application"
+    | "ats_mismatch";
   title: string;
   detail: string;
   href: string;
@@ -91,6 +95,15 @@ export interface OverviewScanStatus {
   latestDiscoveryScan: OverviewDiscoveryScanSummary | null;
 }
 
+export interface OverviewDueFollowup {
+  followupId: string;
+  applicationId: string;
+  jobTitle: string;
+  companyName: string;
+  dueAt: string;
+  note: string | null;
+}
+
 export interface OverviewPayload {
   activeProfileId: string | null;
   activeProfileName: string | null;
@@ -102,6 +115,7 @@ export interface OverviewPayload {
   actionAnalysisCap: number;
   recommendations: OverviewRecommendationItem[];
   needsAttention: NeedsAttentionItem[];
+  dueFollowups: OverviewDueFollowup[];
   scanStatus: OverviewScanStatus;
   hasProfileFacts: boolean;
   hasSearchProfiles: boolean;
@@ -326,6 +340,7 @@ export function normalizeRecommendationItem(
       rec.requirementCounts ?? rec.requirement_counts ?? rec.evidenceCounts
     ),
     latestMatch,
+    latestAts: normalizeLatestAts(rec.latestAts ?? rec.latest_ats),
     userState,
   };
 }
@@ -399,7 +414,8 @@ export function normalizeOverviewPayload(raw: unknown): OverviewPayload {
         kindRaw === "duplicate_candidate" ||
         kindRaw === "profile_review" ||
         kindRaw === "due_followup" ||
-        kindRaw === "stale_application"
+        kindRaw === "stale_application" ||
+        kindRaw === "ats_mismatch"
           ? kindRaw
           : "draft_review";
       needsAttention.push({
@@ -545,6 +561,41 @@ export function normalizeOverviewPayload(raw: unknown): OverviewPayload {
     }
   }
 
+  // Surface ATS diagnosis for top recommendations as calm, actionable attention items.
+  let addedAtsAttention = 0;
+  for (const rec of recommendations) {
+    if (addedAtsAttention >= 3) break;
+    const ats = rec.latestAts;
+    if (
+      !ats ||
+      (ats.status !== "below_threshold" && ats.status !== "mismatch")
+    ) {
+      continue;
+    }
+    const scoreText =
+      typeof ats.score === "number" && typeof ats.thresholdTarget === "number"
+        ? `${Math.round(ats.score)}/${Math.round(ats.thresholdTarget)}`
+        : null;
+    const reason = ats.diagnosis?.primaryReason
+      ? ats.diagnosis.primaryReason.replace(/_/g, " ")
+      : null;
+    needsAttention.push({
+      id: `ats-${ats.draftId}`,
+      kind: "ats_mismatch",
+      title:
+        ats.status === "mismatch"
+          ? `ATS mismatch on ${rec.title}`
+          : `ATS below threshold on ${rec.title}`,
+      detail:
+        [scoreText ? `Score ${scoreText}` : null, reason]
+          .filter(Boolean)
+          .join(" · ") || "Review the tailored draft before exporting.",
+      href: `/resumes/${encodeURIComponent(ats.draftId)}`,
+      severity: "warning",
+    });
+    addedAtsAttention += 1;
+  }
+
   const scanRec =
     asRecord(root.scanSummary) ?? asRecord(root.scanStatus) ?? root;
   const profileRec =
@@ -576,6 +627,27 @@ export function normalizeOverviewPayload(raw: unknown): OverviewPayload {
   const rawScanStatus = rawLatestScan
     ? pickString(rawLatestScan, ["status"])
     : null;
+  const attentionRec = asRecord(root.needsAttention);
+  const rawDueFollowups = Array.isArray(attentionRec?.dueFollowups)
+    ? attentionRec.dueFollowups
+    : [];
+  const dueFollowups: OverviewDueFollowup[] = rawDueFollowups
+    .map((raw): OverviewDueFollowup | null => {
+      const rec = asRecord(raw);
+      if (!rec) return null;
+      const followupId = pickString(rec, ["followupId", "id"]);
+      const applicationId = pickString(rec, ["applicationId"]);
+      if (!followupId || !applicationId) return null;
+      return {
+        followupId,
+        applicationId,
+        jobTitle: pickString(rec, ["jobTitle", "title"]) ?? "",
+        companyName: pickString(rec, ["companyName", "company"]) ?? "",
+        dueAt: pickString(rec, ["dueAt", "due_at"]) ?? "",
+        note: pickString(rec, ["note"]),
+      };
+    })
+    .filter((item): item is OverviewDueFollowup => item !== null);
   const latestDiscoveryScan: OverviewDiscoveryScanSummary | null =
     rawLatestScan && pickString(rawLatestScan, ["id"])
       ? {
@@ -636,6 +708,7 @@ export function normalizeOverviewPayload(raw: unknown): OverviewPayload {
       pickNumber(root, ["actionAnalysisCap", "maxJobsPerAnalysisAction"]) ?? 10,
     recommendations,
     needsAttention,
+    dueFollowups,
     scanStatus: {
       lastSuccessfulScanAt: pickString(scanRec, [
         "lastSuccessfulScanAt",

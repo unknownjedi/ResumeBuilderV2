@@ -12,6 +12,7 @@ import {
   Building2,
   CheckCircle2,
   Clock,
+  Download,
   ExternalLink,
   EyeOff,
   FileText,
@@ -59,6 +60,7 @@ import { tailorResumeForJob } from "@/features/resume-builder/api";
 import {
   analyzeJob,
   deleteCompensationOverride,
+  exportJobPacket,
   getJobDetail,
   recomputeJobMatch,
   updateJobRequirement,
@@ -301,6 +303,7 @@ export function JobDetailView({
   // Resume & Application workflow actions
   const [tailoringResume, setTailoringResume] = React.useState(false);
   const [preparingApplication, setPreparingApplication] = React.useState(false);
+  const [exportingPacket, setExportingPacket] = React.useState(false);
   const [openingAppliedModal, setOpeningAppliedModal] = React.useState(false);
   const [activeApplication, setActiveApplication] =
     React.useState<ApplicationRecord | null>(null);
@@ -760,6 +763,28 @@ export function JobDetailView({
     }
   };
 
+  const handleExportPacket = async () => {
+    setExportingPacket(true);
+    try {
+      const filename = await exportJobPacket(job.id, {
+        searchProfileId: activeProfileId ?? null,
+      });
+      toast({
+        title: "Application packet exported",
+        description: filename,
+        tone: "accent",
+      });
+    } catch (err) {
+      toast({
+        title: "Could not export packet",
+        description: err instanceof Error ? err.message : "Request failed.",
+        tone: "danger",
+      });
+    } finally {
+      setExportingPacket(false);
+    }
+  };
+
   const handlePrepareApplication = async () => {
     setPreparingApplication(true);
     try {
@@ -914,6 +939,30 @@ export function JobDetailView({
           ) : null}
         </div>
 
+        {job.hardFilterStatus === "excluded" &&
+        job.latestMatch?.hardFilterReasonText ? (
+          <div className="flex items-start gap-2 rounded-[4px] border border-[var(--border)] bg-[var(--canvas)] px-2.5 py-1.5 text-[12px] text-[var(--text-secondary)]">
+            <AlertTriangle
+              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--warning)]"
+              aria-hidden="true"
+            />
+            <div>
+              <span className="font-medium text-[var(--text-primary)]">
+                Excluded by profile filters:
+              </span>{" "}
+              <span>{job.latestMatch.hardFilterReasonText}</span>
+            </div>
+          </div>
+        ) : job.hardFilterStatus === "pending_analysis" &&
+          job.latestMatch?.hardFilterPendingReasons.length ? (
+          <p className="text-[12px] text-[var(--text-secondary)]">
+            Pending analysis:{" "}
+            {job.latestMatch.hardFilterPendingReasons
+              .map((reason) => reason.replace(/_/g, " "))
+              .join(" · ")}
+          </p>
+        ) : null}
+
         <div>
           <h2
             className={cn(
@@ -1011,6 +1060,17 @@ export function JobDetailView({
           </Button>
 
           <Button
+            variant="secondary"
+            size="md"
+            loading={exportingPacket}
+            disabled={pendingAction || exportingPacket}
+            onClick={() => void handleExportPacket()}
+          >
+            <Download className="h-4 w-4" aria-hidden="true" />
+            Export packet (.zip)
+          </Button>
+
+          <Button
             variant="outline"
             size="md"
             loading={openingAppliedModal}
@@ -1104,6 +1164,103 @@ export function JobDetailView({
         </div>
       ) : null}
 
+      {job.latestAts &&
+      (job.latestAts.status === "mismatch" ||
+        job.latestAts.status === "below_threshold") ? (
+        (() => {
+          const ats = job.latestAts;
+          if (!ats) return null;
+          const scoreText =
+            typeof ats.score === "number"
+              ? typeof ats.thresholdTarget === "number"
+                ? `${Math.round(ats.score)}/${Math.round(ats.thresholdTarget)}`
+                : `${Math.round(ats.score)}`
+              : null;
+          const missingTerms = Array.from(
+            new Set([
+              ...(ats.diagnosis?.unmatchedRequiredKeywords ?? []),
+              ...(ats.diagnosis?.unmatchedPreferredKeywords ?? []),
+            ])
+          ).slice(0, 8);
+          return (
+            <div
+              role="status"
+              className="space-y-1.5 rounded-[6px] border border-[#DFC99B] bg-[#F5EFE2] px-3.5 py-2.5 text-[13px] text-[var(--text-primary)]"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <AlertTriangle
+                  className="h-4 w-4 shrink-0 text-[var(--warning)]"
+                  aria-hidden="true"
+                />
+                <span className="font-medium">ATS check needs attention</span>
+                {scoreText ? (
+                  <span className="font-data text-[12px] font-semibold">
+                    Score {scoreText}
+                  </span>
+                ) : null}
+                <Badge tone="warning">
+                  {ats.status === "mismatch" ? "Mismatch" : "Below threshold"}
+                </Badge>
+                {ats.passNumber ? (
+                  <span className="font-data text-[11px] text-[var(--text-tertiary)]">
+                    pass {ats.passNumber}
+                  </span>
+                ) : null}
+              </div>
+              {ats.diagnosis?.plainLanguageSummary ? (
+                <p className="text-[var(--text-secondary)]">
+                  {ats.diagnosis.plainLanguageSummary}
+                </p>
+              ) : null}
+              {missingTerms.length > 0 ? (
+                <p className="text-[12px] text-[var(--text-secondary)]">
+                  <span className="font-medium text-[var(--text-primary)]">
+                    Missing terms:
+                  </span>{" "}
+                  {missingTerms.join(", ")}
+                </p>
+              ) : null}
+              {ats.diagnosis?.recommendation ? (
+                <p className="text-[12px] text-[var(--text-secondary)]">
+                  <span className="font-medium text-[var(--text-primary)]">
+                    Recommendation:
+                  </span>{" "}
+                  {ats.diagnosis.recommendation}
+                </p>
+              ) : null}
+              <Link
+                href={`/resumes/${encodeURIComponent(ats.draftId)}`}
+                className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--accent)] hover:underline"
+              >
+                Open tailored resume draft
+                <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+              </Link>
+            </div>
+          );
+        })()
+      ) : job.latestAts && job.latestAts.status === "threshold_met" ? (
+        <div className="flex flex-wrap items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+          <ShieldCheck
+            className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]"
+            aria-hidden="true"
+          />
+          <span>
+            ATS threshold met
+            {typeof job.latestAts.score === "number" &&
+            typeof job.latestAts.thresholdTarget === "number"
+              ? ` (${Math.round(job.latestAts.score)}/${Math.round(job.latestAts.thresholdTarget)})`
+              : ""}
+            .
+          </span>
+          <Link
+            href={`/resumes/${encodeURIComponent(job.latestAts.draftId)}`}
+            className="font-medium text-[var(--accent)] hover:underline"
+          >
+            Open draft
+          </Link>
+        </div>
+      ) : null}
+
       {/* Score Breakdown & Analysis Controls */}
       <section
         aria-labelledby="score-breakdown-heading"
@@ -1191,7 +1348,8 @@ export function JobDetailView({
                 : "Basic relevance"}
             </div>
             <p className="mt-0.5 text-[11px] text-[var(--text-tertiary)]">
-              {job.latestMatch?.renormalized
+              {job.latestMatch?.renormalized &&
+              job.latestMatch.omittedFactors.length > 0
                 ? `Renormalized (${job.latestMatch.omittedFactors.join(", ")} omitted)`
                 : "Weighted across available ranking factors."}
             </p>

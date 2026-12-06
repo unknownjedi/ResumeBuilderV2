@@ -362,6 +362,7 @@ export const atsEvaluations = sqliteTable(
     parseWarningsJson: text("parse_warnings_json").notNull().default("[]"),
     mismatchDiagnosisJson: text("mismatch_diagnosis_json"),
     evidenceUsedJson: text("evidence_used_json").notNull().default("[]"),
+    resolvedKeywordsJson: text("resolved_keywords_json").notNull().default("{}"),
     createdAt: text("created_at").notNull(),
   },
   (t) => [

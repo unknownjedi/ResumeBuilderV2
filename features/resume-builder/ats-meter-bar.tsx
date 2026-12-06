@@ -67,8 +67,22 @@ export function AtsMeterBar({
       ...(evaluation?.missingRequired ?? []),
       ...(evaluation?.missingPreferred ?? []),
       ...(evaluation?.mismatchDiagnosis?.unmatchedRequiredKeywords ?? []),
+      ...(evaluation?.mismatchDiagnosis?.unmatchedPreferredKeywords ?? []),
     ])
   );
+
+  const primaryReasonLabel = React.useMemo(() => {
+    const reason = evaluation?.mismatchDiagnosis?.primaryReason ?? "";
+    const labels: Record<string, string> = {
+      threshold_met: "ATS threshold met",
+      seniority_mismatch: "Seniority mismatch",
+      hard_skill_gap: "Missing hard skills",
+      domain_experience_gap: "Domain experience gap",
+      insufficient_master_evidence: "Insufficient verified evidence",
+      structural_constraint: "Structural / parse constraint",
+    };
+    return labels[reason] ?? reason;
+  }, [evaluation?.mismatchDiagnosis?.primaryReason]);
 
   const scorePercent =
     effectiveScore !== null
@@ -195,7 +209,7 @@ export function AtsMeterBar({
                 aria-hidden="true"
               />
               <span className="font-semibold">
-                {evaluation.mismatchDiagnosis?.primaryReason ??
+                {primaryReasonLabel ||
                   `Score ${Math.round(evaluation.compositeScore)} is below the ${Math.round(thresholdTarget)} target`}
               </span>
               {missingKeywords.length > 0 ? (

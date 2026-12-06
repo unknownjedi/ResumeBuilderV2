@@ -33,15 +33,46 @@ export interface MasterBulletPickerDrawerProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   targetEntryLabel: string | null;
+  targetEntryId: string | null;
+  excludedItemKeys?: string[];
   profile: CareerProfilePayload | null;
   bulletVariants: BulletVariantItem[];
   loading: boolean;
   onInsertBullet: (text: string, evidenceRefs: ResumeEvidenceRef[]) => void;
 }
 
+interface PickerTarget {
+  itemType: "experience" | "project" | "achievement";
+  itemId: string;
+}
+
+function resolvePickerTarget(entryId: string | null | undefined): PickerTarget | null {
+  if (!entryId) return null;
+  if (entryId.startsWith("entry-exp-")) {
+    return { itemType: "experience", itemId: entryId.slice("entry-exp-".length) };
+  }
+  if (entryId.startsWith("entry-proj-")) {
+    return { itemType: "project", itemId: entryId.slice("entry-proj-".length) };
+  }
+  if (entryId === "entry-achievements-1") {
+    return { itemType: "achievement", itemId: "" };
+  }
+  return null;
+}
+
+function isExcluded(
+  excludedItemKeys: readonly string[],
+  itemType: string,
+  itemId: string
+): boolean {
+  return excludedItemKeys.includes(`${itemType}:${itemId}`);
+}
+
 function buildMasterChoices(
   profile: CareerProfilePayload | null,
-  bulletVariants: BulletVariantItem[]
+  bulletVariants: BulletVariantItem[],
+  target: PickerTarget | null,
+  excludedItemKeys: readonly string[]
 ): MasterBulletChoice[] {
   if (!profile) return [];
 
@@ -81,6 +112,16 @@ function buildMasterChoices(
 
   for (const variant of bulletVariants) {
     if (variant.verificationStatus !== "verified") continue;
+    if (
+      target &&
+      (variant.parentType !== target.itemType ||
+        (target.itemId !== "" && variant.parentId !== target.itemId))
+    ) {
+      continue;
+    }
+    if (isExcluded(excludedItemKeys, variant.parentType, variant.parentId)) {
+      continue;
+    }
     let parentLabel = variant.variantLabel;
     if (variant.parentType === "experience") {
       const exp = verifiedExpById.get(variant.parentId);
@@ -115,6 +156,16 @@ function buildMasterChoices(
   }
 
   for (const ach of verifiedAchById.values()) {
+    if (isExcluded(excludedItemKeys, "achievement", ach.id)) continue;
+    if (target) {
+      if (target.itemType === "experience") {
+        if (ach.experienceId !== target.itemId) continue;
+      } else if (target.itemType === "project") {
+        if (ach.projectId !== target.itemId) continue;
+      } else if (target.itemType === "achievement") {
+        if (ach.experienceId || ach.projectId) continue;
+      }
+    }
     const parentExp = ach.experienceId ? verifiedExpById.get(ach.experienceId) : null;
     const parentProj = ach.projectId ? verifiedProjById.get(ach.projectId) : null;
     const subtitle = parentExp
@@ -141,6 +192,10 @@ function buildMasterChoices(
   }
 
   for (const exp of verifiedExpById.values()) {
+    if (target && (target.itemType !== "experience" || target.itemId !== exp.id)) {
+      continue;
+    }
+    if (isExcluded(excludedItemKeys, "experience", exp.id)) continue;
     if (!exp.description?.trim()) continue;
     choices.push({
       id: `experience:${exp.id}`,
@@ -160,6 +215,10 @@ function buildMasterChoices(
   }
 
   for (const proj of verifiedProjById.values()) {
+    if (target && (target.itemType !== "project" || target.itemId !== proj.id)) {
+      continue;
+    }
+    if (isExcluded(excludedItemKeys, "project", proj.id)) continue;
     const text = (proj.outcomes || proj.description || proj.roleContribution || "").trim();
     if (!text) continue;
     choices.push({
@@ -186,6 +245,8 @@ export function MasterBulletPickerDrawer({
   open,
   onOpenChange,
   targetEntryLabel,
+  targetEntryId,
+  excludedItemKeys = [],
   profile,
   bulletVariants,
   loading,
@@ -196,9 +257,14 @@ export function MasterBulletPickerDrawer({
     "all" | "variant" | "achievement" | "experience" | "project"
   >("all");
 
+  const target = React.useMemo(
+    () => resolvePickerTarget(targetEntryId),
+    [targetEntryId]
+  );
+
   const allChoices = React.useMemo(
-    () => buildMasterChoices(profile, bulletVariants),
-    [profile, bulletVariants]
+    () => buildMasterChoices(profile, bulletVariants, target, excludedItemKeys),
+    [profile, bulletVariants, target, excludedItemKeys]
   );
 
   const filteredChoices = React.useMemo(() => {

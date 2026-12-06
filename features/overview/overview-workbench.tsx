@@ -37,6 +37,7 @@ import {
   formatShortDate,
   formatWorkplaceLabel,
   isSafeExternalHttpUrl,
+  type LatestAtsSummary,
 } from "@/features/job-discovery/types";
 import {
   analyzeTopCandidates,
@@ -48,6 +49,7 @@ import {
   getOverviewSalaryDisplay,
   type NeedsAttentionItem,
   type OverviewDiscoveryScanSummary,
+  type OverviewDueFollowup,
   type OverviewPayload,
   type OverviewRecommendationItem,
 } from "./types";
@@ -95,6 +97,24 @@ function attentionTone(severity: NeedsAttentionItem["severity"]): BadgeTone {
       return "warning";
     case "neutral":
       return "neutral";
+  }
+}
+
+function atsStatusMeta(status: LatestAtsSummary["status"]): {
+  label: string;
+  tone: BadgeTone;
+  met: boolean;
+} {
+  switch (status) {
+    case "threshold_met":
+      return { label: "ATS threshold met", tone: "accent", met: true };
+    case "mismatch":
+      return { label: "ATS mismatch", tone: "warning", met: false };
+    case "below_threshold":
+      return { label: "ATS below threshold", tone: "warning", met: false };
+    case "pending":
+    default:
+      return { label: "ATS pending", tone: "neutral", met: false };
   }
 }
 
@@ -219,6 +239,9 @@ export function OverviewWorkbench() {
   const [pendingStateIds, setPendingStateIds] = React.useState<
     Record<string, boolean>
   >({});
+  const [quickFollowupBusy, setQuickFollowupBusy] = React.useState<
+    string | null
+  >(null);
 
   const fetchOverview = React.useCallback(
     async (quiet = false) => {
@@ -236,6 +259,47 @@ export function OverviewWorkbench() {
       }
     },
     [activeProfileId]
+  );
+
+  const handleQuickFollowup = React.useCallback(
+    async (followup: OverviewDueFollowup, note: string) => {
+      setQuickFollowupBusy(followup.followupId);
+      try {
+        const response = await fetch(
+          `/api/applications/${encodeURIComponent(followup.applicationId)}/followups`,
+          {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "application/json",
+            },
+            body: JSON.stringify({
+              followupId: followup.followupId,
+              completedAt: new Date().toISOString(),
+              applicationNote: note,
+            }),
+          }
+        );
+        if (!response.ok) {
+          throw new Error(`Could not log follow-up (HTTP ${response.status}).`);
+        }
+        toast({
+          title: "Follow-up logged",
+          description: note,
+          tone: "accent",
+        });
+        await fetchOverview(true);
+      } catch (err) {
+        toast({
+          title: "Could not log follow-up",
+          description: err instanceof Error ? err.message : "Request failed.",
+          tone: "danger",
+        });
+      } finally {
+        setQuickFollowupBusy(null);
+      }
+    },
+    [fetchOverview, toast]
   );
 
   React.useEffect(() => {
@@ -814,6 +878,50 @@ export function OverviewWorkbench() {
                             {factorNote}
                           </p>
                         ) : null}
+
+                        {item.latestAts && item.latestAts.status !== "pending"
+                          ? (() => {
+                              const ats = item.latestAts;
+                              const meta = atsStatusMeta(ats.status);
+                              const scoreText =
+                                typeof ats.score === "number"
+                                  ? typeof ats.thresholdTarget === "number"
+                                    ? `${Math.round(ats.score)}/${Math.round(ats.thresholdTarget)}`
+                                    : `${Math.round(ats.score)}`
+                                  : null;
+                              const reason = ats.diagnosis?.primaryReason
+                                ? ats.diagnosis.primaryReason.replace(/_/g, " ")
+                                : null;
+                              return (
+                                <div
+                                  className={cn(
+                                    "flex flex-wrap items-center gap-x-2 gap-y-1 rounded-[4px] border px-2 py-1 text-[11px]",
+                                    meta.met
+                                      ? "border-[#C4D6CA] bg-[var(--accent-soft)]"
+                                      : "border-[#DFC99B] bg-[#F5EFE2]"
+                                  )}
+                                >
+                                  {scoreText ? (
+                                    <span className="font-data font-semibold text-[var(--text-primary)]">
+                                      ATS {scoreText}
+                                    </span>
+                                  ) : null}
+                                  <Badge tone={meta.tone}>{meta.label}</Badge>
+                                  {!meta.met && reason ? (
+                                    <span className="text-[var(--text-secondary)]">
+                                      {reason}
+                                    </span>
+                                  ) : null}
+                                  <Link
+                                    href={`/resumes/${encodeURIComponent(ats.draftId)}`}
+                                    className="font-medium text-[var(--accent)] hover:underline"
+                                  >
+                                    Open draft
+                                  </Link>
+                                </div>
+                              );
+                            })()
+                          : null}
                       </div>
                     </div>
 
@@ -981,6 +1089,74 @@ export function OverviewWorkbench() {
               ))}
             </div>
           )}
+
+          {overview && overview.dueFollowups.length > 0 ? (
+            <div className="space-y-2 rounded-[8px] border border-[#DFC99B] bg-[#F5EFE2] p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[12px] font-semibold text-[var(--warning)]">
+                  Due follow-ups
+                </span>
+                <Badge tone="warning" className="text-[10px]">
+                  {overview.dueFollowups.length}
+                </Badge>
+              </div>
+              {overview.dueFollowups.slice(0, 3).map((followup) => (
+                <div
+                  key={followup.followupId}
+                  className="rounded-[6px] border border-[#DFC99B] bg-[#FBFAF7] p-2.5"
+                >
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <span className="text-[12px] font-medium text-[#22231F]">
+                      {followup.jobTitle}
+                      {followup.companyName ? ` · ${followup.companyName}` : ""}
+                    </span>
+                    <span className="font-data text-[10px] text-[#6B5A35]">
+                      {followup.dueAt ? formatShortDate(followup.dueAt) : ""}
+                    </span>
+                  </div>
+                  {followup.note ? (
+                    <p className="mt-0.5 text-[11px] text-[#6B5A35]">
+                      {followup.note}
+                    </p>
+                  ) : null}
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      className="h-7 px-2 text-[11px]"
+                      loading={
+                        quickFollowupBusy === followup.followupId
+                      }
+                      onClick={() =>
+                        void handleQuickFollowup(
+                          followup,
+                          "Sent LinkedIn/recruiter follow-up"
+                        )
+                      }
+                    >
+                      Sent LinkedIn/recruiter follow-up
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      className="h-7 px-2 text-[11px]"
+                      loading={
+                        quickFollowupBusy === followup.followupId
+                      }
+                      onClick={() =>
+                        void handleQuickFollowup(
+                          followup,
+                          "Recruiter screen scheduled"
+                        )
+                      }
+                    >
+                      Recruiter screen scheduled
+                    </Button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : null}
 
           {/* Compact Source Summary */}
           {overview ? (

@@ -22,10 +22,13 @@ import {
   type PaperSize,
 } from "../ai/schemas/resume-generation";
 import {
+  APPLICATION_PROMPT_LABELS,
+  canonicalizeApplicationPromptKey,
   DEFAULT_RESUME_TEMPLATE_SETTINGS,
   generateApplicationAnswersDraft,
   generateCoverLetterDraft,
   MaterialsGenerationError,
+  normalizeApplicationPromptText,
   type ApplicationAnswerPromptInput,
   type MaterialGenerationMode,
 } from "../ai/workflows/generate-materials";
@@ -179,13 +182,66 @@ export const UpdateApplicationAnswerSchema = z
   })
   .strict();
 
-const STANDARD_PROMPT_LABELS: Record<string, string> = {
-  why_interested: "Why are you interested in this role?",
-  why_this_role: "Why are you interested in this role?",
-  why_company: "Why this company?",
-  why_good_fit: "Why are you a good fit for this role?",
-  relevant_experience: "Describe your most relevant experience for this role.",
-};
+const STANDARD_PROMPT_LABELS: Record<string, string> = APPLICATION_PROMPT_LABELS;
+
+function normalizeAnswerPromptText(promptText: string): string {
+  return promptText
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+/**
+ * Collapses legacy duplicate answer rows created before prompt-key
+ * canonicalization. Prefers a filled answer and then the most recently updated
+ * row, while preserving the original creation order for display.
+ */
+function dedupeApplicationAnswerRows<
+  T extends {
+    promptKey: string;
+    promptText: string;
+    answerText: string;
+    createdAt: string;
+    updatedAt: string;
+  }
+>(rows: readonly T[]): T[] {
+  const result: T[] = [];
+  const byCanonicalKey = new Map<string, T>();
+  const byPromptText = new Map<string, T>();
+
+  const isNewer = (candidate: T, existing: T): boolean => {
+    const candidateFilled = candidate.answerText.trim().length > 0;
+    const existingFilled = existing.answerText.trim().length > 0;
+    if (candidateFilled !== existingFilled) return candidateFilled;
+    const candidateTime = Date.parse(candidate.updatedAt || candidate.createdAt);
+    const existingTime = Date.parse(existing.updatedAt || existing.createdAt);
+    if (Number.isFinite(candidateTime) && Number.isFinite(existingTime)) {
+      return candidateTime > existingTime;
+    }
+    return false;
+  };
+
+  for (const row of rows) {
+    const canonicalKey = canonicalizeApplicationPromptKey(row.promptKey);
+    const textKey = normalizeAnswerPromptText(row.promptText);
+    const existing =
+      byCanonicalKey.get(canonicalKey) ?? byPromptText.get(textKey) ?? null;
+    if (!existing) {
+      result.push(row);
+      byCanonicalKey.set(canonicalKey, row);
+      byPromptText.set(textKey, row);
+      continue;
+    }
+    if (isNewer(row, existing)) {
+      const index = result.indexOf(existing);
+      if (index >= 0) result[index] = row;
+      byCanonicalKey.set(canonicalKey, row);
+      byPromptText.set(textKey, row);
+    }
+  }
+  return result;
+}
 
 export interface CoverLetterDetail {
   id: string;
@@ -864,7 +920,9 @@ export function getApplicationDetail(
     .orderBy(asc(applicationAnswers.createdAt))
     .all();
 
-  const hydratedAnswers = answerRows.map(hydrateApplicationAnswerRow);
+  const hydratedAnswers = dedupeApplicationAnswerRows(answerRows).map(
+    hydrateApplicationAnswerRow
+  );
 
   return {
     id: app.id,
@@ -2154,16 +2212,20 @@ function resolvePromptList(
   input: GenerateAndSaveApplicationAnswersInput
 ): ApplicationAnswerPromptInput[] | undefined {
   if (input.prompts && input.prompts.length > 0) {
-    return input.prompts;
+    return input.prompts.map((prompt) => ({
+      promptKey: canonicalizeApplicationPromptKey(prompt.promptKey),
+      promptText: prompt.promptText.trim(),
+    }));
   }
   const collected: ApplicationAnswerPromptInput[] = [];
   if (input.promptKeys && input.promptKeys.length > 0) {
     for (const key of input.promptKeys) {
       const trimmedKey = key.trim();
       if (!trimmedKey) continue;
+      const canonicalKey = canonicalizeApplicationPromptKey(trimmedKey);
       collected.push({
-        promptKey: trimmedKey,
-        promptText: STANDARD_PROMPT_LABELS[trimmedKey] ?? trimmedKey,
+        promptKey: canonicalKey,
+        promptText: STANDARD_PROMPT_LABELS[canonicalKey] ?? trimmedKey,
       });
     }
   }
@@ -2243,11 +2305,50 @@ export async function generateAndSaveApplicationAnswers(
           )
         )
         .all();
-      const existingByKey = new Map(existingRows.map((r) => [r.promptKey, r]));
+      const existingByKey = new Map<string, (typeof existingRows)[number]>();
+      const existingByCanonicalKey = new Map<
+        string,
+        (typeof existingRows)[number]
+      >();
+      for (const row of existingRows) {
+        if (!existingByKey.has(row.promptKey)) {
+          existingByKey.set(row.promptKey, row);
+        }
+        const canonicalKey = canonicalizeApplicationPromptKey(row.promptKey);
+        if (!existingByCanonicalKey.has(canonicalKey)) {
+          existingByCanonicalKey.set(canonicalKey, row);
+        }
+      }
+      const existingByPromptText = new Map<
+        string,
+        (typeof existingRows)[number]
+      >();
+      for (const row of existingRows) {
+        const textKey = normalizeApplicationPromptText(row.promptText);
+        if (textKey && !existingByPromptText.has(textKey)) {
+          existingByPromptText.set(textKey, row);
+        }
+      }
 
       const ids: string[] = [];
+      const seenGeneratedText = new Set<string>();
       for (const item of generated.items) {
-        const existing = existingByKey.get(item.promptKey);
+        const canonicalPromptKey = canonicalizeApplicationPromptKey(
+          item.promptKey
+        );
+        const promptTextKey = normalizeApplicationPromptText(item.promptText);
+        if (promptTextKey && seenGeneratedText.has(promptTextKey)) {
+          continue;
+        }
+        if (promptTextKey) seenGeneratedText.add(promptTextKey);
+
+        const existing =
+          existingByKey.get(item.promptKey) ??
+          existingByKey.get(canonicalPromptKey) ??
+          existingByCanonicalKey.get(canonicalPromptKey) ??
+          (promptTextKey
+            ? existingByPromptText.get(promptTextKey) ?? null
+            : null);
         const evidenceRefsJson = JSON.stringify(item.evidenceRefs);
         const answerText = item.requiresHumanInput ? "" : item.answerText;
         const contentHash = item.requiresHumanInput
@@ -2266,6 +2367,7 @@ export async function generateAndSaveApplicationAnswers(
           tx.update(applicationAnswers)
             .set({
               applicationId: linkedAppId ?? existing.applicationId,
+              promptKey: canonicalPromptKey,
               promptText: item.promptText,
               answerText,
               evidenceRefsJson,
@@ -2278,6 +2380,10 @@ export async function generateAndSaveApplicationAnswers(
             })
             .where(eq(applicationAnswers.id, existing.id))
             .run();
+          existingByKey.set(item.promptKey, existing);
+          existingByKey.set(canonicalPromptKey, existing);
+          existingByCanonicalKey.set(canonicalPromptKey, existing);
+          if (promptTextKey) existingByPromptText.set(promptTextKey, existing);
           ids.push(existing.id);
         } else {
           const newId = crypto.randomUUID();
@@ -2287,7 +2393,7 @@ export async function generateAndSaveApplicationAnswers(
               jobId: canonicalJob.id,
               searchProfileId: searchProfile.id,
               applicationId: linkedAppId,
-              promptKey: item.promptKey,
+              promptKey: canonicalPromptKey,
               promptText: item.promptText,
               answerText,
               evidenceRefsJson,
@@ -2300,6 +2406,27 @@ export async function generateAndSaveApplicationAnswers(
               updatedAt: nowIso,
             })
             .run();
+          const inserted: typeof applicationAnswers.$inferSelect = {
+            id: newId,
+            jobId: canonicalJob.id,
+            searchProfileId: searchProfile.id,
+            applicationId: linkedAppId,
+            promptKey: canonicalPromptKey,
+            promptText: item.promptText,
+            answerText,
+            evidenceRefsJson,
+            modelProvider: generated.modelProvider,
+            modelName: generated.modelName,
+            promptVersion: generated.promptVersion,
+            userEditedState: "generated",
+            contentHash,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          existingByKey.set(item.promptKey, inserted);
+          existingByKey.set(canonicalPromptKey, inserted);
+          existingByCanonicalKey.set(canonicalPromptKey, inserted);
+          if (promptTextKey) existingByPromptText.set(promptTextKey, inserted);
           ids.push(newId);
         }
       }
@@ -2450,12 +2577,14 @@ export function exportApplicationAnswers(input: {
     format: input.format,
   });
   const db = input.db ?? getDb();
-  const rows = db
-    .select()
-    .from(applicationAnswers)
-    .where(inArray(applicationAnswers.id, parsed.answerIds))
-    .orderBy(asc(applicationAnswers.createdAt))
-    .all();
+  const rows = dedupeApplicationAnswerRows(
+    db
+      .select()
+      .from(applicationAnswers)
+      .where(inArray(applicationAnswers.id, parsed.answerIds))
+      .orderBy(asc(applicationAnswers.createdAt))
+      .all()
+  );
 
   if (rows.length === 0) {
     throw new ApplicationServiceError(
@@ -2537,13 +2666,51 @@ export interface BundleApplicationPacketResult {
   mimeType: "application/zip";
 }
 
-function sanitizeZipSlug(raw: string): string {
-  const cleaned = raw
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 48);
-  return cleaned || "application";
+const PACKET_COMPONENT_MAX_LENGTH = 60;
+const PACKET_BASE_MAX_LENGTH = 160;
+
+function sanitizePacketComponent(
+  raw: string | null | undefined,
+  fallback: string
+): string {
+  if (!raw) return fallback;
+  const normalized = raw
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "");
+  const words = normalized
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (words.length === 0) return fallback;
+
+  let result = "";
+  for (const word of words) {
+    const candidate = result ? `${result}_${word}` : word;
+    if (candidate.length > PACKET_COMPONENT_MAX_LENGTH) break;
+    result = candidate;
+  }
+  if (!result) {
+    result = words.join("_").slice(0, PACKET_COMPONENT_MAX_LENGTH);
+  }
+  return result.replace(/^_+|_+$/g, "") || fallback;
+}
+
+function buildPacketBaseName(
+  parts: Array<string | null | undefined>
+): string {
+  const components = [
+    sanitizePacketComponent(parts[0], "Candidate"),
+    sanitizePacketComponent(parts[1], "Company"),
+    sanitizePacketComponent(parts[2], "Role"),
+  ];
+  const base = components.join("_");
+  if (base.length <= PACKET_BASE_MAX_LENGTH) return base;
+  const sliced = base.slice(0, PACKET_BASE_MAX_LENGTH);
+  const lastBreak = sliced.lastIndexOf("_");
+  return (
+    lastBreak > 0 ? sliced.slice(0, lastBreak) : sliced
+  ).replace(/_+$/g, "");
 }
 
 function tryReadCachedVersionExport(
@@ -2698,10 +2865,17 @@ export async function bundleApplicationPacketZip(
     );
   }
 
+  const packetBaseName = buildPacketBaseName([
+    resumeDoc.header.fullName,
+    job?.companyName,
+    job?.title,
+  ]);
+
   const zip = new JSZip();
   const includedFiles: string[] = [];
 
   // Resume DOCX
+  const resumeDocxName = `${packetBaseName}_Resume.docx`;
   const cachedResumeDocx = tryReadCachedVersionExport(
     db,
     versionRow.id,
@@ -2711,11 +2885,12 @@ export async function bundleApplicationPacketZip(
   const resumeDocxBuf =
     cachedResumeDocx ??
     (await exportResumeToDocxBuffer(resumeDoc, resumeSettings));
-  zip.file("resume.docx", resumeDocxBuf);
-  includedFiles.push("resume.docx");
+  zip.file(resumeDocxName, resumeDocxBuf);
+  includedFiles.push(resumeDocxName);
 
   // Resume PDF
   if (includePdf) {
+    const resumePdfName = `${packetBaseName}_Resume.pdf`;
     const cachedResumePdf = tryReadCachedVersionExport(
       db,
       versionRow.id,
@@ -2730,8 +2905,8 @@ export async function bundleApplicationPacketZip(
         }),
         resumeSettings.paperSize
       ));
-    zip.file("resume.pdf", resumePdfBuf);
-    includedFiles.push("resume.pdf");
+    zip.file(resumePdfName, resumePdfBuf);
+    includedFiles.push(resumePdfName);
   }
 
   // 2. Optional Cover Letter (DOCX + PDF)
@@ -2781,21 +2956,23 @@ export async function bundleApplicationPacketZip(
     });
     const meta = renderCoverLetterMeta(db, job, coverLetterRow.createdAt);
 
+    const clDocxName = `${packetBaseName}_Cover_Letter.docx`;
     const clDocxBuf = await exportCoverLetterToDocxBuffer(
       clContent,
       meta,
       clSettings
     );
-    zip.file("cover-letter.docx", clDocxBuf);
-    includedFiles.push("cover-letter.docx");
+    zip.file(clDocxName, clDocxBuf);
+    includedFiles.push(clDocxName);
 
     if (includePdf) {
+      const clPdfName = `${packetBaseName}_Cover_Letter.pdf`;
       const clPdfBuf = await exportHtmlToPdfBuffer(
         renderCoverLetterHtml(clContent, meta, clSettings),
         clSettings.paperSize
       );
-      zip.file("cover-letter.pdf", clPdfBuf);
-      includedFiles.push("cover-letter.pdf");
+      zip.file(clPdfName, clPdfBuf);
+      includedFiles.push(clPdfName);
     }
   }
 
@@ -2812,7 +2989,8 @@ export async function bundleApplicationPacketZip(
     .orderBy(asc(applicationAnswers.createdAt))
     .all();
 
-  const exportableAnswers = answerRows.filter((row) => {
+  const exportableAnswers = dedupeApplicationAnswerRows(answerRows).filter(
+    (row) => {
     const sensitivity = isSensitiveApplicationPrompt(row.promptText);
     if (sensitivity.sensitive && !row.answerText.trim()) {
       return false;
@@ -2828,8 +3006,11 @@ export async function bundleApplicationPacketZip(
     for (const ans of exportableAnswers) {
       mdLines.push(`## ${ans.promptText}`, "", ans.answerText.trim(), "");
     }
-    zip.file("application-answers.md", Buffer.from(mdLines.join("\n"), "utf-8"));
-    includedFiles.push("application-answers.md");
+    zip.file(
+      `${packetBaseName}_Application_Answers.md`,
+      Buffer.from(mdLines.join("\n"), "utf-8")
+    );
+    includedFiles.push(`${packetBaseName}_Application_Answers.md`);
   }
 
   const buffer = await zip.generateAsync({
@@ -2837,12 +3018,9 @@ export async function bundleApplicationPacketZip(
     compression: "DEFLATE",
   });
 
-  const companySlug = sanitizeZipSlug(job?.companyName ?? "company");
-  const roleSlug = sanitizeZipSlug(job?.title ?? "role");
-
   return {
     buffer,
-    filename: `${companySlug}-${roleSlug}-packet.zip`,
+    filename: `${packetBaseName}_Packet.zip`,
     includedFiles,
     mimeType: "application/zip",
   };
@@ -2862,6 +3040,7 @@ export const UpdateApplicationFollowupSchema = z
     dueAt: z.string().trim().min(1).max(64).optional(),
     reminderType: z.string().trim().min(1).max(64).optional(),
     note: z.string().trim().max(4000).nullable().optional(),
+    applicationNote: z.string().trim().max(4000).nullable().optional(),
     status: z.enum(["completed", "dismissed", "pending"]).optional(),
     completed: z.boolean().optional(),
     dismissed: z.boolean().optional(),
@@ -2988,6 +3167,19 @@ export function updateApplicationFollowup(
     );
   }
 
+  const app = db
+    .select({ id: applications.id, status: applications.status })
+    .from(applications)
+    .where(eq(applications.id, applicationId))
+    .get();
+  if (!app) {
+    throw new ApplicationServiceError(
+      "APPLICATION_NOT_FOUND",
+      404,
+      `Application not found: ${applicationId}`
+    );
+  }
+
   const nowIso = now().toISOString();
   const nextDueAt =
     input.dueAt !== undefined
@@ -3034,12 +3226,31 @@ export function updateApplicationFollowup(
     updatedAt: nowIso,
   };
 
+  const applicationNote = input.applicationNote?.trim() ?? "";
+
   db.transaction(
     (tx) => {
       tx.update(applicationFollowups)
         .set(updates)
         .where(eq(applicationFollowups.id, existing.id))
         .run();
+
+      if (applicationNote) {
+        tx.insert(applicationEvents)
+          .values({
+            id: crypto.randomUUID(),
+            applicationId,
+            priorStatus: app.status,
+            newStatus: app.status,
+            note: applicationNote,
+            occurredAt: nowIso,
+          })
+          .run();
+        tx.update(applications)
+          .set({ updatedAt: nowIso })
+          .where(eq(applications.id, applicationId))
+          .run();
+      }
     },
     { behavior: "immediate" }
   );

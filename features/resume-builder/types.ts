@@ -188,8 +188,10 @@ export interface AtsMismatchDiagnosis {
   primaryReason: string;
   plainLanguageSummary: string;
   unmatchedRequiredKeywords: string[];
+  unmatchedPreferredKeywords?: string[];
   unverifiedMasterHints: string[];
   recommendation: string;
+  recommendationAction?: string;
 }
 
 export interface AtsEvaluationRecord {
@@ -209,6 +211,8 @@ export interface AtsEvaluationRecord {
   missingPreferred: string[];
   parseWarnings: string[];
   mismatchDiagnosis: AtsMismatchDiagnosis | null;
+  evidenceUsed: string[];
+  resolvedKeywordsByFact: Record<string, string[]>;
   createdAt: string | null;
 }
 
@@ -834,8 +838,10 @@ export function normalizeMismatchDiagnosis(
     plainLanguageSummary:
       plainLanguageSummary || "Review missing keywords and evidence coverage.",
     unmatchedRequiredKeywords: asStringArray(obj.unmatchedRequiredKeywords),
+    unmatchedPreferredKeywords: asStringArray(obj.unmatchedPreferredKeywords),
     unverifiedMasterHints: asStringArray(obj.unverifiedMasterHints),
     recommendation: asString(obj.recommendation),
+    recommendationAction: asString(obj.recommendationAction) || undefined,
   };
 }
 
@@ -853,6 +859,14 @@ export function normalizeAtsEvaluation(raw: unknown): AtsEvaluationRecord | null
     statusRaw === "mismatch"
       ? statusRaw
       : "below_threshold";
+
+  const resolvedKeywordsByFact: Record<string, string[]> = {};
+  const resolvedMap = asRecord(obj.resolvedKeywordsByFact);
+  if (resolvedMap) {
+    for (const [key, value] of Object.entries(resolvedMap)) {
+      resolvedKeywordsByFact[key] = asStringArray(value);
+    }
+  }
 
   return {
     id: id || `eval-${asNumber(obj.passNumber, 0)}`,
@@ -883,6 +897,8 @@ export function normalizeAtsEvaluation(raw: unknown): AtsEvaluationRecord | null
     mismatchDiagnosis: normalizeMismatchDiagnosis(
       obj.mismatchDiagnosis ?? obj.diagnosis ?? obj.mismatchDiagnosisJson
     ),
+    evidenceUsed: asStringArray(obj.evidenceUsed ?? obj.evidenceUsedJson),
+    resolvedKeywordsByFact,
     createdAt: asNullableString(obj.createdAt),
   };
 }

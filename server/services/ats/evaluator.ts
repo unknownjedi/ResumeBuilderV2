@@ -42,6 +42,7 @@ import { scoreSemanticAndSeniority } from "./semantic-seniority";
 import type {
   AtsEvaluationBreakdown,
   AtsMismatchDiagnosis,
+  AtsRecommendationAction,
   AtsRequirementInput,
   AtsStage1ParseIntegrityResult,
   AtsStage2LexicalBm25Result,
@@ -70,6 +71,7 @@ export interface EvaluateResumeDraftAtsInput {
   passNumber?: number;
   includePdfCheck?: boolean;
   evidenceUsed?: string[];
+  resolvedKeywordsByFact?: Record<string, string[]>;
   targetThresholdOverride?: number;
   db?: AppDatabase;
   now?: () => Date;
@@ -96,6 +98,7 @@ export interface AtsEvaluationRecord extends AtsEvaluationBreakdown {
   missingPreferred: string[];
   parseWarnings: string[];
   evidenceUsed: string[];
+  resolvedKeywordsByFact: Record<string, string[]>;
   mismatchDiagnosis: AtsMismatchDiagnosis;
   createdAt: string;
 }
@@ -206,14 +209,25 @@ function loadRequirementsForEvaluation(
         r.overrideState !== "orphaned" &&
         r.candidateResponse !== "candidate_confirms_does_not_have"
     )
-    .map((r) => ({
-      id: r.id,
-      text: r.requirementText,
-      requirementKey: r.requirementKey,
-      normalizedSkill: r.normalizedSkill,
-      priority: r.userPriorityOverride ?? r.priority,
-      category: r.category,
-    }));
+    .map((r) => {
+      const declaredPriority = r.userPriorityOverride ?? r.priority;
+      // Soft/behavioral "requirements" such as "Excellent communication
+      // skills" must not be treated as hard technical qualifications.
+      const effectivePriority =
+        declaredPriority === "must_have" &&
+        r.category === "other" &&
+        !r.normalizedSkill
+          ? "preferred"
+          : declaredPriority;
+      return {
+        id: r.id,
+        text: r.requirementText,
+        requirementKey: r.requirementKey,
+        normalizedSkill: r.normalizedSkill,
+        priority: effectivePriority,
+        category: r.category,
+      };
+    });
 }
 
 function buildMasterCorpusText(
@@ -360,39 +374,67 @@ function buildMismatchDiagnosis(params: {
   const missingRequiredReqs = requirements.filter((r) =>
     missingRequiredIdSet.has(r.id)
   );
+  const labelForRequirement = (req: AtsRequirementInput): string =>
+    req.normalizedSkill?.trim() || req.text.trim().slice(0, 80);
+  const reqByLabel = new Map(
+    requirements.map((r) => [labelForRequirement(r).toLowerCase(), r])
+  );
+  const missingPreferredReqs = stage2.missingPreferred
+    .map((label) => reqByLabel.get(label.toLowerCase()))
+    .filter((r): r is AtsRequirementInput => Boolean(r));
 
   const verifiedCorpus = buildMasterCorpusText(careerProfile, "verified");
   const unverifiedCorpus = buildMasterCorpusText(careerProfile, "needs_review");
 
-  const unverifiedMasterHints: string[] = [];
-  const verifiedMasterRecoverable: string[] = [];
-  const completelyAbsent: string[] = [];
-
-  for (const req of missingRequiredReqs) {
-    const label = req.normalizedSkill?.trim() || req.text.trim().slice(0, 80);
-    const inVerified = requirementMatchesText(req, verifiedCorpus.combinedText);
-    if (inVerified) {
-      verifiedMasterRecoverable.push(label);
-      continue;
-    }
-
-    const matchingUnverified = unverifiedCorpus.labeledSnippets.filter((snippet) =>
-      requirementMatchesText(req, snippet.text)
-    );
-    if (matchingUnverified.length > 0) {
-      for (const hit of matchingUnverified) {
-        unverifiedMasterHints.push(
-          `"${label}" matches unverified item (${hit.label}) marked needs_review`
-        );
+  const diagnoseGapSet = (
+    reqs: readonly AtsRequirementInput[],
+    prefix: string
+  ): {
+    hints: string[];
+    recoverable: string[];
+    absent: string[];
+  } => {
+    const hints: string[] = [];
+    const recoverable: string[] = [];
+    const absent: string[] = [];
+    for (const req of reqs) {
+      const label = labelForRequirement(req);
+      const inVerified = requirementMatchesText(req, verifiedCorpus.combinedText);
+      if (inVerified) {
+        recoverable.push(label);
+        continue;
       }
-    } else {
-      completelyAbsent.push(label);
-    }
-  }
 
-  const dedupedHints = Array.from(new Set(unverifiedMasterHints));
-  const dedupedRecoverable = Array.from(new Set(verifiedMasterRecoverable));
-  const dedupedAbsent = Array.from(new Set(completelyAbsent));
+      const matchingUnverified = unverifiedCorpus.labeledSnippets.filter(
+        (snippet) => requirementMatchesText(req, snippet.text)
+      );
+      if (matchingUnverified.length > 0) {
+        for (const hit of matchingUnverified) {
+          hints.push(
+            `${prefix}"${label}" matches unverified item (${hit.label}) marked needs_review`
+          );
+        }
+      } else {
+        absent.push(label);
+      }
+    }
+    return { hints, recoverable, absent };
+  };
+
+  const requiredGaps = diagnoseGapSet(missingRequiredReqs, "");
+  const preferredGaps = diagnoseGapSet(missingPreferredReqs, "Optional: ");
+
+  const dedupedHints = Array.from(
+    new Set([...requiredGaps.hints, ...preferredGaps.hints])
+  );
+  const dedupedRecoverable = Array.from(
+    new Set([...requiredGaps.recoverable, ...preferredGaps.recoverable])
+  );
+  const dedupedAbsent = Array.from(
+    new Set([...requiredGaps.absent, ...preferredGaps.absent])
+  );
+  const dedupedRequiredAbsent = Array.from(new Set(requiredGaps.absent));
+  const dedupedPreferredAbsent = Array.from(new Set(preferredGaps.absent));
 
   if (passedGate) {
     return {
@@ -401,6 +443,7 @@ function buildMismatchDiagnosis(params: {
         primaryReason: "threshold_met",
         plainLanguageSummary: `Composite ATS score ${overallScore}/100 meets the ${thresholdTarget} threshold with clean parse integrity.`,
         unmatchedRequiredKeywords: stage2.missingRequired,
+        unmatchedPreferredKeywords: stage2.missingPreferred,
         unverifiedMasterHints: dedupedHints,
         recommendation:
           stage2.missingPreferred.length > 0
@@ -411,52 +454,84 @@ function buildMismatchDiagnosis(params: {
   }
 
   const hasHardSeniorityMismatch = !stage3.seniorityPassed;
-  const lacksVerifiedMasterCoverage =
-    stage2.missingRequired.length > 0 &&
-    dedupedRecoverable.length === 0 &&
-    (dedupedAbsent.length > 0 || dedupedHints.length > 0);
-
-  const isMismatch = hasHardSeniorityMismatch || lacksVerifiedMasterCoverage;
+  const hasRequiredGap = dedupedRequiredAbsent.length > 0;
+  const hasUnverifiedOnly =
+    dedupedHints.length > 0 && dedupedAbsent.length === 0;
+  const isMismatch =
+    !parseGatePassed ||
+    hasHardSeniorityMismatch ||
+    hasRequiredGap ||
+    (hasUnverifiedOnly && dedupedRecoverable.length === 0);
   const status: AtsEvaluationStatus = isMismatch ? "mismatch" : "below_threshold";
 
-  let primaryReason = "below_threshold";
+  let primaryReason = "insufficient_master_evidence";
+  let recommendationAction: AtsRecommendationAction = "run_refinement";
   const summaryParts: string[] = [];
   let recommendation = "";
 
   if (!parseGatePassed) {
-    primaryReason = "parse_integrity_failed";
+    primaryReason = "structural_constraint";
     summaryParts.push(
       `PDF/AST parse integrity checks failed (score ${stage1.score}/100${stage1.columnBleedDetected ? ", column bleed detected" : ""}${!stage1.contactParsedOk ? ", contact info incomplete" : ""}).`
     );
+    recommendationAction = "mismatch_skip";
   }
 
   if (hasHardSeniorityMismatch) {
     primaryReason = "seniority_mismatch";
     summaryParts.push(stage3.seniorityReason);
+    recommendationAction = "mismatch_skip";
   }
 
-  if (dedupedAbsent.length > 0 || dedupedHints.length > 0) {
-    if (primaryReason === "below_threshold") {
-      primaryReason =
-        dedupedHints.length > 0 && dedupedAbsent.length === 0
-          ? "unverified_master_facts"
-          : "missing_required_qualifications";
-    }
-    if (dedupedAbsent.length > 0) {
-      summaryParts.push(
-        `Missing required JD qualifications absent from your verified Career Profile: ${dedupedAbsent.join(", ")}.`
+  if (!parseGatePassed || !hasHardSeniorityMismatch) {
+    if (hasRequiredGap) {
+      const domainGap = missingRequiredReqs.some(
+        (r) =>
+          dedupedRequiredAbsent.includes(labelForRequirement(r)) &&
+          (r.category === "domain" || r.category === "experience")
       );
-    }
-    if (dedupedHints.length > 0) {
+      primaryReason = domainGap ? "domain_experience_gap" : "hard_skill_gap";
       summaryParts.push(
-        `Some JD requirements match unverified (needs_review) Career Profile items that are strictly excluded until verified.`
+        `Missing required JD qualifications absent from your verified Career Profile: ${dedupedRequiredAbsent.join(", ")}.`
       );
+      recommendationAction = "add_real_project_to_master";
+    } else if (hasUnverifiedOnly) {
+      primaryReason = "insufficient_master_evidence";
+      recommendationAction = "verify_existing_facts";
+    } else if (dedupedRecoverable.length > 0) {
+      primaryReason = "insufficient_master_evidence";
+      recommendationAction = "run_refinement";
+    } else if (dedupedPreferredAbsent.length > 0) {
+      const technicalPreferredGap = missingPreferredReqs.some(
+        (r) =>
+          dedupedPreferredAbsent.includes(labelForRequirement(r)) &&
+          (Boolean(r.normalizedSkill) ||
+            r.category === "skill" ||
+            r.category === "domain")
+      );
+      primaryReason = technicalPreferredGap
+        ? "hard_skill_gap"
+        : "insufficient_master_evidence";
+      recommendationAction = "add_real_project_to_master";
     }
-  } else if (dedupedRecoverable.length > 0) {
+  }
+
+  if (dedupedPreferredAbsent.length > 0) {
     summaryParts.push(
-      `Score ${overallScore}/100 is below ${thresholdTarget}; verified Master Profile facts cover ${dedupedRecoverable.join(", ")} and can be surfaced via bounded refinement.`
+      `Missing preferred JD qualifications (not fabricated): ${dedupedPreferredAbsent.join(", ")}.`
     );
-  } else if (summaryParts.length === 0) {
+  }
+  if (dedupedHints.length > 0) {
+    summaryParts.push(
+      `Some JD requirements match unverified (needs_review) Career Profile items that are strictly excluded until verified.`
+    );
+  }
+  if (dedupedRecoverable.length > 0) {
+    summaryParts.push(
+      `Verified Master Profile facts cover ${dedupedRecoverable.join(", ")} and can be surfaced via bounded refinement.`
+    );
+  }
+  if (summaryParts.length === 0) {
     summaryParts.push(
       `Composite ATS score ${overallScore}/100 is below the ${thresholdTarget} target threshold.`
     );
@@ -468,15 +543,18 @@ function buildMismatchDiagnosis(params: {
   } else if (hasHardSeniorityMismatch) {
     recommendation =
       "Role seniority falls outside your Search Profile bounds; consider skipping unless intentionally targeting this level.";
-  } else if (dedupedHints.length > 0) {
-    recommendation =
-      "Review and verify matching 'needs_review' items in Career Profile if accurate, then re-run ATS evaluation.";
-  } else if (dedupedAbsent.length > 0) {
+  } else if (hasRequiredGap) {
     recommendation =
       "Your verified Career Profile lacks these required skills/qualifications. Only add them to Master Profile if you genuinely hold that experience; otherwise treat this role as a mismatch.";
+  } else if (hasUnverifiedOnly) {
+    recommendation =
+      "Review and verify matching 'needs_review' items in Career Profile if accurate, then re-run ATS evaluation.";
+  } else if (dedupedRecoverable.length > 0) {
+    recommendation =
+      "Run bounded ATS refinement to surface matching verified Master Profile facts and bullet variants.";
   } else {
     recommendation =
-      "Run bounded ATS refinement to surface additional matching verified Master Profile facts and bullet variants.";
+      "The verified Master Profile has no supporting facts for the remaining preferred gaps; do not fabricate them.";
   }
 
   return {
@@ -485,8 +563,10 @@ function buildMismatchDiagnosis(params: {
       primaryReason,
       plainLanguageSummary: summaryParts.join(" "),
       unmatchedRequiredKeywords: stage2.missingRequired,
+      unmatchedPreferredKeywords: stage2.missingPreferred,
       unverifiedMasterHints: dedupedHints,
       recommendation,
+      recommendationAction,
     },
   };
 }
@@ -622,6 +702,7 @@ export async function evaluateResumeDraftAts(
 
   const passNumber = input.passNumber ?? 1;
   const evidenceUsed = Array.from(new Set(input.evidenceUsed ?? []));
+  const resolvedKeywordsByFact = input.resolvedKeywordsByFact ?? {};
   let persistedId: string | null = null;
 
   if (input.draftId) {
@@ -651,6 +732,7 @@ export async function evaluateResumeDraftAts(
             parseWarningsJson: JSON.stringify(stage1.warnings),
             mismatchDiagnosisJson: JSON.stringify(diagnosis),
             evidenceUsedJson: JSON.stringify(evidenceUsed),
+            resolvedKeywordsJson: JSON.stringify(resolvedKeywordsByFact),
             createdAt: nowIso,
           })
           .run();
@@ -691,6 +773,7 @@ export async function evaluateResumeDraftAts(
     missingPreferred: stage2.missingPreferred,
     parseWarnings: stage1.warnings,
     evidenceUsed,
+    resolvedKeywordsByFact,
     stage1ParseIntegrity: stage1,
     stage2LexicalBm25: stage2,
     stage3SemanticSeniority: stage3,
@@ -723,6 +806,7 @@ export interface PersistedAtsEvaluationSummary {
   parseWarnings: string[];
   diagnosis: AtsMismatchDiagnosis | null;
   evidenceUsed: string[];
+  resolvedKeywordsByFact: Record<string, string[]>;
   createdAt: string;
 }
 
@@ -761,6 +845,10 @@ export function listAtsEvaluationsForDraft(
       null
     ),
     evidenceUsed: safeJsonParse<string[]>(row.evidenceUsedJson, []),
+    resolvedKeywordsByFact: safeJsonParse<Record<string, string[]>>(
+      row.resolvedKeywordsJson,
+      {}
+    ),
     createdAt: row.createdAt,
   }));
 }
@@ -801,6 +889,10 @@ export function getLatestAtsEvaluationRow(
       null
     ),
     evidenceUsed: safeJsonParse<string[]>(row.evidenceUsedJson, []),
+    resolvedKeywordsByFact: safeJsonParse<Record<string, string[]>>(
+      row.resolvedKeywordsJson,
+      {}
+    ),
     createdAt: row.createdAt,
   };
 }

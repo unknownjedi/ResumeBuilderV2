@@ -6,8 +6,13 @@ Local-first career profile manager, job discovery ledger, deterministic/AI-assis
 
 - **Local-first & private:** Runs strictly on `127.0.0.1` (`Host` / `Origin` verified) with SQLite + FTS5 storage under your OS user data directory (`APP_DATA_DIR`). Zero external telemetry or remote hosting required.
 - **Zero API keys required (CLI-first AI):** Configure locally installed AI CLIs (`claude`, `codex`, `opencode`, `agy`, `gemini`, or custom CLI presets + your own model) or a local OpenAI-compatible HTTP endpoint (Ollama/LM Studio) in **Settings**. Works 100% offline in deterministic / No-AI mode too.
-- **Grounded materials only:** Tailored resume claims and cover letters cite verified Career Profile facts, reject unverified/fabricated metrics, withhold sensitive legal/work-auth/demographic answers for manual completion, and freeze immutable snapshots when you explicitly confirm an application was submitted.
+- **Grounded materials only:** Tailored resume claims and cover letters cite verified Career Profile facts, reject unverified/fabricated metrics and skills, withhold sensitive legal/work-auth/demographic answers for manual completion, and freeze immutable snapshots when you explicitly confirm an application was submitted.
 - **ATS-safe exports:** Export single-column DOCX (`docx`) and A4 / US Letter PDFs (Playwright Chromium with network requests blocked during rendering).
+- **V2 career workbench:** Master Resume bullet variants, multiple Role Personas with curation, `SDE2`/`SDE3`/`Senior SDE` seniority filtering, a 4-stage ATS engine with bounded zero-hallucination refinement, manual + grounded AI diff editing, `pdfjs-dist` PDF preview before download, and application packet `.zip` export.
+- **Active discovery:** **Scan Now** queries public aggregators, filters by your Role Persona and seniority rules, resolves company ATS/career portals, and promotes clean portals into daily (`1440m`) background scans with deduplication and safety caps.
+- **MCP server:** Local `stdio` (`npm run mcp`) and optional loopback Streamable HTTP (`127.0.0.1`, bearer token) expose personas, jobs, ATS scoring/refinement, resume/cover-letter generation, and application preparation to external agents. `mark_applied` remains human-only in the UI.
+- **Optional local embeddings:** Enable semantic ATS alignment by explicitly downloading the local ONNX model in **Settings → ATS & Discovery → Download & enable local embeddings**. Without it, semantic scoring falls back deterministically to TF-IDF.
+
 
 ## Prerequisites
 

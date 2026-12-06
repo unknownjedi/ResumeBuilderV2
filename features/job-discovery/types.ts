@@ -139,6 +139,9 @@ export interface LatestMatchDetail {
   priorityScore: number | null;
   hardFilterPassed: boolean;
   hardFilterStatus: HardFilterStatus;
+  hardFilterReasons: string[];
+  hardFilterPendingReasons: string[];
+  hardFilterReasonText: string | null;
   renormalized: boolean;
   includedFactors: MatchFactorEntry[];
   omittedFactors: string[];
@@ -147,6 +150,32 @@ export interface LatestMatchDetail {
   analysisVersion: string | null;
   createdAt: string | null;
   evidence: MatchEvidenceItem[];
+}
+
+export type AtsEvaluationStatus =
+  | "pending"
+  | "threshold_met"
+  | "below_threshold"
+  | "mismatch";
+
+export interface AtsDiagnosisSummary {
+  primaryReason: string;
+  plainLanguageSummary: string;
+  unmatchedRequiredKeywords: string[];
+  unmatchedPreferredKeywords: string[];
+  unverifiedMasterHints: string[];
+  recommendation: string;
+  recommendationAction: string | null;
+}
+
+export interface LatestAtsSummary {
+  draftId: string;
+  score: number | null;
+  thresholdTarget: number | null;
+  status: AtsEvaluationStatus;
+  passNumber: number | null;
+  diagnosis: AtsDiagnosisSummary | null;
+  updatedAt: string | null;
 }
 
 export interface JobRequirementSummary {
@@ -222,6 +251,7 @@ export interface JobDetailItem extends JobListItem {
   duplicateCandidates: DuplicateCandidateItem[];
   requirements: JobRequirementSummary[];
   latestMatch: LatestMatchDetail | null;
+  latestAts: LatestAtsSummary | null;
   applicationId: string | null;
 }
 
@@ -618,102 +648,235 @@ const FACTOR_LABELS: Record<string, string> = {
   company_industry: "Company / industry preference",
 };
 
-function normalizeIncludedFactors(raw: unknown): {
+/**
+ * Keys that are metadata on the persisted `included_factors_json` envelope and
+ * must never be rendered as factor rows.
+ */
+const NON_FACTOR_KEYS = new Set([
+  "included",
+  "renormalized",
+  "weightsRenormalized",
+  "weights_renormalized",
+  "hardFilter",
+  "hard_filter",
+  "factors",
+  "omitted",
+  "omittedFactors",
+  "omitted_factors",
+  "summary",
+  "reason",
+]);
+
+interface FactorCollectorState {
   factors: MatchFactorEntry[];
   omitted: string[];
   renormalized: boolean;
-} {
-  const parsed = parseJsonField(raw);
-  const factors: MatchFactorEntry[] = [];
-  const omitted: string[] = [];
-  let renormalized = false;
+  includedKeys: Set<string> | null;
+  seenKeys: Set<string>;
+}
 
-  if (Array.isArray(parsed)) {
-    for (const item of parsed) {
-      const rec = asRecord(item);
-      if (!rec) continue;
-      const key = pickString(rec, ["key", "factor", "name"]) ?? "factor";
-      const included =
-        typeof rec.included === "boolean" ? rec.included : true;
-      const label =
-        pickString(rec, ["label"]) ?? FACTOR_LABELS[key] ?? key;
-      if (!included) omitted.push(label);
-      factors.push({
-        key,
-        label,
-        score: pickNumber(rec, ["score"]),
-        configuredWeight: pickNumber(rec, [
-          "configuredWeight",
-          "weightPercent",
-          "weight",
-        ]),
-        effectiveWeight: pickNumber(rec, [
-          "effectiveWeight",
-          "renormalizedWeight",
-          "effective_weight",
-        ]),
-        included,
-        reason: pickString(rec, ["reason", "omitReason"]),
-      });
+function addOmittedFactor(state: FactorCollectorState, label: string): void {
+  const trimmed = label.trim();
+  if (trimmed && !state.omitted.includes(trimmed)) {
+    state.omitted.push(trimmed);
+  }
+}
+
+function upsertFactor(
+  state: FactorCollectorState,
+  key: string,
+  rec: Record<string, unknown>
+): void {
+  const factorKey = key || "factor";
+  const included =
+    typeof rec.included === "boolean"
+      ? rec.included
+      : state.includedKeys
+        ? state.includedKeys.has(factorKey)
+        : true;
+  const label = pickString(rec, ["label"]) ?? FACTOR_LABELS[factorKey] ?? factorKey;
+  const entry: MatchFactorEntry = {
+    key: factorKey,
+    label,
+    score: pickNumber(rec, ["score"]),
+    configuredWeight: pickNumber(rec, [
+      "configuredWeight",
+      "weightPercent",
+      "weight",
+    ]),
+    effectiveWeight: pickNumber(rec, [
+      "effectiveWeight",
+      "renormalizedWeight",
+      "effective_weight",
+    ]),
+    included,
+    reason: pickString(rec, ["reason", "omitReason"]),
+  };
+
+  const existingIndex = state.factors.findIndex((f) => f.key === factorKey);
+  if (existingIndex >= 0) {
+    state.factors[existingIndex] = entry;
+  } else {
+    state.factors.push(entry);
+  }
+  state.seenKeys.add(factorKey);
+  if (!included) addOmittedFactor(state, label);
+}
+
+function addNamedFactor(state: FactorCollectorState, key: string): void {
+  const factorKey = key.trim();
+  if (!factorKey || state.seenKeys.has(factorKey)) return;
+  state.seenKeys.add(factorKey);
+  state.factors.push({
+    key: factorKey,
+    label: FACTOR_LABELS[factorKey] ?? factorKey,
+    score: null,
+    configuredWeight: null,
+    effectiveWeight: null,
+    included: true,
+    reason: null,
+  });
+}
+
+function collectFactors(value: unknown, state: FactorCollectorState): void {
+  if (typeof value === "string") {
+    addNamedFactor(state, value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectFactors(item, state);
+    return;
+  }
+
+  const rec = asRecord(value);
+  if (!rec) return;
+
+  if (rec.renormalized === true || rec.weightsRenormalized === true) {
+    state.renormalized = true;
+  }
+
+  // Direct factor row, e.g. legacy arrays of { key, score, effectiveWeight }.
+  const directKey = pickString(rec, ["key", "factor", "name"]);
+  const looksLikeFactorRow =
+    Boolean(directKey) &&
+    ("score" in rec ||
+      typeof rec.included === "boolean" ||
+      "effectiveWeight" in rec ||
+      "weight" in rec ||
+      "configuredWeight" in rec);
+  if (directKey && looksLikeFactorRow) {
+    upsertFactor(state, directKey, rec);
+    return;
+  }
+
+  // Real payload shape: { included: string[], ..., factors: { key: {...} } }
+  if (Array.isArray(rec.included)) {
+    const includedKeys = rec.included.filter(
+      (k): k is string => typeof k === "string" && k.trim().length > 0
+    );
+    if (includedKeys.length > 0) {
+      state.includedKeys = new Set(includedKeys);
     }
-    renormalized = omitted.length > 0;
-    return { factors, omitted, renormalized };
   }
 
-  const rec = asRecord(parsed);
-  if (!rec) return { factors, omitted, renormalized: false };
-
-  if (typeof rec.renormalized === "boolean") {
-    renormalized = rec.renormalized;
-  }
-  if (Array.isArray(rec.omittedFactors)) {
-    for (const o of rec.omittedFactors) {
-      if (typeof o === "string" && o.trim()) {
-        omitted.push(FACTOR_LABELS[o] ?? o);
+  const omittedList = Array.isArray(rec.omittedFactors)
+    ? rec.omittedFactors
+    : Array.isArray(rec.omitted)
+      ? rec.omitted
+      : null;
+  if (omittedList) {
+    for (const item of omittedList) {
+      if (typeof item === "string") {
+        addOmittedFactor(state, FACTOR_LABELS[item] ?? item);
       }
     }
   }
 
-  const rawList = Array.isArray(rec.factors) ? rec.factors : null;
-  if (rawList) {
-    const nested = normalizeIncludedFactors(rawList);
-    return {
-      factors: nested.factors,
-      omitted: omitted.length > 0 ? omitted : nested.omitted,
-      renormalized: renormalized || nested.renormalized,
-    };
+  if (rec.factors !== undefined) {
+    collectFactors(rec.factors, state);
   }
 
   for (const [key, val] of Object.entries(rec)) {
-    if (key === "renormalized" || key === "omittedFactors") continue;
+    if (NON_FACTOR_KEYS.has(key)) continue;
+    if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") {
+      continue;
+    }
     const fRec = asRecord(val);
     if (!fRec) continue;
-    const included = typeof fRec.included === "boolean" ? fRec.included : true;
-    const label = pickString(fRec, ["label"]) ?? FACTOR_LABELS[key] ?? key;
-    if (!included && !omitted.includes(label)) omitted.push(label);
-    factors.push({
-      key,
-      label,
-      score: pickNumber(fRec, ["score"]),
-      configuredWeight: pickNumber(fRec, [
-        "configuredWeight",
-        "weightPercent",
-        "weight",
-      ]),
-      effectiveWeight: pickNumber(fRec, [
-        "effectiveWeight",
-        "renormalizedWeight",
-      ]),
-      included,
-      reason: pickString(fRec, ["reason", "omitReason"]),
-    });
+    // Nested envelopes (e.g. { factors: ... } or { included: [...] }) are containers.
+    if (fRec.factors !== undefined || Array.isArray(fRec.included)) {
+      collectFactors(fRec, state);
+      continue;
+    }
+    upsertFactor(state, key, fRec);
   }
+}
+
+function normalizeIncludedFactors(raw: unknown): {
+  factors: MatchFactorEntry[];
+  omitted: string[];
+  renormalized: boolean;
+  hardFilter: Record<string, unknown> | null;
+} {
+  const parsed = parseJsonField(raw);
+  const state: FactorCollectorState = {
+    factors: [],
+    omitted: [],
+    renormalized: false,
+    includedKeys: null,
+    seenKeys: new Set<string>(),
+  };
+
+  collectFactors(parsed, state);
+
+  const envelope = asRecord(parsed);
+  const hardFilter = envelope
+    ? asRecord(envelope.hardFilter ?? envelope.hard_filter)
+    : null;
 
   return {
-    factors,
-    omitted,
-    renormalized: renormalized || omitted.length > 0,
+    factors: state.factors,
+    omitted: state.omitted,
+    renormalized: state.renormalized || state.omitted.length > 0,
+    hardFilter,
   };
+}
+
+function humanizeHardFilterReason(reason: string): string {
+  const trimmed = reason.trim();
+  if (!trimmed) return "";
+  const [rawKey, ...rest] = trimmed.split(":");
+  const label = rawKey.replace(/_/g, " ").trim();
+  const pretty = label ? label.charAt(0).toUpperCase() + label.slice(1) : label;
+  const detail = rest.join(":").trim();
+  return detail ? `${pretty}: ${detail}` : pretty;
+}
+
+function normalizeReasonList(raw: unknown): string[] {
+  let parsed = raw;
+  if (typeof raw === "string") {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = raw;
+    }
+  }
+  if (typeof parsed === "string") {
+    return parsed.trim() ? [parsed.trim()] : [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  const reasons: string[] = [];
+  for (const item of parsed) {
+    if (typeof item === "string" && item.trim()) {
+      reasons.push(item.trim());
+      continue;
+    }
+    const rec = asRecord(item);
+    if (!rec) continue;
+    const label = pickString(rec, ["reason", "message", "label", "text", "code"]);
+    if (label && label.trim()) reasons.push(label.trim());
+  }
+  return reasons;
 }
 
 export function normalizeLatestMatch(
@@ -727,7 +890,10 @@ export function normalizeLatestMatch(
     pickString(rec, ["searchProfileId", "search_profile_id"]) ?? "";
 
   const factorInfo = normalizeIncludedFactors(
-    rec.includedFactors ?? rec.includedFactorsJson ?? rec.included_factors_json
+    rec.includedFactors ??
+      rec.includedFactorsJson ??
+      rec.included_factors_json ??
+      (rec.factors !== undefined ? rec : undefined)
   );
   const rawEvidenceList = Array.isArray(rawEvidence)
     ? rawEvidence
@@ -738,16 +904,34 @@ export function normalizeLatestMatch(
     .map(normalizeMatchEvidenceItem)
     .filter((e): e is MatchEvidenceItem => e !== null);
 
-  const rawHardStatus = pickString(rec, [
-    "hardFilterStatus",
-    "hard_filter_status",
-  ]);
+  const hardFilterRec =
+    asRecord(rec.hardFilter ?? rec.hard_filter) ?? factorInfo.hardFilter;
+  const rawHardStatus =
+    pickString(rec, ["hardFilterStatus", "hard_filter_status"]) ??
+    (hardFilterRec
+      ? pickString(hardFilterRec, ["status"])
+      : null);
   const hardFilterPassed =
     typeof rec.hardFilterPassed === "boolean"
       ? rec.hardFilterPassed
-      : rec.hard_filter_passed === 0
-        ? false
-        : true;
+      : hardFilterRec && typeof hardFilterRec.passed === "boolean"
+        ? hardFilterRec.passed
+        : rec.hard_filter_passed === 0
+          ? false
+          : true;
+  const hardFilterReasons = hardFilterRec
+    ? normalizeReasonList(
+        hardFilterRec.reasons ?? hardFilterRec.hard_filter_reasons
+      )
+    : [];
+  const hardFilterPendingReasons = hardFilterRec
+    ? normalizeReasonList(
+        hardFilterRec.pendingReasons ?? hardFilterRec.pending_reasons
+      )
+    : [];
+  const humanizedReasons = hardFilterReasons
+    .map(humanizeHardFilterReason)
+    .filter(Boolean);
 
   return {
     id,
@@ -767,6 +951,10 @@ export function normalizeLatestMatch(
       : hardFilterPassed
         ? "eligible"
         : "excluded",
+    hardFilterReasons,
+    hardFilterPendingReasons,
+    hardFilterReasonText:
+      humanizedReasons.length > 0 ? humanizedReasons.join(" · ") : null,
     renormalized:
       typeof rec.renormalized === "boolean"
         ? rec.renormalized
@@ -781,6 +969,77 @@ export function normalizeLatestMatch(
     analysisVersion: pickString(rec, ["analysisVersion", "analysis_version"]),
     createdAt: pickString(rec, ["createdAt", "created_at"]),
     evidence,
+  };
+}
+
+export function normalizeLatestAts(raw: unknown): LatestAtsSummary | null {
+  if (!raw) return null;
+  const rec = asRecord(typeof raw === "string" ? parseJsonField(raw) : raw);
+  if (!rec) return null;
+
+  const draftId = pickString(rec, ["draftId", "draft_id", "resumeDraftId"]);
+  if (!draftId) return null;
+
+  const rawStatus = pickString(rec, ["status", "atsStatus", "ats_status"]);
+  const status: AtsEvaluationStatus =
+    rawStatus === "threshold_met" ||
+    rawStatus === "below_threshold" ||
+    rawStatus === "mismatch"
+      ? rawStatus
+      : "pending";
+
+  const diagnosisRec = asRecord(
+    parseJsonField(
+      rec.diagnosis ??
+        rec.mismatchDiagnosis ??
+        rec.mismatchDiagnosisJson ??
+        rec.mismatch_diagnosis_json
+    )
+  );
+  let diagnosis: AtsDiagnosisSummary | null = null;
+  if (diagnosisRec) {
+    diagnosis = {
+      primaryReason:
+        pickString(diagnosisRec, ["primaryReason", "primary_reason"]) ?? "",
+      plainLanguageSummary:
+        pickString(diagnosisRec, [
+          "plainLanguageSummary",
+          "plain_language_summary",
+          "summary",
+        ]) ?? "",
+      unmatchedRequiredKeywords: normalizeReasonList(
+        diagnosisRec.unmatchedRequiredKeywords ??
+          diagnosisRec.unmatched_required_keywords
+      ),
+      unmatchedPreferredKeywords: normalizeReasonList(
+        diagnosisRec.unmatchedPreferredKeywords ??
+          diagnosisRec.unmatched_preferred_keywords
+      ),
+      unverifiedMasterHints: normalizeReasonList(
+        diagnosisRec.unverifiedMasterHints ??
+          diagnosisRec.unverified_master_hints
+      ),
+      recommendation:
+        pickString(diagnosisRec, ["recommendation", "recommendedAction"]) ?? "",
+      recommendationAction:
+        pickString(diagnosisRec, [
+          "recommendationAction",
+          "recommendation_action",
+        ]) ?? null,
+    };
+  }
+
+  return {
+    draftId,
+    score: pickNumber(rec, ["score", "compositeScore", "composite_score"]),
+    thresholdTarget: pickNumber(rec, [
+      "thresholdTarget",
+      "threshold_target",
+    ]),
+    status,
+    passNumber: pickNumber(rec, ["passNumber", "pass_number"]),
+    diagnosis,
+    updatedAt: pickString(rec, ["updatedAt", "updated_at", "createdAt"]),
   };
 }
 
@@ -1196,6 +1455,7 @@ export function normalizeJobDetailItem(raw: unknown): JobDetailItem | null {
     hardFilterStatus:
       latestMatch?.hardFilterStatus ?? base.hardFilterStatus,
     latestMatch,
+    latestAts: normalizeLatestAts(root.latestAts ?? root.latest_ats),
     duplicateCandidateCount: Math.max(
       base.duplicateCandidateCount,
       duplicateCandidates.length

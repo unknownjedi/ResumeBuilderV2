@@ -237,6 +237,20 @@ export function ResumesListView() {
                       {draft.jobTitle}
                     </Link>
                     <Badge tone={stateMeta.tone}>{stateMeta.label}</Badge>
+                    {typeof draft.latestAtsScore === "number" ? (
+                      <Badge
+                        tone={
+                          draft.atsStatus === "threshold_met"
+                            ? "accent"
+                            : draft.atsStatus === "mismatch"
+                              ? "danger"
+                              : "warning"
+                        }
+                        className="font-mono tabular-nums"
+                      >
+                        ATS {Math.round(draft.latestAtsScore)}
+                      </Badge>
+                    ) : null}
                     {draft.searchProfileName ? (
                       <Badge tone="neutral">{draft.searchProfileName}</Badge>
                     ) : null}

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import {
   classifyJobSeniority,
   evaluateSeniorityMatch,
@@ -72,13 +73,58 @@ type FeatureExtractionFn = (
 interface TransformersModuleShape {
   env?: {
     allowRemoteModels?: boolean;
+    allowLocalModels?: boolean;
     localModelPath?: string;
+    cacheDir?: string | null;
+    useFSCache?: boolean;
   };
   pipeline?: (
     task: "feature-extraction",
     model: string,
-    options?: { local_files_only?: boolean }
+    options?: { local_files_only?: boolean; cache_dir?: string }
   ) => Promise<FeatureExtractionFn>;
+}
+
+/**
+ * Local ONNX embedding model shared by the Settings download route and the
+ * inference hook below. Both sides must use the same id/layout or cached
+ * downloads will not be found offline.
+ */
+export const LOCAL_EMBEDDING_MODEL_ID = "Xenova/bge-small-en-v1.5";
+
+/**
+ * Returns true when the model directory contains at least one ONNX artifact.
+ * Depth is bounded because the Transformers.js cache nests model files.
+ */
+export function hasLocalEmbeddingModel(modelDir: string | null | undefined): boolean {
+  if (!modelDir) return false;
+  const root = modelDir.trim();
+  if (!root || !fs.existsSync(root)) return false;
+
+  const maxDepth = 4;
+  const stack: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (!current) break;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isFile() && entry.name.toLowerCase().endsWith(".onnx")) {
+        return true;
+      }
+      if (entry.isDirectory() && current.depth < maxDepth) {
+        stack.push({
+          dir: path.join(current.dir, entry.name),
+          depth: current.depth + 1,
+        });
+      }
+    }
+  }
+  return false;
 }
 
 function tokenizeForSemantics(text: string): string[] {
@@ -203,7 +249,8 @@ export async function tryComputeLocalOnnxCosine(params: {
     params.enableLocalEmbeddings !== true ||
     params.localEmbeddingModelDownloaded !== true ||
     !params.modelDir ||
-    !fs.existsSync(params.modelDir)
+    !fs.existsSync(params.modelDir) ||
+    !hasLocalEmbeddingModel(params.modelDir)
   ) {
     return null;
   }
@@ -219,10 +266,13 @@ export async function tryComputeLocalOnnxCosine(params: {
 
     if (mod.env) {
       mod.env.allowRemoteModels = false;
+      mod.env.allowLocalModels = true;
       mod.env.localModelPath = params.modelDir;
+      mod.env.cacheDir = params.modelDir;
+      mod.env.useFSCache = true;
     }
 
-    const modelName = params.modelId?.trim() || "Xenova/all-MiniLM-L6-v2";
+    const modelName = params.modelId?.trim() || LOCAL_EMBEDDING_MODEL_ID;
     const extractor = await mod.pipeline("feature-extraction", modelName, {
       local_files_only: true,
     });

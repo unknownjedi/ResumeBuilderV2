@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 import {
   AlertTriangle,
   ArrowRight,
@@ -295,6 +296,62 @@ export function AiUpdateForm({
 }: AiUpdateFormProps) {
   const { toast } = useToast();
 
+  const [providerInfo, setProviderInfo] = React.useState<{
+    provider: string;
+    model: string | null;
+    cliCommand: string;
+    dataSharingAccepted: boolean;
+  } | null>(null);
+
+  React.useEffect(() => {
+    let active = true;
+    void fetch("/api/settings", { headers: { Accept: "application/json" } })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active || !data) return;
+        const settings =
+          data.settings && typeof data.settings === "object"
+            ? (data.settings as Record<string, unknown>)
+            : data;
+        const ai =
+          settings.ai && typeof settings.ai === "object"
+            ? (settings.ai as Record<string, unknown>)
+            : {};
+        setProviderInfo({
+          provider:
+            typeof ai.provider === "string" ? ai.provider : "none",
+          model: typeof ai.model === "string" && ai.model.trim() ? ai.model : null,
+          cliCommand:
+            typeof ai.cliCommand === "string" ? ai.cliCommand : "",
+          dataSharingAccepted: ai.dataSharingAccepted === true,
+        });
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const providerLabel = React.useMemo(() => {
+    if (!providerInfo || providerInfo.provider === "none") {
+      return "No-AI deterministic mode";
+    }
+    const labels: Record<string, string> = {
+      claude: "Claude Code",
+      codex: "Codex",
+      opencode: "OpenCode",
+      agy: "Antigravity",
+      gemini: "Gemini",
+      custom: providerInfo.cliCommand || "Custom CLI",
+      "openai-compatible": "Local OpenAI-compatible",
+    };
+    const base = labels[providerInfo.provider] ?? providerInfo.provider;
+    if (providerInfo.provider === "openai-compatible" && providerInfo.model) {
+      return `${base} · ${providerInfo.model}`;
+    }
+    return providerInfo.model ? `${base} · ${providerInfo.model}` : base;
+  }, [providerInfo]);
+
   const entryOptions = React.useMemo(() => {
     const items: Array<{ id: string; label: string }> = [];
     for (const sec of structuredContent.sections) {
@@ -427,6 +484,20 @@ export function AiUpdateForm({
 
   const handleApplyChanges = async () => {
     if (!proposal || !proposal.factualityPassed) return;
+    const delta =
+      proposal.currentAtsScore !== null && proposal.projectedAtsScore !== null
+        ? Math.round(proposal.projectedAtsScore) -
+          Math.round(proposal.currentAtsScore)
+        : null;
+    if (delta !== null && delta < 0) {
+      toast({
+        title: "Proposal lowers the ATS score",
+        description:
+          "Discard or adjust the instruction so the grounded update does not regress the ATS gate.",
+        tone: "warning",
+      });
+      return;
+    }
     setApplying(true);
     try {
       const nextContent =
@@ -474,6 +545,22 @@ export function AiUpdateForm({
             Propose targeted edits constrained strictly to verified Master Resume
             facts. Review every line and projected ATS delta before applying.
           </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 rounded-[6px] border border-[#DAD9D2] bg-[#F5F4F0] px-2.5 py-2 text-[11px] text-[#55584F]">
+          <span className="font-medium text-[#22231F]">Model &amp; provider</span>
+          <span className="rounded-full border border-[#DAD9D2] bg-[#FBFAF7] px-2 py-0.5 font-data text-[11px] text-[#22231F]">
+            {providerLabel}
+          </span>
+          {providerInfo && providerInfo.provider !== "none" && !providerInfo.dataSharingAccepted ? (
+            <span className="text-[#A15C1E]">Data-sharing consent required</span>
+          ) : null}
+          <Link
+            href="/settings"
+            className="ml-auto inline-flex items-center gap-1 text-[11px] font-medium text-[#416653] hover:underline"
+          >
+            Configure in Settings
+          </Link>
         </div>
 
         {/* Scoped Target Selector */}
@@ -770,6 +857,12 @@ export function AiUpdateForm({
           )}
 
           <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[#DAD9D2] pt-2.5">
+            {scoreDelta !== null && scoreDelta < 0 ? (
+              <p className="mr-auto text-[11px] text-[#A33B32]">
+                This proposal would lower the projected ATS score by{" "}
+                {Math.abs(scoreDelta)}. Discard or adjust the instruction.
+              </p>
+            ) : null}
             <Button
               variant="ghost"
               size="sm"
@@ -785,6 +878,7 @@ export function AiUpdateForm({
               loading={applying}
               disabled={
                 !proposal.factualityPassed ||
+                (scoreDelta !== null && scoreDelta < 0) ||
                 (proposal.diffItems.length > 0 && acceptedDiffIndices.size === 0)
               }
               onClick={() => void handleApplyChanges()}

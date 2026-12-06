@@ -16,7 +16,17 @@ import {
   type WorkplaceType,
 } from "../db/schema/jobs";
 import { redactPaths, redactString } from "../security/redaction";
-import { computeFreshnessLabel, type JobFreshnessLabel } from "./jobs";
+import {
+  deriveRoleCoreTokens,
+  matchesRoleKeywords,
+} from "./discovery";
+import {
+  computeFreshnessLabel,
+  normalizeCompactAtsStatus,
+  parseCompactAtsDiagnosis,
+  type CompactLatestAts,
+  type JobFreshnessLabel,
+} from "./jobs";
 import {
   listSearchProfiles,
   type SearchProfileRecord,
@@ -66,6 +76,7 @@ export interface OverviewRecommendationItem {
   includedFactors: string[];
   weightsRenormalized: boolean;
   matchReason: string;
+  latestAts: CompactLatestAts | null;
   salaryMin: number | null;
   salaryMax: number | null;
   salaryCurrency: string | null;
@@ -246,6 +257,7 @@ interface OpenJobRow {
   source_type: SourceType | null;
   title: string;
   description_text: string;
+  discovery_scan_id: string | null;
   location_text: string | null;
   country_code: string | null;
   workplace_type: WorkplaceType;
@@ -571,6 +583,68 @@ function buildSalaryDisplay(row: OpenJobRow): OverviewRecommendationItem["salary
     currency: null,
     period: null,
     source: "unknown",
+  };
+}
+
+function loadLatestAtsForOverview(
+  sqlite: SqliteDatabase,
+  jobId: string,
+  searchProfileId?: string | null
+): CompactLatestAts | null {
+  interface DraftRow {
+    id: string;
+    latest_ats_score: number | null;
+    ats_status: string;
+    updated_at: string;
+  }
+
+  const baseSql = `SELECT id, latest_ats_score, ats_status, updated_at
+     FROM resume_drafts
+     WHERE job_id = ? AND state != 'archived'`;
+
+  let draft = searchProfileId
+    ? (sqlite
+        .prepare(
+          `${baseSql} AND search_profile_id = ? ORDER BY updated_at DESC LIMIT 1`
+        )
+        .get(jobId, searchProfileId) as DraftRow | undefined)
+    : undefined;
+
+  if (!draft) {
+    draft = sqlite
+      .prepare(`${baseSql} ORDER BY updated_at DESC LIMIT 1`)
+      .get(jobId) as DraftRow | undefined;
+  }
+  if (!draft) return null;
+
+  const evaluation = sqlite
+    .prepare(
+      `SELECT composite_score, threshold_target, status, pass_number,
+              mismatch_diagnosis_json, created_at
+       FROM ats_evaluations
+       WHERE resume_draft_id = ?
+       ORDER BY pass_number DESC, created_at DESC
+       LIMIT 1`
+    )
+    .get(draft.id) as
+    | {
+        composite_score: number;
+        threshold_target: number;
+        status: string;
+        pass_number: number;
+        mismatch_diagnosis_json: string | null;
+        created_at: string;
+      }
+    | undefined;
+
+  return {
+    draftId: draft.id,
+    score: evaluation?.composite_score ?? draft.latest_ats_score ?? null,
+    thresholdTarget: evaluation?.threshold_target ?? null,
+    status: normalizeCompactAtsStatus(evaluation?.status ?? draft.ats_status),
+    passNumber: evaluation?.pass_number ?? null,
+    diagnosis: parseCompactAtsDiagnosis(evaluation?.mismatch_diagnosis_json),
+    updatedAt: evaluation?.created_at ?? draft.updated_at ?? null,
   };
 }
 
@@ -1103,6 +1177,7 @@ export function getOverviewData(options?: {
             js.source_type AS source_type,
             j.title,
             j.description_text,
+            j.discovery_scan_id,
             j.location_text,
             j.country_code,
             j.workplace_type,
@@ -1166,6 +1241,7 @@ export function getOverviewData(options?: {
             js.source_type AS source_type,
             j.title,
             j.description_text,
+            j.discovery_scan_id,
             j.location_text,
             j.country_code,
             j.workplace_type,
@@ -1227,6 +1303,33 @@ export function getOverviewData(options?: {
       matchedSkills: skillInfo.matchedLabels,
       hasNumericPriority: row.priority_score !== null,
     });
+  }
+
+  const targetTitles = activeProfile
+    ? [...activeProfile.targetTitles, ...activeProfile.titleAliases]
+    : [];
+  const roleCoreTokens = deriveRoleCoreTokens(targetTitles);
+  if (activeProfile && targetTitles.length > 0) {
+    const relevantCandidates = eligibleCandidates.filter((entry) => {
+      // Jobs the user imported manually are always shown. Auto-discovered
+      // jobs are filtered by role relevance so legacy aggregator noise (sales,
+      // medical, office support) does not crowd the Top-10.
+      if (!entry.row.discovery_scan_id) return true;
+      return matchesRoleKeywords(
+        {
+          title: entry.row.title,
+          descriptionText: entry.row.description_text,
+          tags: [],
+        },
+        {
+          keywords: [],
+          targetTitles,
+          roleCoreTokens,
+        }
+      );
+    });
+    eligibleCandidates.length = 0;
+    eligibleCandidates.push(...relevantCandidates);
   }
 
   const anyScored = eligibleCandidates.some((c) => c.hasNumericPriority);
@@ -1333,6 +1436,11 @@ export function getOverviewData(options?: {
               entry.matchedSkills,
               row.search_skill_alignment_score
             ),
+        latestAts: loadLatestAtsForOverview(
+          sqlite,
+          row.id,
+          activeProfile?.id ?? null
+        ),
         salaryMin: employerDisclosedSalary ? row.salary_min : null,
         salaryMax: employerDisclosedSalary ? row.salary_max : null,
         salaryCurrency: employerDisclosedSalary ? row.salary_currency : null,

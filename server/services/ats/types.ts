@@ -73,12 +73,20 @@ export interface AtsStage4EngineeringRubricResult {
   justifications: string[];
 }
 
+export type AtsRecommendationAction =
+  | "mismatch_skip"
+  | "verify_existing_facts"
+  | "add_real_project_to_master"
+  | "run_refinement";
+
 export interface AtsMismatchDiagnosis {
   primaryReason: string;
   plainLanguageSummary: string;
   unmatchedRequiredKeywords: string[];
+  unmatchedPreferredKeywords?: string[];
   unverifiedMasterHints: string[];
   recommendation: string;
+  recommendationAction?: AtsRecommendationAction;
 }
 
 export interface AtsEvaluationBreakdown {

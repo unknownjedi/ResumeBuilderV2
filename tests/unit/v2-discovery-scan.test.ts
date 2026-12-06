@@ -15,6 +15,8 @@ import type { DnsLookupFn } from "@/server/security/ssrf";
 import {
   enqueueDiscoveryScan,
   getDiscoveryScan,
+  matchesDiscoveryLocation,
+  matchesRoleKeywords,
   runActiveJobDiscoveryScan,
 } from "@/server/services/discovery";
 import { setUserJobState } from "@/server/services/jobs";
@@ -664,5 +666,129 @@ describe("V2 Active Job Discovery, Career Page Resolution, Promotion & Overview"
     const registry = createTaskHandlerRegistry();
     expect(registry.has("discovery.scan")).toBe(true);
     expect(getSettings(db).discovery.defaultIntervalMinutes).toBe(1440);
+  });
+
+  it("rejects non-engineering aggregate postings and honors profile locations/exclusions", () => {
+    const roleOptions = {
+      keywords: [
+        "senior software engineer",
+        "ai engineer",
+        "typescript",
+        "react",
+      ],
+      targetTitles: ["Senior Software Engineer", "AI Engineer"],
+      roleCoreTokens: ["ai", "ml", "llm"],
+      excludedKeywords: ["crypto casino"],
+    };
+
+    for (const title of [
+      "(Senior) Sales Manager SaaS (m|w|d)",
+      "Senior Account Executive App Dev, APAC",
+      "Software Test Engineer",
+      "Software Engineer, Developer Relations",
+      "(Senior) New Business Manager SaaS & IoT",
+      "Marketing Growth Lead",
+    ]) {
+      expect(
+        matchesRoleKeywords(
+          { title, descriptionText: "software SaaS TypeScript", tags: ["SaaS"] },
+          roleOptions
+        ),
+        title
+      ).toBe(false);
+    }
+
+    for (const title of [
+      "Backend Engineer II",
+      "Software Engineer, Treasury",
+      "Senior Backend Engineer, Streaming",
+      "Machine Learning Engineer",
+    ]) {
+      expect(
+        matchesRoleKeywords(
+          { title, descriptionText: "Build APIs", tags: [] },
+          roleOptions
+        ),
+        title
+      ).toBe(true);
+    }
+
+    const workplaces = ["remote", "hybrid", "onsite"] as const;
+    const indiaRemote = { locations: ["India", "Remote"] };
+
+    expect(
+      matchesDiscoveryLocation(
+        {
+          locationText: "US Only",
+          countryCode: "US",
+          workplaceType: "remote",
+        },
+        indiaRemote,
+        workplaces
+      )
+    ).toBe(false);
+
+    expect(
+      matchesDiscoveryLocation(
+        {
+          locationText: "Worldwide",
+          countryCode: null,
+          workplaceType: "remote",
+        },
+        indiaRemote,
+        workplaces
+      )
+    ).toBe(true);
+
+    expect(
+      matchesDiscoveryLocation(
+        {
+          locationText: "Bengaluru, India",
+          countryCode: "IN",
+          workplaceType: "hybrid",
+        },
+        indiaRemote,
+        workplaces
+      )
+    ).toBe(true);
+
+    expect(
+      matchesDiscoveryLocation(
+        {
+          locationText: "Berlin, Germany",
+          countryCode: "DE",
+          workplaceType: "onsite",
+        },
+        indiaRemote,
+        workplaces
+      )
+    ).toBe(false);
+
+    expect(
+      matchesDiscoveryLocation(
+        {
+          locationText: "Berlin, Germany",
+          countryCode: "DE",
+          workplaceType: "remote",
+        },
+        {
+          locations: ["Europe", "Remote"],
+          excludedLocations: ["Europe"],
+        },
+        workplaces
+      )
+    ).toBe(false);
+
+    expect(
+      matchesDiscoveryLocation(
+        {
+          locationText: "Remote - USA",
+          countryCode: "US",
+          workplaceType: "remote",
+        },
+        { locations: ["United States", "Remote"] },
+        workplaces
+      )
+    ).toBe(true);
   });
 });

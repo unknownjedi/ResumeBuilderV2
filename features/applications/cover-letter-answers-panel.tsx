@@ -176,6 +176,10 @@ export function CoverLetterAnswersPanel({
   const [loadingStories, setLoadingStories] = React.useState(true);
 
   const [generatingLetter, setGeneratingLetter] = React.useState(false);
+  const [aiProviderInfo, setAiProviderInfo] = React.useState<{
+    provider: string;
+    dataSharingAccepted: boolean;
+  } | null>(null);
   const [savingLetter, setSavingLetter] = React.useState(false);
   const [exportingLetterFormat, setExportingLetterFormat] =
     React.useState<ExportFormat | null>(null);
@@ -198,7 +202,7 @@ export function CoverLetterAnswersPanel({
 
   // Answers local state
   const [selectedPromptKeys, setSelectedPromptKeys] = React.useState<string[]>([
-    "why_interested",
+    "why_this_role",
     "why_good_fit",
   ]);
   const [customPrompt, setCustomPrompt] = React.useState("");
@@ -227,6 +231,36 @@ export function CoverLetterAnswersPanel({
       active = false;
     };
   }, []);
+
+  React.useEffect(() => {
+    let active = true;
+    void fetch("/api/settings", { headers: { Accept: "application/json" } })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active || !data) return;
+        const settings =
+          data.settings && typeof data.settings === "object"
+            ? (data.settings as Record<string, unknown>)
+            : data;
+        const ai =
+          settings.ai && typeof settings.ai === "object"
+            ? (settings.ai as Record<string, unknown>)
+            : {};
+        setAiProviderInfo({
+          provider: typeof ai.provider === "string" ? ai.provider : "none",
+          dataSharingAccepted: ai.dataSharingAccepted === true,
+        });
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const deterministicCoverLetterGeneration = Boolean(
+    aiProviderInfo &&
+      (aiProviderInfo.provider === "none" || !aiProviderInfo.dataSharingAccepted)
+  );
 
   const masterStories = React.useMemo(
     () => buildMasterStoryOptions(careerProfile),
@@ -724,7 +758,13 @@ export function CoverLetterAnswersPanel({
             onClick={() => void handleGenerateCoverLetter()}
           >
             <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-            {coverLetter ? "AI Polish / Regenerate" : "Generate cover letter"}
+            {coverLetter
+              ? deterministicCoverLetterGeneration
+                ? "Regenerate (deterministic)"
+                : "AI Polish / Regenerate"
+              : deterministicCoverLetterGeneration
+                ? "Generate cover letter (deterministic)"
+                : "Generate cover letter"}
           </Button>
 
           <Button
@@ -743,6 +783,13 @@ export function CoverLetterAnswersPanel({
             </span>
           </Button>
         </div>
+
+        {deterministicCoverLetterGeneration ? (
+          <p className="rounded-[6px] border border-[#DFC99B] bg-[#F5EFE2] px-3 py-2 text-[11px] text-[#55584F]">
+            No AI provider is active, so generation uses verified deterministic
+            drafting. Configure an AI provider in Settings to enable AI polish.
+          </p>
+        ) : null}
 
         {/* Master Story Spotlight Picker */}
         {showStoryPicker ? (

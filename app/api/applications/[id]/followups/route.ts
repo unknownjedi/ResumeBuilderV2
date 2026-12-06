@@ -7,6 +7,7 @@ import {
 import { getDb } from "@/server/db/client";
 import {
   createApplicationFollowup,
+  getApplicationDetail,
   listApplicationFollowups,
   mapMaterialsServiceError,
   updateApplicationFollowup,
@@ -81,9 +82,18 @@ export async function PATCH(
   try {
     const { id } = await context.params;
     const followup = updateApplicationFollowup(id, parsedBody.data, getDb());
+    const body = parsedBody.data as Record<string, unknown>;
+    const applicationNote =
+      typeof body.applicationNote === "string"
+        ? body.applicationNote.trim()
+        : "";
+    const application = applicationNote
+      ? getApplicationDetail(id, getDb())
+      : null;
     return NextResponse.json({
       ok: true,
       followup,
+      ...(application ? { application } : {}),
     });
   } catch (err) {
     const mapped = mapMaterialsServiceError(

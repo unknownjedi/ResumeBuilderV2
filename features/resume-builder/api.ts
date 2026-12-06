@@ -345,6 +345,34 @@ export async function exportResumeDraft(
   return { exportRecord, version, downloadUrl };
 }
 
+export async function getPersonaExcludedItemKeys(
+  personaId: string
+): Promise<string[]> {
+  if (!personaId) return [];
+  const response = await fetch(
+    `/api/personas/${encodeURIComponent(personaId)}`,
+    {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) return [];
+  const root = asRecord(data);
+  const persona = asRecord(root?.persona);
+  const items = Array.isArray(persona?.items) ? persona.items : [];
+  const excluded: string[] = [];
+  for (const item of items) {
+    const rec = asRecord(item);
+    if (!rec || rec.included !== false) continue;
+    const itemType = typeof rec.itemType === "string" ? rec.itemType : "";
+    const itemId = typeof rec.itemId === "string" ? rec.itemId : "";
+    if (itemType && itemId) excluded.push(`${itemType}:${itemId}`);
+  }
+  return excluded;
+}
+
 export async function listPersonas(): Promise<PersonaSummary[]> {
   const response = await fetch("/api/personas", {
     method: "GET",
@@ -523,6 +551,41 @@ export async function proposeAiResumeUpdate(
     );
   }
   return proposal;
+}
+
+export async function applyGroundedAiResumeUpdate(
+  draftId: string,
+  structuredContent: StructuredResumeContent,
+  templateSettings?: ResumeTemplateSettings
+): Promise<ResumeDraftDetail> {
+  const response = await fetch(
+    `/api/resumes/${encodeURIComponent(draftId)}/ai-update/apply`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({ structuredContent, templateSettings }),
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw buildApiError(
+      data,
+      response.status,
+      `Failed to apply grounded AI update (HTTP ${response.status}).`
+    );
+  }
+  const root = asRecord(data);
+  const draft = normalizeResumeDraftDetail(root?.draft);
+  if (!draft) {
+    throw new ResumeApiError(
+      "Server returned an invalid applied draft payload.",
+      response.status
+    );
+  }
+  return draft;
 }
 
 export interface PdfPreviewFetchResult {

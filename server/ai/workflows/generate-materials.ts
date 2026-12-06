@@ -158,18 +158,79 @@ export interface GenerateApplicationAnswersResult {
   fallbackReason: string | null;
 }
 
+export const APPLICATION_PROMPT_LABELS: Record<string, string> = {
+  why_this_role: "Why are you interested in this role?",
+  why_company: "Why this company?",
+  why_good_fit: "Why are you a strong fit for this position?",
+  relevant_experience: "Describe your most relevant experience for this role.",
+};
+
+const APPLICATION_PROMPT_KEY_ALIASES: Record<string, string> = {
+  why_interested: "why_this_role",
+};
+
+/**
+ * Canonicalizes legacy application prompt keys so generators, saved rows, and
+ * UI presets all describe the same question with the same key.
+ */
+export function canonicalizeApplicationPromptKey(promptKey: string): string {
+  const trimmed = promptKey.trim();
+  if (!trimmed) return trimmed;
+  const alias = APPLICATION_PROMPT_KEY_ALIASES[trimmed.toLowerCase()];
+  return alias ?? trimmed;
+}
+
+/**
+ * Normalizes prompt text for duplicate detection (case, punctuation, and
+ * whitespace insensitive) without changing the stored display text.
+ */
+export function normalizeApplicationPromptText(promptText: string): string {
+  return promptText
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .replace(/\s+/g, " ");
+}
+
+function normalizeApplicationPromptInput(
+  prompt: ApplicationAnswerPromptInput
+): ApplicationAnswerPromptInput {
+  return {
+    promptKey: canonicalizeApplicationPromptKey(prompt.promptKey),
+    promptText: prompt.promptText.trim(),
+  };
+}
+
+function dedupeApplicationPrompts(
+  prompts: ApplicationAnswerPromptInput[]
+): ApplicationAnswerPromptInput[] {
+  const seen = new Set<string>();
+  const result: ApplicationAnswerPromptInput[] = [];
+  for (const prompt of prompts) {
+    const key = `${prompt.promptKey}\u0000${normalizeApplicationPromptText(
+      prompt.promptText
+    )}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(prompt);
+  }
+  return result;
+}
+
 const DEFAULT_APPLICATION_PROMPTS: ApplicationAnswerPromptInput[] = [
   {
     promptKey: "why_this_role",
-    promptText: "Why are you interested in this role?",
+    promptText: APPLICATION_PROMPT_LABELS.why_this_role,
   },
   {
     promptKey: "why_good_fit",
-    promptText: "Why are you a strong fit for this position?",
+    promptText: APPLICATION_PROMPT_LABELS.why_good_fit,
   },
   {
     promptKey: "relevant_experience",
-    promptText: "Describe your most relevant experience for this role.",
+    promptText: APPLICATION_PROMPT_LABELS.relevant_experience,
   },
 ];
 
@@ -387,6 +448,50 @@ function splitDescriptionLines(text: string | null | undefined): string[] {
     .split(/\r?\n/)
     .map((line) => line.replace(/^\s*(?:[-*•]+|\d+[.)])\s+/, "").trim())
     .filter((line) => line.length > 0);
+}
+
+function trimHeadingPunctuation(value: string): string {
+  return value
+    .trim()
+    .replace(/\s+/g, " ")
+    .replace(/[,;:]+$/g, "")
+    .replace(/\.{2,}$/g, ".")
+    .trim();
+}
+
+function normalizeHeadingForComparison(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .replace(/\s+/g, " ");
+}
+
+/**
+ * Builds an education heading without repeating a field of study that is
+ * already embedded in the qualification (e.g. "B.S. Computer Science" +
+ * "Computer Science" stays "B.S. Computer Science").
+ */
+function buildEducationHeading(
+  qualification: string | null | undefined,
+  fieldOfStudy: string | null | undefined
+): string {
+  const qualificationText = trimHeadingPunctuation(qualification ?? "");
+  const fieldText = trimHeadingPunctuation(fieldOfStudy ?? "");
+
+  if (!fieldText) return qualificationText;
+  if (!qualificationText) return fieldText;
+
+  const normalizedQualification = normalizeHeadingForComparison(qualificationText);
+  const normalizedField = normalizeHeadingForComparison(fieldText);
+  if (
+    normalizedField.length > 0 &&
+    normalizedQualification.includes(normalizedField)
+  ) {
+    return qualificationText;
+  }
+
+  return `${qualificationText} in ${fieldText}`;
 }
 
 interface JobRelevanceContext {
@@ -998,9 +1103,10 @@ function buildDeterministicResume(params: {
     const eduSectionId = "sec-education";
     const entries: ResumeSectionEntry[] = verifiedEdu.map((ed, idx) => {
       const entryId = `entry-edu-${ed.id}`;
-      const degreeHeading = [ed.qualification, ed.fieldOfStudy]
-        .filter(Boolean)
-        .join(" in ");
+      const degreeHeading = buildEducationHeading(
+        ed.qualification,
+        ed.fieldOfStudy
+      );
       const ref = makeEvidenceRef(catalog, "education", ed.id);
       const bullets: ResumeBullet[] = [];
       if (ed.details?.trim() && ref) {
@@ -1890,6 +1996,58 @@ export async function generateCoverLetterDraft(
   };
 }
 
+type ApplicationPromptKind =
+  | "why_this_role"
+  | "why_company"
+  | "why_good_fit"
+  | "relevant_experience"
+  | "general";
+
+function classifyApplicationPrompt(
+  promptKey: string,
+  promptText: string
+): ApplicationPromptKind {
+  const key = canonicalizeApplicationPromptKey(promptKey);
+  if (
+    key === "why_this_role" ||
+    key === "why_company" ||
+    key === "why_good_fit" ||
+    key === "relevant_experience"
+  ) {
+    return key;
+  }
+
+  const lower = promptText.toLowerCase();
+  if (lower.includes("why") && lower.includes("company")) {
+    return "why_company";
+  }
+  if (lower.includes("fit")) {
+    return "why_good_fit";
+  }
+  if (
+    lower.includes("relevant") ||
+    lower.includes("experience") ||
+    lower.includes("background")
+  ) {
+    return "relevant_experience";
+  }
+  if (
+    lower.includes("why") &&
+    (lower.includes("interest") ||
+      lower.includes("role") ||
+      lower.includes("position"))
+  ) {
+    return "why_this_role";
+  }
+  return "general";
+}
+
+function toSentenceFragment(line: string | null | undefined): string | null {
+  const trimmed = line?.trim().replace(/\.+\s*$/, "");
+  if (!trimmed) return null;
+  return `${trimmed.charAt(0).toUpperCase()}${trimmed.slice(1)}`;
+}
+
 function buildDeterministicApplicationAnswer(params: {
   prompt: ApplicationAnswerPromptInput;
   profile: FullCareerProfile;
@@ -1900,6 +2058,10 @@ function buildDeterministicApplicationAnswer(params: {
 }): ApplicationAnswerItem {
   const { prompt, profile, catalog, job, requirements, searchProfile } = params;
   const ctx = buildRelevanceContext(job, requirements, searchProfile);
+  const promptKind = classifyApplicationPrompt(
+    prompt.promptKey,
+    prompt.promptText
+  );
 
   const verifiedExps = rankExperiences(
     profile.experiences.filter((e) => e.verificationStatus === "verified"),
@@ -1912,20 +2074,226 @@ function buildDeterministicApplicationAnswer(params: {
   const verifiedSkills = profile.skills
     .filter((s) => s.verificationStatus === "verified")
     .sort((a, b) => scoreSkill(b, ctx) - scoreSkill(a, ctx));
+  const verifiedAchs = profile.achievements
+    .filter((a) => a.verificationStatus === "verified")
+    .sort((a, b) => scoreTextOverlap(b.text, ctx) - scoreTextOverlap(a.text, ctx));
+
+  const topExp = verifiedExps[0] ?? null;
+  const topProj = verifiedProjs[0] ?? null;
+  const topAch = verifiedAchs[0] ?? null;
+  const topSkills = verifiedSkills.slice(0, 4);
+
+  const expText = topExp ? `${topExp.title} at ${topExp.employer}` : null;
+  const skillText =
+    topSkills.length > 0 ? topSkills.map((s) => s.canonicalName).join(", ") : null;
+  const expHighlight = toSentenceFragment(
+    topExp ? splitDescriptionLines(topExp.description)[0] : null
+  );
+  const projDetailLine = topProj
+    ? splitDescriptionLines(topProj.outcomes)[0] ??
+      splitDescriptionLines(topProj.description)[0] ??
+      splitDescriptionLines(topProj.roleContribution)[0] ??
+      null
+    : null;
+  const projHighlight = toSentenceFragment(projDetailLine);
+  const achText = topAch ? topAch.text.trim().replace(/\.+\s*$/, "") : null;
 
   const refs: ClaimEvidenceRef[] = [];
-  if (verifiedExps[0]) {
-    const r = makeEvidenceRef(catalog, "experience", verifiedExps[0].id);
-    if (r) refs.push(r);
+  const seenRefKeys = new Set<string>();
+  const addRef = (
+    factType: ClaimFactType,
+    factId: string,
+    excerpt?: string | null
+  ) => {
+    const ref = makeEvidenceRef(catalog, factType, factId, excerpt);
+    if (!ref) return;
+    const key = makeFactCatalogKey(factType, factId);
+    if (seenRefKeys.has(key)) return;
+    seenRefKeys.add(key);
+    refs.push(ref);
+  };
+
+  const addExperienceRefs = () => {
+    if (topExp) {
+      addRef("experience", topExp.id, expHighlight ?? undefined);
+    }
+  };
+  const addProjectRefs = () => {
+    if (topProj) {
+      addRef("project", topProj.id, projHighlight ?? undefined);
+    }
+  };
+  const addAchievementRefs = () => {
+    if (topAch) {
+      addRef("achievement", topAch.id, achText ?? undefined);
+    }
+  };
+  const addSkillRefs = () => {
+    for (const sk of topSkills) {
+      addRef("skill", sk.id, sk.canonicalName);
+    }
+  };
+
+  const strengthLead = [
+    expText ? `as ${expText}` : null,
+    skillText ? `with ${skillText}` : null,
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  let answerText: string;
+  switch (promptKind) {
+    case "why_this_role": {
+      const parts: string[] = [
+        `I am interested in the ${job.title} role at ${job.companyName} because it builds directly on my verified experience${
+          expText ? ` as ${expText}` : ""
+        }${skillText ? ` and my work with ${skillText}` : ""}.`,
+      ];
+      addExperienceRefs();
+      addSkillRefs();
+      if (expHighlight) {
+        parts.push(`${expHighlight}.`);
+      }
+      if (topProj && projHighlight) {
+        parts.push(
+          `I have also applied that experience through ${topProj.name}: ${projHighlight}.`
+        );
+        addProjectRefs();
+      }
+      if (achText) {
+        parts.push(`A verified highlight from my track record: ${achText}.`);
+        addAchievementRefs();
+      }
+      answerText = parts.join(" ");
+      break;
+    }
+
+    case "why_company": {
+      const parts: string[] = [
+        `My interest in ${job.companyName} comes from the ${job.title} role's focus on work I have verifiably done${
+          strengthLead ? ` ${strengthLead}` : ""
+        }.`,
+      ];
+      addExperienceRefs();
+      addSkillRefs();
+      if (expHighlight) {
+        parts.push(`${expHighlight}.`);
+      }
+      if (topProj && projHighlight) {
+        parts.push(
+          `I have delivered comparable work on ${topProj.name}: ${projHighlight}.`
+        );
+        addProjectRefs();
+      }
+      if (achText) {
+        parts.push(`One verified achievement in this area is ${achText}.`);
+        addAchievementRefs();
+      }
+      if (parts.length === 1) {
+        parts.push(
+          `The documented responsibilities align with my verified background in ${catalog.items[0].label}.`
+        );
+        addRef(catalog.items[0].factType, catalog.items[0].factId);
+      }
+      answerText = parts.join(" ");
+      break;
+    }
+
+    case "why_good_fit": {
+      const parts: string[] = [
+        `I am a strong fit for the ${job.title} position at ${job.companyName} because my verified background${
+          expText ? ` as ${expText}` : ""
+        }${skillText ? ` spans ${skillText}` : ""}.`,
+      ];
+      addExperienceRefs();
+      addSkillRefs();
+      if (expHighlight) {
+        parts.push(`${expHighlight}.`);
+      }
+      if (topProj && projHighlight) {
+        parts.push(
+          `I have also delivered ${topProj.name}: ${projHighlight}.`
+        );
+        addProjectRefs();
+      }
+      if (achText) {
+        parts.push(`A verified achievement that supports this fit: ${achText}.`);
+        addAchievementRefs();
+      }
+      if (parts.length === 1) {
+        parts.push(
+          `My verified strengths include ${catalog.items[0].label}, which map directly to the role's documented needs.`
+        );
+        addRef(catalog.items[0].factType, catalog.items[0].factId);
+      }
+      answerText = parts.join(" ");
+      break;
+    }
+
+    case "relevant_experience": {
+      const parts: string[] = [];
+      addExperienceRefs();
+      addProjectRefs();
+      addAchievementRefs();
+      addSkillRefs();
+      if (expText) {
+        parts.push(
+          `My most relevant experience is ${expText}${expHighlight ? `. ${expHighlight}.` : "."}`
+        );
+      } else if (topProj) {
+        parts.push(
+          `My most relevant verified work is the project ${topProj.name}${
+            projHighlight ? `. ${projHighlight}.` : "."
+          }`
+        );
+      }
+      if (topProj && expText) {
+        parts.push(
+          `I also worked on ${topProj.name}${projHighlight ? `: ${projHighlight}` : ""}.`
+        );
+      }
+      if (achText) {
+        parts.push(`A relevant verified achievement is ${achText}.`);
+      }
+      if (skillText) {
+        parts.push(`The experience draws on ${skillText}.`);
+      }
+      if (parts.length === 0) {
+        parts.push(
+          `My verified background includes ${catalog.items[0].label}, which is directly relevant to the ${job.title} role at ${job.companyName}.`
+        );
+        addRef(catalog.items[0].factType, catalog.items[0].factId);
+      }
+      answerText = parts.join(" ");
+      break;
+    }
+
+    default: {
+      const parts: string[] = [
+        `My verified background${
+          expText ? ` as ${expText}` : ""
+        }${skillText ? ` includes work with ${skillText}` : ""}, which supports the ${job.title} role at ${job.companyName}.`,
+      ];
+      addExperienceRefs();
+      addSkillRefs();
+      if (expHighlight) {
+        parts.push(`${expHighlight}.`);
+      }
+      if (topProj && projHighlight) {
+        parts.push(`I also contributed to ${topProj.name}: ${projHighlight}.`);
+        addProjectRefs();
+      }
+      if (parts.length === 1) {
+        parts.push(
+          `A verified example is ${catalog.items[0].label}.`
+        );
+        addRef(catalog.items[0].factType, catalog.items[0].factId);
+      }
+      answerText = parts.join(" ");
+      break;
+    }
   }
-  if (verifiedProjs[0]) {
-    const r = makeEvidenceRef(catalog, "project", verifiedProjs[0].id);
-    if (r) refs.push(r);
-  }
-  for (const sk of verifiedSkills.slice(0, 4)) {
-    const r = makeEvidenceRef(catalog, "skill", sk.id);
-    if (r) refs.push(r);
-  }
+
   if (refs.length === 0) {
     const fallback = makeEvidenceRef(
       catalog,
@@ -1933,62 +2301,6 @@ function buildDeterministicApplicationAnswer(params: {
       catalog.items[0].factId
     );
     if (fallback) refs.push(fallback);
-  }
-
-  const skillText =
-    verifiedSkills.length > 0
-      ? verifiedSkills
-          .slice(0, 4)
-          .map((s) => s.canonicalName)
-          .join(", ")
-      : null;
-  const expText = verifiedExps[0]
-    ? `${verifiedExps[0].title} at ${verifiedExps[0].employer}`
-    : null;
-  const expHighlight = verifiedExps[0]
-    ? splitDescriptionLines(verifiedExps[0].description)[0]
-    : null;
-  const projHighlight = verifiedProjs[0]
-    ? `${verifiedProjs[0].name}${
-        splitDescriptionLines(verifiedProjs[0].outcomes)[0]
-          ? ` (${splitDescriptionLines(verifiedProjs[0].outcomes)[0]})`
-          : ""
-      }`
-    : null;
-
-  const lowerPrompt = prompt.promptText.toLowerCase();
-  let answerText: string;
-
-  if (lowerPrompt.includes("why") && lowerPrompt.includes("company")) {
-    answerText = `The ${job.title} opportunity at ${job.companyName} aligns with my verified background${
-      expText ? ` as ${expText}` : ""
-    }${skillText ? ` and experience with ${skillText}` : ""}.`;
-  } else if (
-    lowerPrompt.includes("why") &&
-    (lowerPrompt.includes("interest") || lowerPrompt.includes("role"))
-  ) {
-    answerText = `I am interested in the ${job.title} role at ${job.companyName} because it builds directly on my verified experience${
-      expText ? ` as ${expText}` : ""
-    }${skillText ? ` across ${skillText}` : ""}.`;
-  } else {
-    const parts: string[] = [];
-    if (expText) {
-      parts.push(
-        `Most recently, I worked as ${expText}${expHighlight ? `, where ${expHighlight.charAt(0).toLowerCase()}${expHighlight.slice(1).replace(/\.$/, "")}` : ""}.`
-      );
-    }
-    if (projHighlight) {
-      parts.push(`I also contributed to ${projHighlight}.`);
-    }
-    if (skillText) {
-      parts.push(`My verified skills include ${skillText}.`);
-    }
-    if (parts.length === 0) {
-      parts.push(
-        `My verified background includes ${catalog.items[0].label}, which supports the ${job.title} role at ${job.companyName}.`
-      );
-    }
-    answerText = parts.join(" ");
   }
 
   return {
@@ -2050,10 +2362,13 @@ export async function generateApplicationAnswersDraft(
     : null;
   const settings = getSettings(db);
 
-  const prompts =
-    input.prompts && input.prompts.length > 0
-      ? input.prompts
-      : DEFAULT_APPLICATION_PROMPTS;
+  const prompts = dedupeApplicationPrompts(
+    (
+      input.prompts && input.prompts.length > 0
+        ? input.prompts
+        : DEFAULT_APPLICATION_PROMPTS
+    ).map(normalizeApplicationPromptInput)
+  );
 
   const sensitiveMap = new Map<string, string>();
   const nonSensitivePrompts: ApplicationAnswerPromptInput[] = [];

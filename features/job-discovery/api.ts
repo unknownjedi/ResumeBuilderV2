@@ -537,3 +537,79 @@ export async function deleteCompensationOverride(jobId: string): Promise<void> {
     );
   }
 }
+
+export interface ExportJobPacketOptions {
+  searchProfileId?: string | null;
+  resumeVersionId?: string | null;
+  coverLetterId?: string | null;
+  includePdf?: boolean;
+}
+
+function filenameFromContentDisposition(header: string | null): string | null {
+  if (!header) return null;
+  const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(header);
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1]);
+    } catch {
+      return utf8Match[1];
+    }
+  }
+  const quotedMatch = /filename="([^"]+)"/i.exec(header);
+  if (quotedMatch?.[1]) return quotedMatch[1];
+  const plainMatch = /filename=([^;]+)/i.exec(header);
+  return plainMatch?.[1]?.trim() ?? null;
+}
+
+/**
+ * Requests a bundled application packet ZIP for a job and triggers a browser download.
+ */
+export async function exportJobPacket(
+  jobId: string,
+  options: ExportJobPacketOptions = {}
+): Promise<string> {
+  const body: Record<string, unknown> = {};
+  if (options.searchProfileId) body.searchProfileId = options.searchProfileId;
+  if (options.resumeVersionId) body.resumeVersionId = options.resumeVersionId;
+  if (options.coverLetterId) body.coverLetterId = options.coverLetterId;
+  if (options.includePdf !== undefined) body.includePdf = options.includePdf;
+
+  const response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/packet`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/zip, application/json",
+    },
+    body: JSON.stringify(body),
+  });
+
+  if (!response.ok) {
+    const data = await parseJsonSafe(response);
+    throw new Error(
+      extractApiErrorMessage(
+        data,
+        `Failed to export application packet (HTTP ${response.status}).`
+      )
+    );
+  }
+
+  const blob = await response.blob();
+  const filename =
+    filenameFromContentDisposition(
+      response.headers.get("content-disposition")
+    ) ?? "application-packet.zip";
+
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement("a");
+    link.href = objectUrl;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+
+  return filename;
+}

@@ -633,9 +633,10 @@ export async function updateApplicationFollowup(
     dismissedAt?: string | null;
     dueAt?: string;
     note?: string | null;
+    applicationNote?: string | null;
     status?: "completed" | "dismissed" | "pending";
   }
-): Promise<ApplicationFollowupRecord> {
+): Promise<ApplicationFollowupRecord & { application?: ApplicationRecord | null }> {
   const response = await fetch(
     `/api/applications/${encodeURIComponent(applicationId)}/followups`,
     {
@@ -663,5 +664,11 @@ export async function updateApplicationFollowup(
       response.status
     );
   }
-  return followup;
+  const application = root?.application
+    ? normalizeApplicationRecord(root.application)
+    : null;
+  return {
+    ...followup,
+    ...(application ? { application } : {}),
+  };
 }

@@ -69,10 +69,12 @@ import type {
 import { formatDateTime } from "@/features/job-discovery/types";
 import { AiUpdateForm } from "./ai-update-form";
 import {
+  applyGroundedAiResumeUpdate,
   createResumeVersion,
   evaluateResumeAts,
   exportResumeDraft,
   fetchResumePdfPreview,
+  getPersonaExcludedItemKeys,
   getResumeDraft,
   listBulletVariants,
   listPersonas,
@@ -342,7 +344,10 @@ interface SortableSectionCardProps {
   matchedKeywords: Set<string>;
   onMoveUp: () => void;
   onMoveDown: () => void;
-  onUpdateSection: (updater: (sec: ResumeSection) => ResumeSection) => void;
+  onUpdateSection: (
+    updater: (sec: ResumeSection) => ResumeSection,
+    coalesceKey?: string
+  ) => void;
   onOpenEvidence: (target: ActiveEvidenceTarget) => void;
   onOpenMasterBulletPicker: (
     sectionId: string,
@@ -356,6 +361,14 @@ function createStableClaimId(fallbackIndex: number): string {
     return `claim-${crypto.randomUUID()}`;
   }
   return `claim-${fallbackIndex}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function hasEmptyBulletText(content: StructuredResumeContent): boolean {
+  return content.sections.some((section) =>
+    section.entries.some((entry) =>
+      entry.bullets.some((bullet) => !bullet.text.trim())
+    )
+  );
 }
 
 function SortableSectionCard({
@@ -510,7 +523,7 @@ function SortableSectionCard({
                   ...sec,
                   summaryText: val,
                   summaryUserEditedState: "user_edited",
-                }));
+                }), "summary");
               }}
               rows={3}
               aria-label="Professional summary"
@@ -585,7 +598,7 @@ function SortableSectionCard({
                           }),
                         };
                       }),
-                    }));
+                    }), `skills:${sg.id}`);
                   }}
                   rows={2}
                   aria-label={`${sg.label} skills`}
@@ -621,6 +634,85 @@ function SortableSectionCard({
               ) : null}
             </div>
 
+            <div className="grid gap-1.5 sm:grid-cols-2">
+              <Input
+                value={entry.heading}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  if (!value.trim()) return;
+                  onUpdateSection(
+                    (sec) => ({
+                      ...sec,
+                      entries: sec.entries.map((ent) =>
+                        ent.id === entry.id ? { ...ent, heading: value } : ent
+                      ),
+                    }),
+                    `entry:${entry.id}:heading`
+                  );
+                }}
+                aria-label={`Heading for ${entry.heading}`}
+                placeholder="Role or project title"
+                className="h-7 text-[12px]"
+              />
+              <Input
+                value={entry.subheading ?? ""}
+                onChange={(e) =>
+                  onUpdateSection(
+                    (sec) => ({
+                      ...sec,
+                      entries: sec.entries.map((ent) =>
+                        ent.id === entry.id
+                          ? { ...ent, subheading: e.target.value || null }
+                          : ent
+                      ),
+                    }),
+                    `entry:${entry.id}:subheading`
+                  )
+                }
+                aria-label={`Employer or project link for ${entry.heading}`}
+                placeholder="Employer / project link"
+                className="h-7 text-[12px]"
+              />
+              <Input
+                value={entry.location ?? ""}
+                onChange={(e) =>
+                  onUpdateSection(
+                    (sec) => ({
+                      ...sec,
+                      entries: sec.entries.map((ent) =>
+                        ent.id === entry.id
+                          ? { ...ent, location: e.target.value || null }
+                          : ent
+                      ),
+                    }),
+                    `entry:${entry.id}:location`
+                  )
+                }
+                aria-label={`Location for ${entry.heading}`}
+                placeholder="Location"
+                className="h-7 text-[12px]"
+              />
+              <Input
+                value={entry.dateRange ?? ""}
+                onChange={(e) =>
+                  onUpdateSection(
+                    (sec) => ({
+                      ...sec,
+                      entries: sec.entries.map((ent) =>
+                        ent.id === entry.id
+                          ? { ...ent, dateRange: e.target.value || null }
+                          : ent
+                      ),
+                    }),
+                    `entry:${entry.id}:dateRange`
+                  )
+                }
+                aria-label={`Date range for ${entry.heading}`}
+                placeholder="2021-03 – 2024-08"
+                className="h-7 text-[12px]"
+              />
+            </div>
+
             {entry.bullets.length > 0 ? (
               <div className="space-y-2">
                 {entry.bullets.map((bullet, bIdx) => (
@@ -649,7 +741,7 @@ function SortableSectionCard({
                               }
                             : ent
                         ),
-                      }));
+                      }), bullet.id);
                     }}
                     onMoveUp={() => {
                       onUpdateSection((sec) => ({
@@ -821,6 +913,8 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
   const [bulletVariants, setBulletVariants] = React.useState<
     BulletVariantItem[]
   >([]);
+  const [masterPickerExcludedKeys, setMasterPickerExcludedKeys] =
+    React.useState<string[]>([]);
   const [loadingMasterBullets, setLoadingMasterBullets] = React.useState(false);
 
   const [pdfPreviewBytes, setPdfPreviewBytes] =
@@ -840,6 +934,9 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
   );
   const latestSnapshotRef = React.useRef<StudioSnapshot | null>(null);
   const isDirtyRef = React.useRef(false);
+  const undoCoalesceRef = React.useRef<{ key: string; at: number } | null>(
+    null
+  );
 
   const applyDraftPayload = React.useCallback((loaded: ResumeDraftDetail) => {
     setDraft(loaded);
@@ -974,10 +1071,28 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
   );
 
   const scheduleAutosave = React.useCallback(
-    (nextSnapshot: StudioSnapshot, recordUndo = true) => {
+    (
+      nextSnapshot: StudioSnapshot,
+      recordUndo = true,
+      coalesceKey?: string
+    ) => {
       if (recordUndo && latestSnapshotRef.current) {
-        const prevSnap = latestSnapshotRef.current;
-        setUndoStack((stack) => [...stack.slice(-24), prevSnap]);
+        const now = Date.now();
+        const previous = undoCoalesceRef.current;
+        const shouldCoalesce =
+          Boolean(coalesceKey) &&
+          previous !== null &&
+          previous.key === coalesceKey &&
+          now - previous.at < 700;
+        if (!shouldCoalesce) {
+          const prevSnap = latestSnapshotRef.current;
+          setUndoStack((stack) => [...stack.slice(-24), prevSnap]);
+        }
+        undoCoalesceRef.current = coalesceKey
+          ? { key: coalesceKey, at: now }
+          : null;
+      } else if (!recordUndo) {
+        undoCoalesceRef.current = null;
       }
       latestSnapshotRef.current = nextSnapshot;
       isDirtyRef.current = true;
@@ -985,6 +1100,13 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
 
       if (autosaveTimerRef.current) {
         clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
+      // An unsaved, freshly-added bullet starts empty. Wait until it has text
+      // before persisting; otherwise the server correctly rejects an empty
+      // bullet and the user gets a confusing autosave error.
+      if (hasEmptyBulletText(nextSnapshot.structuredContent)) {
+        return;
       }
       autosaveTimerRef.current = setTimeout(() => {
         autosaveTimerRef.current = null;
@@ -997,7 +1119,8 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
   const updateContent = React.useCallback(
     (
       updater: (prev: StructuredResumeContent) => StructuredResumeContent,
-      recordUndo = true
+      recordUndo = true,
+      coalesceKey?: string
     ) => {
       const currentSnapshot = latestSnapshotRef.current;
       if (!currentSnapshot) return;
@@ -1009,7 +1132,7 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
         templateSettings: currentSnapshot.templateSettings,
       };
       setStructuredContent(nextContent);
-      scheduleAutosave(nextSnapshot, recordUndo);
+      scheduleAutosave(nextSnapshot, recordUndo, coalesceKey);
     },
     [scheduleAutosave]
   );
@@ -1017,7 +1140,8 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
   const updateSettings = React.useCallback(
     (
       updater: (prev: ResumeTemplateSettings) => ResumeTemplateSettings,
-      recordUndo = true
+      recordUndo = true,
+      coalesceKey?: string
     ) => {
       const currentSnapshot = latestSnapshotRef.current;
       if (!currentSnapshot) return;
@@ -1027,13 +1151,14 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
         templateSettings: nextSettings,
       };
       setTemplateSettings(nextSettings);
-      scheduleAutosave(nextSnapshot, recordUndo);
+      scheduleAutosave(nextSnapshot, recordUndo, coalesceKey);
     },
     [scheduleAutosave]
   );
 
   const handleUndo = () => {
     if (undoStack.length === 0) return;
+    undoCoalesceRef.current = null;
     const previous = undoStack[undoStack.length - 1];
     setUndoStack((stack) => stack.slice(0, -1));
     setStructuredContent(previous.structuredContent);
@@ -1534,21 +1659,22 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
     nextContent: StructuredResumeContent
   ) => {
     const currentSnapshot = latestSnapshotRef.current;
-    if (!currentSnapshot) return;
+    if (!currentSnapshot) {
+      throw new Error("Resume draft is still loading. Try again.");
+    }
     if (autosaveTimerRef.current) {
       clearTimeout(autosaveTimerRef.current);
       autosaveTimerRef.current = null;
       isDirtyRef.current = false;
     }
-    setUndoStack((stack) => [...stack.slice(-24), currentSnapshot]);
     const normalized = reindexStructuredContent(nextContent);
-    const nextSnapshot: StudioSnapshot = {
-      structuredContent: normalized,
-      templateSettings: currentSnapshot.templateSettings,
-    };
-    latestSnapshotRef.current = nextSnapshot;
-    setStructuredContent(normalized);
-    await persistSnapshot(nextSnapshot);
+    const updated = await applyGroundedAiResumeUpdate(
+      draftId,
+      sanitizeStructuredContentForApi(normalized),
+      currentSnapshot.templateSettings
+    );
+    setUndoStack((stack) => [...stack.slice(-24), currentSnapshot]);
+    applyDraftPayload(updated);
   };
 
   const handleOpenMasterBulletPicker = async (
@@ -1557,17 +1683,21 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
     entryLabel: string
   ) => {
     setMasterPickerTarget({ sectionId, entryId, entryLabel });
-    if (careerProfilePayload && bulletVariants.length > 0) return;
     setLoadingMasterBullets(true);
     try {
-      const [profileRes, variantsRes] = await Promise.all([
+      const personaId = selectedPersonaId || draft?.personaId || "";
+      const [profileRes, variantsRes, excludedKeys] = await Promise.all([
         careerProfilePayload
           ? Promise.resolve(careerProfilePayload)
           : getCareerProfile(),
-        listBulletVariants().catch(() => [] as BulletVariantItem[]),
+        bulletVariants.length > 0
+          ? Promise.resolve(bulletVariants)
+          : listBulletVariants().catch(() => [] as BulletVariantItem[]),
+        getPersonaExcludedItemKeys(personaId).catch(() => [] as string[]),
       ]);
       setCareerProfilePayload(profileRes);
       setBulletVariants(variantsRes);
+      setMasterPickerExcludedKeys(excludedKeys);
     } catch (err) {
       toast({
         title: "Could not load Master Resume bullets",
@@ -1687,6 +1817,68 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
       (atsEvaluation?.matchedKeywords ?? []).map((kw) => kw.toLowerCase())
     );
   }, [atsEvaluation]);
+
+  const previewGapKeywords = React.useMemo(() => {
+    return Array.from(
+      new Set([
+        ...(atsEvaluation?.missingRequired ?? []),
+        ...(atsEvaluation?.missingPreferred ?? []),
+      ])
+    );
+  }, [atsEvaluation]);
+
+  const factLabelByKey = React.useMemo(() => {
+    const map = new Map<string, string>();
+    for (const fact of verifiedFacts) {
+      map.set(`${fact.factType}:${fact.factId}`, fact.label);
+    }
+    for (const variant of bulletVariants) {
+      map.set(`variant:${variant.id}`, variant.variantLabel);
+    }
+    return map;
+  }, [verifiedFacts, bulletVariants]);
+
+  const formatEvidenceKey = React.useCallback(
+    (key: string): string => {
+      const direct = factLabelByKey.get(key);
+      if (direct) return direct;
+      if (key.startsWith("exp-line:")) {
+        const id = key.split(":")[1] ?? "";
+        return (
+          factLabelByKey.get(`experience:${id}`) ??
+          `Experience ${id.slice(0, 8)}`
+        );
+      }
+      if (key.startsWith("proj-line:")) {
+        const id = key.split(":")[1] ?? "";
+        return factLabelByKey.get(`project:${id}`) ?? `Project ${id.slice(0, 8)}`;
+      }
+      if (key.startsWith("skill:")) {
+        const id = key.slice("skill:".length);
+        return factLabelByKey.get(key) ?? `Skill ${id.slice(0, 8)}`;
+      }
+      if (key.startsWith("variant:")) {
+        const id = key.slice("variant:".length);
+        return `Bullet variant ${id.slice(0, 8)}`;
+      }
+      if (key.startsWith("ach:")) {
+        const id = key.slice("ach:".length);
+        return (
+          factLabelByKey.get(`achievement:${id}`) ??
+          `Achievement ${id.slice(0, 8)}`
+        );
+      }
+      if (key.startsWith("edu:")) {
+        const id = key.slice("edu:".length);
+        return factLabelByKey.get(`education:${id}`) ?? `Education ${id.slice(0, 8)}`;
+      }
+      if (key.startsWith("claim-")) {
+        return `Claim ${key.slice(0, 18)}`;
+      }
+      return key;
+    },
+    [factLabelByKey]
+  );
 
   const previewHtml = React.useMemo(() => {
     if (!structuredContent || !templateSettings) return "";
@@ -2172,6 +2364,69 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
                     );
                   })}
                 </div>
+                {atsHistory.some((item) => item.evidenceUsed.length > 0) ? (
+                  <div className="space-y-1 rounded-[6px] border border-[var(--border)] bg-[var(--surface-muted)] p-2 text-[11px] text-[#55584F]">
+                    {atsHistory.map((item, idx) => {
+                      const prev = idx > 0 ? atsHistory[idx - 1] : null;
+                      const resolved = prev
+                        ? Array.from(
+                            new Set([
+                              ...prev.missingRequired,
+                              ...prev.missingPreferred,
+                            ])
+                          ).filter(
+                            (kw) =>
+                              ![...item.missingRequired, ...item.missingPreferred].includes(
+                                kw
+                              )
+                          )
+                        : [];
+                      if (item.evidenceUsed.length === 0 && resolved.length === 0) {
+                        return null;
+                      }
+                      return (
+                        <div
+                          key={`${item.id}-evidence`}
+                          className="flex flex-wrap items-center gap-1.5"
+                        >
+                          <span className="font-mono tabular-nums text-[#22231F]">
+                            Pass {item.passNumber}:
+                          </span>
+                          {resolved.length > 0 ? (
+                            <span className="text-[#416653]">
+                              resolved {resolved.slice(0, 4).join(", ")}
+                            </span>
+                          ) : null}
+                          {item.evidenceUsed.length > 0 ? (
+                            <span className="text-[#55584F]">
+                              Master facts used:{" "}
+                              <span className="font-mono text-[10px]">
+                                {item.evidenceUsed.slice(0, 6).map((key, idx) => {
+                                  const mapped =
+                                    item.resolvedKeywordsByFact?.[key] ?? [];
+                                  return (
+                                    <React.Fragment key={key}>
+                                      {idx > 0 ? ", " : ""}
+                                      <span title={key}>
+                                        {formatEvidenceKey(key)}
+                                      </span>
+                                      {mapped.length > 0 ? (
+                                        <span className="text-[#416653]">
+                                          {" "}
+                                          → {mapped.join(", ")}
+                                        </span>
+                                      ) : null}
+                                    </React.Fragment>
+                                  );
+                                })}
+                              </span>
+                            </span>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : null}
               </div>
             ) : null}
 
@@ -2432,7 +2687,7 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
                           updateContent((prev) => ({
                             ...prev,
                             header: { ...prev.header, fullName: e.target.value },
-                          }))
+                          }), true, "header:fullName")
                         }
                         className="h-8 text-[12px]"
                       />
@@ -2450,7 +2705,7 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
                               ...prev.header,
                               headline: e.target.value || null,
                             },
-                          }))
+                          }), true, "header:headline")
                         }
                         className="h-8 text-[12px]"
                       />
@@ -2468,7 +2723,7 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
                               ...prev.header,
                               email: e.target.value || null,
                             },
-                          }))
+                          }), true, "header:email")
                         }
                         className="h-8 text-[12px]"
                       />
@@ -2486,7 +2741,7 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
                               ...prev.header,
                               phone: e.target.value || null,
                             },
-                          }))
+                          }), true, "header:phone")
                         }
                         className="h-8 text-[12px]"
                       />
@@ -2504,7 +2759,7 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
                               ...prev.header,
                               location: e.target.value || null,
                             },
-                          }))
+                          }), true, "header:location")
                         }
                         className="h-8 text-[12px]"
                       />
@@ -2582,13 +2837,17 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
                           sections: arraySwapItems(prev.sections, sIdx, sIdx + 1),
                         }))
                       }
-                      onUpdateSection={(updater) =>
-                        updateContent((prev) => ({
-                          ...prev,
-                          sections: prev.sections.map((s) =>
-                            s.id === section.id ? updater(s) : s
-                          ),
-                        }))
+                      onUpdateSection={(updater, coalesceKey) =>
+                        updateContent(
+                          (prev) => ({
+                            ...prev,
+                            sections: prev.sections.map((s) =>
+                              s.id === section.id ? updater(s) : s
+                            ),
+                          }),
+                          true,
+                          coalesceKey
+                        )
                       }
                       onOpenEvidence={handleOpenEvidence}
                       onOpenMasterBulletPicker={(secId, entId, entLabel) =>
@@ -2688,38 +2947,73 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
                 />
               </div>
             ) : (
-              <div className="relative mx-auto w-full max-w-[760px] overflow-hidden rounded-[4px] border border-[var(--border-strong)] bg-white shadow-[0_8px_28px_rgba(34,35,31,0.10)]">
-                <div
-                  style={{
-                    aspectRatio: paperAspectRatio,
-                    minHeight: estimatedPages > 1 ? "980px" : undefined,
-                  }}
-                  className="relative w-full bg-white"
-                >
-                  <iframe
-                    title="Live resume preview"
-                    srcDoc={previewHtml}
-                    sandbox=""
-                    className="h-full w-full border-0 bg-white"
+              <div
+                className={cn(
+                  "flex flex-col gap-3",
+                  highlightKeywordsEnabled && previewGapKeywords.length > 0
+                    ? "min-[1280px]:flex-row min-[1280px]:items-start"
+                    : ""
+                )}
+              >
+                <div className="relative mx-auto w-full max-w-[760px] overflow-hidden rounded-[4px] border border-[var(--border-strong)] bg-white shadow-[0_8px_28px_rgba(34,35,31,0.10)]">
+                  <div
                     style={{
-                      minHeight:
-                        estimatedPages > 1
-                          ? `${estimatedPages * 780}px`
-                          : "780px",
+                      aspectRatio: paperAspectRatio,
+                      minHeight: estimatedPages > 1 ? "980px" : undefined,
                     }}
-                  />
-                  {estimatedPages > 1 ? (
-                    <div
-                      aria-hidden="true"
-                      className="pointer-events-none absolute right-0 left-0 border-t border-dashed border-[var(--warning)]/60"
-                      style={{ top: `${Math.round(100 / estimatedPages)}%` }}
-                    >
-                      <span className="ml-2 inline-block -translate-y-1/2 rounded-[3px] bg-[#F5EFE2] px-1.5 py-0.5 font-data text-[10px] text-[var(--warning)]">
-                        Page 1 / Page 2 guide
+                    className="relative w-full bg-white"
+                  >
+                    <iframe
+                      title="Live resume preview"
+                      srcDoc={previewHtml}
+                      sandbox=""
+                      className="h-full w-full border-0 bg-white"
+                      style={{
+                        minHeight:
+                          estimatedPages > 1
+                            ? `${estimatedPages * 780}px`
+                            : "780px",
+                      }}
+                    />
+                    {estimatedPages > 1 ? (
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute right-0 left-0 border-t border-dashed border-[var(--warning)]/60"
+                        style={{ top: `${Math.round(100 / estimatedPages)}%` }}
+                      >
+                        <span className="ml-2 inline-block -translate-y-1/2 rounded-[3px] bg-[#F5EFE2] px-1.5 py-0.5 font-data text-[10px] text-[var(--warning)]">
+                          Page 1 / Page 2 guide
+                        </span>
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+                {highlightKeywordsEnabled && previewGapKeywords.length > 0 ? (
+                  <aside className="w-full shrink-0 rounded-[6px] border border-[#DFC99B] bg-[#F5EFE2] p-2.5 text-[11px] text-[#55584F] min-[1280px]:w-[190px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-[var(--warning)]">
+                        Unaddressed JD gaps
+                      </span>
+                      <span className="font-data tabular-nums text-[10px] text-[#855F1B]">
+                        {previewGapKeywords.length}
                       </span>
                     </div>
-                  ) : null}
-                </div>
+                    <p className="mt-1 text-[10px] leading-snug text-[#6B5A35]">
+                      Matched JD terms are highlighted in sage. These terms have no
+                      verified Master evidence in this draft.
+                    </p>
+                    <ul className="mt-2 space-y-1">
+                      {previewGapKeywords.slice(0, 12).map((kw) => (
+                        <li
+                          key={kw}
+                          className="rounded-[3px] border border-[#DFC99B] bg-[#FBFAF7] px-1.5 py-0.5 font-mono text-[10px] text-[#22231F]"
+                        >
+                          {kw}
+                        </li>
+                      ))}
+                    </ul>
+                  </aside>
+                ) : null}
               </div>
             )}
           </div>
@@ -2733,6 +3027,8 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
           if (!open) setMasterPickerTarget(null);
         }}
         targetEntryLabel={masterPickerTarget?.entryLabel ?? null}
+        targetEntryId={masterPickerTarget?.entryId ?? null}
+        excludedItemKeys={masterPickerExcludedKeys}
         profile={careerProfilePayload}
         bulletVariants={bulletVariants}
         loading={loadingMasterBullets}

@@ -33,6 +33,7 @@ export const AtsSettingsSchema = z.object({
   enableLocalEmbeddings: z.boolean().default(true),
   localEmbeddingModelDownloaded: z.boolean().default(false),
   enableHiringAgentRubric: z.boolean().default(true),
+  hiringAgentCommand: z.string().trim().max(512).default(""),
 });
 
 export const DiscoverySettingsSchema = z.object({
@@ -110,6 +111,7 @@ export const AtsSettingsPatchSchema = z
     enableLocalEmbeddings: z.boolean().optional(),
     localEmbeddingModelDownloaded: z.boolean().optional(),
     enableHiringAgentRubric: z.boolean().optional(),
+    hiringAgentCommand: z.string().trim().max(512).optional(),
   })
   .strict();
 
@@ -358,6 +360,31 @@ export function updateSettings(
             err instanceof AiProviderError
               ? err.message
               : "Invalid CLI arguments template.",
+        },
+      ]);
+    }
+  }
+
+  const hiringAgentCommand = nextSettings.ats.hiringAgentCommand.trim();
+  if (hiringAgentCommand) {
+    try {
+      const [executable] = tokenizeArgsTemplate(hiringAgentCommand);
+      if (!executable) {
+        throw new AiProviderError(
+          "PROVIDER_NOT_CONFIGURED",
+          "Hiring-agent command is empty."
+        );
+      }
+      validateExecutableCommand(executable);
+    } catch (err) {
+      throw new ZodError([
+        {
+          code: "custom",
+          path: ["ats", "hiringAgentCommand"],
+          message:
+            err instanceof AiProviderError
+              ? err.message
+              : "Invalid hiring-agent command.",
         },
       ]);
     }

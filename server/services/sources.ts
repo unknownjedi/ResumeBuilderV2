@@ -1191,6 +1191,8 @@ const AGGREGATOR_AND_RESTRICTED_DOMAINS = [
   "remoteok.com",
   "remotive.com",
   "arbeitnow.com",
+  "arbeitnow.nl",
+  "arbeitnow.ch",
   "wellfound.com",
   "angel.co",
   "monster.com",
@@ -1469,9 +1471,14 @@ function canonicalizeCareerRootUrl(rawUrl: string): string {
   if (segments.length >= 2) {
     const first = segments[0].toLowerCase();
     if (
-      (first === "careers" || first === "jobs" || first === "openings") &&
-      (segments[1].includes("-") || /\d/.test(segments[1]))
+      first === "careers" ||
+      first === "career" ||
+      first === "jobs" ||
+      first === "openings" ||
+      first === "positions"
     ) {
+      // Normalize any nested job-detail or category path to the career root.
+      // Individual job pages must never be promoted as a company portal.
       parsed.pathname = `/${first}`;
       parsed.search = "";
       return parsed.toString();

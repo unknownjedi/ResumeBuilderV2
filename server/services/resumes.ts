@@ -1610,6 +1610,29 @@ function applyPersonaSnapshotOverrides(params: {
     languages: { itemType: "language", prefix: "entry-lang-" },
   };
 
+  const variantIsFactual = (
+    variant: typeof bulletVariants.$inferSelect
+  ): boolean => {
+    const factKey = makeFactCatalogKey(variant.parentType, variant.parentId);
+    const fact = catalog.byKey[factKey];
+    if (!fact) return false;
+    const violations = validateClaimAgainstCatalog({
+      text: variant.text,
+      userEditedState: "generated",
+      evidenceRefs: [
+        {
+          factType: variant.parentType,
+          factId: variant.parentId,
+          evidenceLinkId: fact.defaultEvidenceLinkId,
+          excerpt: variant.text,
+        },
+      ],
+      catalog,
+      claimLabel: `bullet variant "${variant.id}"`,
+    });
+    return violations.length === 0;
+  };
+
   for (const section of nextDoc.sections) {
     if (section.type === "skills") {
       section.skillGroups = section.skillGroups
@@ -1649,7 +1672,7 @@ function applyPersonaSnapshotOverrides(params: {
           const variant = pItem?.preferredVariantId
             ? variantById.get(pItem.preferredVariantId)
             : undefined;
-          if (!variant) return bullet;
+          if (!variant || !variantIsFactual(variant)) return bullet;
           return { ...bullet, text: variant.text };
         });
 
@@ -1667,7 +1690,7 @@ function applyPersonaSnapshotOverrides(params: {
               variant.parentId
             );
             const fact = catalog.byKey[factKey];
-            if (fact) {
+            if (fact && variantIsFactual(variant)) {
               const alreadyHas = updatedBullets.some(
                 (b) => b.text.trim().toLowerCase() === variant.text.trim().toLowerCase()
               );
@@ -2028,6 +2051,136 @@ export function updateResumeDraft(
     },
     { behavior: "immediate" }
   );
+
+  const detail = getResumeDraftDetail(existingDraft.id, db);
+  if (!detail) {
+    throw new ResumeServiceError(
+      "RESUME_NOT_FOUND",
+      404,
+      `Resume draft not found: ${id}`
+    );
+  }
+  return detail;
+}
+
+export interface ApplyGroundedAiResumeInput {
+  structuredContent: unknown;
+  templateSettings?: unknown;
+}
+
+/**
+ * Persists an AI-previewed, factuality-validated resume document while
+ * preserving the verified/needs_review states produced by the grounded AI
+ * proposal. Unlike manual PATCH edits, this path does not downgrade newly
+ * added grounded claims to `needs_review`, so the projected ATS score and the
+ * post-apply ATS score are computed against the same document.
+ */
+export async function applyGroundedAiResumeContent(
+  id: string,
+  input: ApplyGroundedAiResumeInput,
+  db: AppDatabase = getDb(),
+  now: () => Date = () => new Date()
+): Promise<ResumeDraftDetail> {
+  const existingDraft = db
+    .select()
+    .from(resumeDrafts)
+    .where(eq(resumeDrafts.id, id))
+    .get();
+  if (!existingDraft) {
+    throw new ResumeServiceError(
+      "RESUME_NOT_FOUND",
+      404,
+      `Resume draft not found: ${id}`
+    );
+  }
+
+  const currentDoc = StructuredResumeDocumentSchema.parse(
+    safeJsonParse(existingDraft.structuredContentJson, {
+      version: 1,
+      header: { fullName: "Candidate", links: [] },
+      sections: [],
+    })
+  );
+  const currentSettings = ResumeTemplateSettingsSchema.parse(
+    safeJsonParse(
+      existingDraft.templateSettingsJson,
+      DEFAULT_RESUME_TEMPLATE_SETTINGS
+    )
+  );
+  const catalog = buildVerifiedFactCatalog(getFullCareerProfile(db));
+  const parsedIncoming = normalizeIncomingStructuredDocument(
+    input.structuredContent,
+    currentDoc,
+    catalog
+  );
+  const existingClaimRows = db
+    .select()
+    .from(resumeClaims)
+    .where(eq(resumeClaims.resumeDraftId, existingDraft.id))
+    .all();
+  const existingByStableId = new Map(
+    existingClaimRows.map((c) => [c.stableClaimId, c])
+  );
+
+  const nextDoc = validateAndNormalizeDocumentClaims({
+    doc: parsedIncoming,
+    existingClaimsByStableId: existingByStableId,
+    catalog,
+    isFromUpdate: false,
+  });
+  const nextSettings =
+    input.templateSettings !== undefined
+      ? normalizeIncomingTemplateSettings(input.templateSettings, currentSettings)
+      : currentSettings;
+  const nowIso = now().toISOString();
+  const flattenedClaims = flattenResumeClaims(nextDoc);
+
+  db.transaction(
+    (tx) => {
+      tx.update(resumeDrafts)
+        .set({
+          structuredContentJson: JSON.stringify(nextDoc),
+          templateSettingsJson: JSON.stringify(nextSettings),
+          updatedAt: nowIso,
+        })
+        .where(eq(resumeDrafts.id, existingDraft.id))
+        .run();
+
+      syncDraftClaimsTx(
+        tx,
+        existingDraft.id,
+        flattenedClaims,
+        catalog,
+        nowIso
+      );
+    },
+    { behavior: "immediate" }
+  );
+
+  const history = listAtsEvaluationsForDraft(existingDraft.id, db);
+  const nextPassNumber =
+    history.length > 0 ? history[history.length - 1].passNumber + 1 : 0;
+  const evidenceUsed = Array.from(
+    new Set(
+      flattenedClaims.flatMap((claim) =>
+        claim.evidenceRefs.map((ref) =>
+          makeFactCatalogKey(ref.factType, ref.factId)
+        )
+      )
+    )
+  );
+  await evaluateResumeDraftAts({
+    draftId: existingDraft.id,
+    doc: nextDoc,
+    templateSettings: nextSettings,
+    jobId: existingDraft.jobId,
+    searchProfileId: existingDraft.searchProfileId,
+    passNumber: nextPassNumber,
+    includePdfCheck: false,
+    evidenceUsed,
+    db,
+    now,
+  });
 
   const detail = getResumeDraftDetail(existingDraft.id, db);
   if (!detail) {

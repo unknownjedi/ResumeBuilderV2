@@ -37,6 +37,10 @@ import {
   getSearchProfileById,
   updateSearchProfile,
 } from "@/server/services/search-profiles";
+import {
+  createOrTailorResumeDraft,
+  refineDraftById,
+} from "@/server/services/resumes";
 import { updateSettings } from "@/server/services/settings";
 
 describe("V2 Track A: Role Personas, Bullet Variants, Seniority & Search Profiles", () => {
@@ -319,6 +323,28 @@ describe("V2 Track A: Role Personas, Bullet Variants, Seniority & Search Profile
         )
       ).toThrowError(/unverified numeric\/scale metric/i);
 
+      // Fabricated SKILL claims must also be rejected. The parent experience
+      // has no Go/Kafka/Rust/Terraform evidence, so this is hallucinated work.
+      expect(() =>
+        createBulletVariant(
+          {
+            parentType: "experience",
+            parentId: exp.id,
+            variantLabel: "Fabricated stack",
+            text: "Built Go and Rust microservices with Kafka and Terraform.",
+          },
+          db
+        )
+      ).toThrowError(/unverified skill claim/i);
+
+      expect(() =>
+        updateBulletVariant(
+          validExpVariant.id,
+          { text: "Rebuilt the developer portal in Go and deployed Kafka on Kubernetes." },
+          db
+        )
+      ).toThrowError(/unverified skill claim/i);
+
       expect(listBulletVariants({ parentType: "experience", parentId: exp.id }, db)).toHaveLength(1);
       expect(deleteBulletVariant(validAchVariant.id, db)?.deleted).toBe(true);
 
@@ -540,6 +566,124 @@ describe("V2 Track A: Role Personas, Bullet Variants, Seniority & Search Profile
       expect(aiAnalyzedRow?.detectedSeniority).toBe("sde2");
       expect(aiAnalyzedRow?.detectedMinYears).toBe(2);
       expect(aiAnalyzedRow?.detectedMaxYears).toBe(4);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("does not re-add persona-excluded items during automatic ATS refinement", async () => {
+    const { db, sqlite } = createTestDatabase();
+    try {
+      upsertProfile(
+        {
+          fullName: "Riya Shah",
+          headline: "Senior Backend Engineer",
+          summary: "Backend and frontend engineer.",
+          verificationStatus: "verified",
+        },
+        db
+      );
+
+      const backendExp = createExperience(
+        {
+          employer: "Alpha Systems",
+          title: "Senior Software Engineer",
+          description:
+            "Built TypeScript services and PostgreSQL APIs for high-volume payments.",
+          verificationStatus: "verified",
+        },
+        db
+      );
+      const frontendExp = createExperience(
+        {
+          employer: "Beta Studio",
+          title: "Frontend Engineer",
+          description:
+            "Built React dashboards and frontend performance tooling.",
+          verificationStatus: "verified",
+        },
+        db
+      );
+
+      const persona = createPersona(
+        {
+          name: "Backend Only",
+          isDefault: false,
+          customHeadline: "Senior Backend Engineer",
+        },
+        db
+      );
+      putPersonaItems(
+        persona.id,
+        {
+          items: [
+            {
+              itemType: "experience",
+              itemId: frontendExp.id,
+              included: false,
+              sortOrder: 1,
+            },
+          ],
+        },
+        db
+      );
+
+      const searchProfile = createSearchProfile(
+        {
+          name: "Backend Roles",
+          personaId: persona.id,
+          targetTitles: ["Senior Software Engineer"],
+          allowedSeniorities: ["senior_sde"],
+          locations: ["Remote"],
+        },
+        db
+      );
+
+      const ingested = await ingestManualJob(
+        {
+          title: "Senior Software Engineer",
+          companyName: "Acme Cloud",
+          descriptionText: [
+            "Requirements:",
+            "- TypeScript and PostgreSQL",
+            "- React and frontend dashboards",
+            "- Kubernetes",
+          ].join("\n"),
+        },
+        db
+      );
+
+      updateSettings(
+        {
+          ats: {
+            autoRefineOnTailor: true,
+            threshold: 95,
+            maxRefinementPasses: 3,
+          },
+        },
+        db
+      );
+
+      const draft = await createOrTailorResumeDraft({
+        jobId: ingested.job!.id,
+        searchProfileId: searchProfile.id,
+        personaId: persona.id,
+        mode: "deterministic",
+        db,
+      });
+      const refined = await refineDraftById({
+        resumeDraftId: draft.id,
+        targetThreshold: 95,
+        maxPasses: 3,
+        mode: "deterministic",
+        db,
+      });
+
+      const headings = refined.draft.structuredContent.sections.flatMap((s) =>
+        s.entries.map((e) => e.heading)
+      );
+      expect(headings).toContain(backendExp.title);
+      expect(headings).not.toContain(frontendExp.title);
     } finally {
       sqlite.close();
     }

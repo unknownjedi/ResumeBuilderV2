@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
 import { and, desc, eq } from "drizzle-orm";
 import { z } from "zod";
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -10,6 +11,7 @@ import {
   isSensitiveApplicationPrompt,
   PaperSizeSchema,
   ResumeTemplateSettingsSchema,
+  type StructuredResumeDocument,
 } from "../ai/schemas/resume-generation";
 import { analyzeJobWithBudget } from "../ai/workflows/analyze-job";
 import { getDb, getSqlite, type AppDatabase, type SqliteDatabase } from "../db/client";
@@ -21,6 +23,7 @@ import {
   type ExportFormat,
 } from "../db/schema/applications";
 import { bulletVariants, careerPersonas } from "../db/schema/career";
+import { JOB_STATUSES, type JobStatus } from "../db/schema/jobs";
 import {
   mcpToolRuns,
   type McpToolRunStatus,
@@ -46,10 +49,19 @@ import {
   refineResumeToAtsThreshold,
 } from "../services/ats";
 import { runActiveJobDiscoveryScan } from "../services/discovery";
-import { getJobDetail, ingestManualJob, searchJobs } from "../services/jobs";
+import {
+  getJobDetail,
+  ingestManualJob,
+  searchJobs,
+  type SearchJobsFilters,
+} from "../services/jobs";
 import { computeJobMatch } from "../services/matching";
 import { getPersonaDetail, listPersonas } from "../services/personas";
 import { getFullCareerProfile } from "../services/profile";
+import {
+  CANONICAL_SENIORITIES,
+  type CanonicalSeniority,
+} from "../services/seniority";
 import {
   createOrTailorResumeDraft,
   exportResumeDocument,
@@ -203,6 +215,7 @@ export function buildMcpStdioSnippet(appDataDir?: string): {
     {
       command: string;
       args: string[];
+      cwd: string;
       env: Record<string, string>;
     }
   >;
@@ -213,6 +226,7 @@ export function buildMcpStdioSnippet(appDataDir?: string): {
       "personal-job-copilot": {
         command: "npx",
         args: ["tsx", "scripts/mcp-server.mjs", "--stdio"],
+        cwd: path.resolve(process.cwd()),
         env: {
           APP_DATA_DIR: paths.base,
         },
@@ -431,6 +445,295 @@ function filterVerifiedMasterProfile(db: AppDatabase) {
   };
 }
 
+const PASTED_RESUME_CLAIM_ID = "pasted-resume-text";
+
+const PASTED_SECTION_PATTERNS: Array<{
+  type:
+    | "summary"
+    | "experience"
+    | "projects"
+    | "skills"
+    | "education"
+    | "certifications"
+    | "achievements";
+  title: string;
+  pattern: RegExp;
+}> = [
+  {
+    type: "summary",
+    title: "Summary",
+    pattern: /^(?:professional\s+)?summary$|^profile$|^objective$/i,
+  },
+  {
+    type: "experience",
+    title: "Experience",
+    pattern: /^(?:work\s+|professional\s+|relevant\s+)?experience$|^employment(?:\s+history)?$/i,
+  },
+  {
+    type: "projects",
+    title: "Projects",
+    pattern: /^(?:personal\s+|selected\s+|key\s+)?projects?$/i,
+  },
+  {
+    type: "skills",
+    title: "Skills",
+    pattern: /^(?:technical\s+|core\s+)?skills$|^technologies$|^tech\s+stack$/i,
+  },
+  {
+    type: "education",
+    title: "Education",
+    pattern: /^education$|^academic\s+background$/i,
+  },
+  {
+    type: "certifications",
+    title: "Certifications",
+    pattern: /^certifications?$|^licenses?(?:\s+and\s+certifications)?$/i,
+  },
+  {
+    type: "achievements",
+    title: "Achievements",
+    pattern: /^(?:key\s+|selected\s+)?achievements?$|^awards?$/i,
+  },
+];
+
+function normalizePastedHeading(line: string): string {
+  return line
+    .trim()
+    .replace(/^[#*]+\s*/, "")
+    .replace(/[:]+$/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function stripPastedBullet(line: string): string {
+  return line
+    .trim()
+    .replace(/^(?:[-*•▪◦·—–]|\d+[.)])\s+/, "")
+    .trim();
+}
+
+function parsePastedSkillNames(lines: readonly string[]): string[] {
+  const raw = lines
+    .join(", ")
+    .split(/[,|•▪◦·;]/)
+    .map((part) => part.replace(/^(?:[-*—–]|\d+[.)])\s*/, "").trim())
+    .filter(Boolean);
+  return Array.from(new Set(raw));
+}
+
+/**
+ * Wraps pasted resume text in a structured, verified document so the full ATS
+ * engine (including PDF spatial parse integrity) can evaluate it without
+ * persisting a resume draft. Section headings are detected heuristically; the
+ * user's actual text is never fabricated or rewritten.
+ */
+function buildSyntheticResumeDocument(
+  resumeText: string
+): StructuredResumeDocument {
+  const lines = resumeText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+  const email = resumeText.match(
+    /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/
+  )?.[0];
+  const phone = resumeText.match(
+    /(?:\+?\d{1,3}[\s-]?)?(?:\(?\d{2,4}\)?[\s-]?)?\d{3}[\s-]?\d{3,4}[\s-]?\d{0,4}/
+  )?.[0];
+  const firstLine = lines[0] ?? "";
+  const fullName =
+    firstLine &&
+    firstLine.length <= 80 &&
+    !firstLine.includes("@") &&
+    !/https?:\/\//i.test(firstLine) &&
+    firstLine.split(/\s+/).length <= 6
+      ? firstLine
+      : "Pasted Resume Text";
+
+  const blocks: Array<{
+    type: (typeof PASTED_SECTION_PATTERNS)[number]["type"];
+    title: string;
+    lines: string[];
+  }> = [];
+  let current: (typeof blocks)[number] | null = null;
+  const preamble: string[] = [];
+
+  for (const line of lines) {
+    const heading = normalizePastedHeading(line);
+    const match = PASTED_SECTION_PATTERNS.find((section) =>
+      section.pattern.test(heading)
+    );
+    if (match) {
+      current = { type: match.type, title: match.title, lines: [] };
+      blocks.push(current);
+      continue;
+    }
+    if (current) {
+      current.lines.push(line);
+    } else if (line !== firstLine) {
+      preamble.push(line);
+    }
+  }
+
+  const sections: StructuredResumeDocument["sections"] = [];
+  let sectionOrder = 0;
+
+  const addBulletSection = (
+    type: "experience" | "projects" | "education" | "certifications" | "achievements",
+    title: string,
+    blockLines: readonly string[]
+  ) => {
+    const bullets = blockLines
+      .map(stripPastedBullet)
+      .filter(Boolean)
+      .map((text, index) => ({
+        id: `pasted-${type}-bullet-${index}`,
+        sectionId: `pasted-${type}`,
+        stableEntryId: `pasted-${type}-entry`,
+        text,
+        sortOrder: index,
+        userEditedState: "generated" as const,
+        verificationStatus: "verified" as const,
+        evidenceRefs: [],
+      }));
+    if (bullets.length === 0) return;
+    sections.push({
+      id: `pasted-${type}`,
+      type,
+      title,
+      sortOrder: sectionOrder++,
+      summaryText: null,
+      summaryClaimId: null,
+      summaryEvidenceRefs: [],
+      entries: [
+        {
+          id: `pasted-${type}-entry`,
+          heading: title,
+          subheading: null,
+          location: null,
+          dateRange: null,
+          sortOrder: 0,
+          bullets,
+        },
+      ],
+      skillGroups: [],
+    });
+  };
+
+  for (const block of blocks) {
+    if (block.type === "summary") {
+      const text = block.lines.join("\n").trim();
+      if (text) {
+        sections.push({
+          id: "pasted-summary",
+          type: "summary",
+          title: block.title,
+          sortOrder: sectionOrder++,
+          summaryText: text,
+          summaryClaimId: PASTED_RESUME_CLAIM_ID,
+          summaryUserEditedState: "generated",
+          summaryVerificationStatus: "verified",
+          summaryEvidenceRefs: [],
+          entries: [],
+          skillGroups: [],
+        });
+      }
+      continue;
+    }
+    if (block.type === "skills") {
+      const names = parsePastedSkillNames(block.lines);
+      if (names.length > 0) {
+        sections.push({
+          id: "pasted-skills",
+          type: "skills",
+          title: block.title,
+          sortOrder: sectionOrder++,
+          summaryText: null,
+          summaryClaimId: null,
+          summaryEvidenceRefs: [],
+          entries: [],
+          skillGroups: [
+            {
+              id: "pasted-skills-group",
+              label: "Technical Skills",
+              items: names.map((name, index) => {
+                const factId = `pasted-skill-${index}`;
+                return {
+                  factId,
+                  name,
+                  proficiency: null,
+                  evidenceRefs: [
+                    {
+                      factType: "skill" as const,
+                      factId,
+                      evidenceLinkId: null,
+                      excerpt: name,
+                    },
+                  ],
+                };
+              }),
+            },
+          ],
+        });
+      }
+      continue;
+    }
+    addBulletSection(block.type, block.title, block.lines);
+  }
+
+  const preambleText = preamble.join("\n").trim();
+  if (sections.length === 0) {
+    sections.push({
+      id: "pasted-summary",
+      type: "summary",
+      title: "Pasted Resume Text",
+      sortOrder: 0,
+      summaryText: resumeText,
+      summaryClaimId: PASTED_RESUME_CLAIM_ID,
+      summaryUserEditedState: "generated",
+      summaryVerificationStatus: "verified",
+      summaryEvidenceRefs: [],
+      entries: [],
+      skillGroups: [],
+    });
+  } else if (
+    preambleText &&
+    !sections.some((section) => section.type === "summary")
+  ) {
+    sections.unshift({
+      id: "pasted-summary",
+      type: "summary",
+      title: "Summary",
+      sortOrder: 0,
+      summaryText: preambleText,
+      summaryClaimId: PASTED_RESUME_CLAIM_ID,
+      summaryUserEditedState: "generated",
+      summaryVerificationStatus: "verified",
+      summaryEvidenceRefs: [],
+      entries: [],
+      skillGroups: [],
+    });
+    sections.forEach((section, index) => {
+      section.sortOrder = index;
+    });
+  }
+
+  return {
+    version: 1,
+    header: {
+      fullName,
+      headline: null,
+      email: email ?? null,
+      phone: phone ?? null,
+      location: null,
+      links: [],
+    },
+    sections,
+  };
+}
+
+
 /**
  * Creates direct, service-backed MCP tool handlers with audit logging and safety guardrails.
  */
@@ -489,31 +792,42 @@ export function createPjcMcpHandlers(options: PjcMcpContextOptions = {}) {
       ),
 
     list_search_profiles: async () =>
-      runAudited("list_search_profiles", {}, () => ({
-        ok: true,
-        items: listSearchProfiles(resolveDb()),
-      })),
+      runAudited("list_search_profiles", {}, () => {
+        const db = resolveDb();
+        const ats = getSettings(db).ats;
+        return {
+          ok: true,
+          items: listSearchProfiles(db),
+          atsSettings: {
+            threshold: ats.threshold,
+            maxRefinementPasses: ats.maxRefinementPasses,
+            minImprovementDelta: ats.minImprovementDelta,
+            autoRefineOnTailor: ats.autoRefineOnTailor,
+          },
+        };
+      }),
 
     search_jobs: async (args: {
       q?: string;
       searchProfileId?: string;
       workplaceType?: "remote" | "hybrid" | "onsite" | "unspecified";
+      seniority?: CanonicalSeniority;
+      status?: JobStatus;
       limit?: number;
       offset?: number;
     }) =>
-      runAudited("search_jobs", args, () =>
-        searchJobs(
-          {
-            q: args.q,
-            searchProfileId: args.searchProfileId,
-            workplaceType: args.workplaceType,
-            limit: args.limit,
-            offset: args.offset,
-          },
-          resolveDb(),
-          resolveSqlite()
-        )
-      ),
+      runAudited("search_jobs", args, () => {
+        const filters: SearchJobsFilters = {
+          q: args.q,
+          searchProfileId: args.searchProfileId,
+          workplaceType: args.workplaceType,
+          seniority: args.seniority,
+          status: args.status,
+          limit: args.limit,
+          offset: args.offset,
+        };
+        return searchJobs(filters, resolveDb(), resolveSqlite());
+      }),
 
     get_job_detail: async (args: {
       jobId: string;
@@ -612,11 +926,50 @@ export function createPjcMcpHandlers(options: PjcMcpContextOptions = {}) {
       ),
 
     score_resume_ats: async (args: {
-      resumeDraftId: string;
+      resumeDraftId?: string;
+      resumeText?: string;
+      jobId?: string;
       includePdfCheck?: boolean;
     }) =>
       runAudited("score_resume_ats", args, async () => {
         const db = resolveDb();
+        const pastedText = args.resumeText?.trim() ?? "";
+
+        if (pastedText) {
+          if (!args.jobId) {
+            throw new McpToolGuardError(
+              "VALIDATION_ERROR",
+              "jobId is required when scoring pasted resumeText.",
+              400
+            );
+          }
+          const warning =
+            "Pasted resume text was parsed into a temporary structured document and rendered to an in-memory PDF for the full parse-integrity audit. No draft was saved.";
+          const result = await evaluateResumeDraftAts({
+            doc: buildSyntheticResumeDocument(pastedText),
+            jobId: args.jobId,
+            includePdfCheck: args.includePdfCheck ?? true,
+            db,
+            now: options.now,
+          });
+          return {
+            ...result,
+            evaluationMode: "pasted_text" as const,
+            warnings: [warning],
+            parseWarnings: Array.from(
+              new Set([...result.parseWarnings, warning])
+            ),
+          };
+        }
+
+        if (!args.resumeDraftId) {
+          throw new McpToolGuardError(
+            "VALIDATION_ERROR",
+            "Provide either resumeDraftId or resumeText (max 60000 chars) to evaluate.",
+            400
+          );
+        }
+
         const draft = getResumeDraftDetail(args.resumeDraftId, db);
         if (!draft) {
           throw new McpToolGuardError(
@@ -625,16 +978,19 @@ export function createPjcMcpHandlers(options: PjcMcpContextOptions = {}) {
             404
           );
         }
-        return evaluateResumeDraftAts({
-          draftId: draft.id,
-          doc: draft.structuredContent,
-          templateSettings: draft.templateSettings,
-          jobId: draft.jobId,
-          searchProfileId: draft.searchProfileId,
-          includePdfCheck: args.includePdfCheck ?? false,
-          db,
-          now: options.now,
-        });
+        return {
+          ...(await evaluateResumeDraftAts({
+            draftId: draft.id,
+            doc: draft.structuredContent,
+            templateSettings: draft.templateSettings,
+            jobId: draft.jobId,
+            searchProfileId: draft.searchProfileId,
+            includePdfCheck: args.includePdfCheck ?? false,
+            db,
+            now: options.now,
+          })),
+          evaluationMode: "resume_draft" as const,
+        };
       }),
 
     refine_resume: async (args: {
@@ -726,6 +1082,7 @@ export function createPjcMcpHandlers(options: PjcMcpContextOptions = {}) {
           paperSize: effectiveSettings.paperSize,
           pageCount: result.extractAudit.pageCount,
           charCount: result.extractAudit.charCount,
+          textPreview: result.extractAudit.textPreview,
           warnings: result.extractAudit.warnings,
           cached: result.cached,
           cacheKey: result.cacheKey,
@@ -1023,7 +1380,8 @@ export function createMcpServer(options: PjcMcpContextOptions = {}): McpServer {
   server.registerTool(
     "list_search_profiles",
     {
-      description: "List search profiles with filters and target seniority.",
+      description:
+        "List search profiles with filters, target seniority, and current ATS settings.",
       inputSchema: z.object({}),
     },
     wrap(async () => handlers.list_search_profiles())
@@ -1039,6 +1397,8 @@ export function createMcpServer(options: PjcMcpContextOptions = {}): McpServer {
         workplaceType: z
           .enum(["remote", "hybrid", "onsite", "unspecified"])
           .optional(),
+        seniority: z.enum(CANONICAL_SENIORITIES).optional(),
+        status: z.enum(JOB_STATUSES).optional(),
         limit: z.number().int().min(1).max(200).optional(),
         offset: z.number().int().min(0).optional(),
       }),
@@ -1138,9 +1498,12 @@ export function createMcpServer(options: PjcMcpContextOptions = {}): McpServer {
   server.registerTool(
     "score_resume_ats",
     {
-      description: "Evaluate a resume draft with the 4-stage ATS engine.",
+      description:
+        "Evaluate a resume draft (resumeDraftId) or pasted resume text (resumeText + jobId) with the 4-stage ATS engine. Pasted text is evaluated structurally and is not persisted.",
       inputSchema: z.object({
-        resumeDraftId: z.string().min(1),
+        resumeDraftId: z.string().min(1).optional(),
+        resumeText: z.string().trim().min(1).max(60_000).optional(),
+        jobId: z.string().min(1).optional(),
         includePdfCheck: z.boolean().optional(),
       }),
     },
@@ -1186,7 +1549,7 @@ export function createMcpServer(options: PjcMcpContextOptions = {}): McpServer {
     "preview_resume_pdf",
     {
       description:
-        "Render and audit a resume PDF preview returning page count, char count, and warnings.",
+        "Render and audit a resume PDF preview returning page count, char count, bounded extracted text, and warnings.",
       inputSchema: z.object({
         resumeDraftId: z.string().min(1),
         paperSize: PaperSizeSchema.optional(),
@@ -1498,9 +1861,10 @@ function isAllowedLocalOrigin(
 export async function startMcpHttpServer(
   options: Omit<PjcMcpContextOptions, "transport"> & { port?: number } = {}
 ): Promise<{ server: http.Server; port: number; host: string }> {
-  const db = options.db ?? getDb();
-  const settings = getSettings(db);
-  const port = options.port ?? settings.mcp.httpPort ?? 3105;
+  // Avoid touching the database when an explicit port is supplied (the worker
+  // supervisor already read settings and may race a maintenance close).
+  const port =
+    options.port ?? getSettings(options.db ?? getDb()).mcp.httpPort ?? 3105;
   const host = "127.0.0.1";
 
   // Ensure token exists before listening.

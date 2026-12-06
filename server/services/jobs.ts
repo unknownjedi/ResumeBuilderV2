@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { and, asc, desc, eq, inArray, or } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, ne, or } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/better-sqlite3";
 import { z } from "zod";
 import {
@@ -9,7 +9,11 @@ import {
   type SqliteDatabase,
 } from "../db/client";
 import * as schema from "../db/schema/index";
-import { applications } from "../db/schema/applications";
+import {
+  applications,
+  atsEvaluations,
+  resumeDrafts,
+} from "../db/schema/applications";
 import {
   companies,
   jobCompensationOverrides,
@@ -248,7 +252,8 @@ export interface SearchJobsFilters {
   company?: string;
   workplaceType?: WorkplaceType | WorkplaceType[];
   employmentType?: string | string[];
-  status?: JobStatus | JobStatus[];
+  seniority?: string;
+  status?: JobStatus | JobStatus[] | string;
   salaryPresent?: boolean;
   postedSince?: string;
   firstSeenSince?: string;
@@ -2052,8 +2057,30 @@ export function searchJobs(
     }
   }
 
+  if (filters.seniority && filters.seniority.trim().length > 0) {
+    const values = filters.seniority
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (values.length > 0) {
+      whereClauses.push(
+        `(${values
+          .map(
+            () =>
+              `LOWER(COALESCE(j.seniority_level, '')) = ? OR LOWER(COALESCE(j.detected_seniority, '')) = ?`
+          )
+          .join(" OR ")})`
+      );
+      for (const value of values) {
+        whereParams.push(value, value);
+      }
+    }
+  }
+
   if (filters.status) {
-    const list = Array.isArray(filters.status) ? filters.status : [filters.status];
+    const list = (Array.isArray(filters.status) ? filters.status : [filters.status])
+      .map((s) => s.trim())
+      .filter(Boolean);
     if (list.length > 0) {
       whereClauses.push(`j.status IN (${list.map(() => "?").join(", ")})`);
       whereParams.push(...list);
@@ -2306,6 +2333,153 @@ export function searchJobs(
   };
 }
 
+export type CompactAtsStatus =
+  | "pending"
+  | "threshold_met"
+  | "below_threshold"
+  | "mismatch";
+
+export interface CompactAtsDiagnosis {
+  primaryReason: string;
+  plainLanguageSummary: string;
+  unmatchedRequiredKeywords: string[];
+  unmatchedPreferredKeywords: string[];
+  unverifiedMasterHints: string[];
+  recommendation: string;
+  recommendationAction: string | null;
+}
+
+export interface CompactLatestAts {
+  draftId: string;
+  score: number | null;
+  thresholdTarget: number | null;
+  status: CompactAtsStatus;
+  passNumber: number | null;
+  diagnosis: CompactAtsDiagnosis | null;
+  updatedAt: string | null;
+}
+
+export function normalizeCompactAtsStatus(value: unknown): CompactAtsStatus {
+  return value === "threshold_met" ||
+    value === "below_threshold" ||
+    value === "mismatch"
+    ? value
+    : "pending";
+}
+
+function parseCompactStringArray(raw: unknown): string[] {
+  let parsed = raw;
+  if (typeof raw === "string") {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = raw;
+    }
+  }
+  if (!Array.isArray(parsed)) return [];
+  return parsed
+    .map((item) => (typeof item === "string" ? item.trim() : ""))
+    .filter(Boolean);
+}
+
+export function parseCompactAtsDiagnosis(
+  raw: string | null | undefined
+): CompactAtsDiagnosis | null {
+  if (!raw) return null;
+  let parsed: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const rec = parsed as Record<string, unknown>;
+  const primaryReason =
+    typeof rec.primaryReason === "string" ? rec.primaryReason : "";
+  const plainLanguageSummary =
+    typeof rec.plainLanguageSummary === "string"
+      ? rec.plainLanguageSummary
+      : "";
+  if (!primaryReason && !plainLanguageSummary) return null;
+  return {
+    primaryReason,
+    plainLanguageSummary,
+    unmatchedRequiredKeywords: parseCompactStringArray(
+      rec.unmatchedRequiredKeywords
+    ),
+    unmatchedPreferredKeywords: parseCompactStringArray(
+      rec.unmatchedPreferredKeywords
+    ),
+    unverifiedMasterHints: parseCompactStringArray(rec.unverifiedMasterHints),
+    recommendation:
+      typeof rec.recommendation === "string" ? rec.recommendation : "",
+    recommendationAction:
+      typeof rec.recommendationAction === "string"
+        ? rec.recommendationAction
+        : null,
+  };
+}
+
+/**
+ * Loads the most relevant resume draft + latest ATS evaluation for a job.
+ * Prefers the requested search profile, then the most recently updated
+ * non-archived draft.
+ */
+function loadLatestAtsForJob(
+  db: AppDatabase,
+  jobId: string,
+  searchProfileId?: string
+): CompactLatestAts | null {
+  const nonArchived = and(
+    eq(resumeDrafts.jobId, jobId),
+    ne(resumeDrafts.state, "archived")
+  );
+
+  let draft = searchProfileId
+    ? db
+        .select()
+        .from(resumeDrafts)
+        .where(
+          and(nonArchived, eq(resumeDrafts.searchProfileId, searchProfileId))
+        )
+        .orderBy(desc(resumeDrafts.updatedAt))
+        .get() ?? null
+    : null;
+
+  if (!draft) {
+    draft =
+      db
+        .select()
+        .from(resumeDrafts)
+        .where(nonArchived)
+        .orderBy(desc(resumeDrafts.updatedAt))
+        .get() ?? null;
+  }
+  if (!draft) return null;
+
+  const evaluation =
+    db
+      .select()
+      .from(atsEvaluations)
+      .where(eq(atsEvaluations.resumeDraftId, draft.id))
+      .orderBy(desc(atsEvaluations.passNumber), desc(atsEvaluations.createdAt))
+      .get() ?? null;
+
+  return {
+    draftId: draft.id,
+    score: evaluation?.compositeScore ?? draft.latestAtsScore ?? null,
+    thresholdTarget: evaluation?.thresholdTarget ?? null,
+    status: normalizeCompactAtsStatus(evaluation?.status ?? draft.atsStatus),
+    passNumber: evaluation?.passNumber ?? null,
+    diagnosis: parseCompactAtsDiagnosis(evaluation?.mismatchDiagnosisJson),
+    updatedAt: evaluation?.createdAt ?? draft.updatedAt ?? null,
+  };
+}
+
 /**
  * Loads full job detail, following `mergedIntoJobId` alias redirects cleanly.
  */
@@ -2430,6 +2604,12 @@ export function getJobDetail(
         .orderBy(desc(matchRuns.createdAt))
         .get() ?? null;
 
+  const latestAts = loadLatestAtsForJob(
+    db,
+    canonicalJobId,
+    options?.searchProfileId
+  );
+
   const duplicateCandidateRows = db
     .select()
     .from(jobDuplicateCandidates)
@@ -2508,6 +2688,7 @@ export function getJobDetail(
     application,
     applications: allApplications,
     latestMatch,
+    latestAts,
     duplicateCandidates: duplicateCandidateRows.map((cand) => {
       const otherJobId =
         cand.jobAId === canonicalJobId ? cand.jobBId : cand.jobAId;

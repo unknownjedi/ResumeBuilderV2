@@ -63,7 +63,7 @@ export const APPLICATION_STATUS_META: Record<
 
 export const STANDARD_APPLICATION_PROMPTS = [
   {
-    key: "why_interested",
+    key: "why_this_role",
     label: "Why are you interested in this role?",
   },
   {
@@ -72,11 +72,11 @@ export const STANDARD_APPLICATION_PROMPTS = [
   },
   {
     key: "why_good_fit",
-    label: "Why are you a good fit?",
+    label: "Why are you a strong fit for this position?",
   },
   {
     key: "relevant_experience",
-    label: "Describe relevant experience",
+    label: "Describe your most relevant experience for this role.",
   },
 ] as const;
 

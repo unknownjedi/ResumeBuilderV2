@@ -1,9 +1,67 @@
 import { z } from "zod";
+import {
+  detectSkillsInText,
+  expandSkillAliases,
+  textContainsSkillAlias,
+} from "../workflows/analyze-job";
 import type { FullCareerProfile } from "../../services/profile";
 
 export const RESUME_PROMPT_VERSION = "resume_v1" as const;
 export const COVER_LETTER_PROMPT_VERSION = "cover_letter_v1" as const;
 export const ANSWERS_PROMPT_VERSION = "answers_v1" as const;
+
+// Skills/concepts that are too generic to treat as fabricated technical claims.
+const GENERIC_CLAIM_SKILLS = new Set(["ai", "ml", "llm"]);
+
+// Skill names that are also ordinary English words. Only enforce these when
+// the claim uses the capitalized technical form (e.g. "React", not "react to").
+const AMBIGUOUS_PROSE_SKILLS = new Set([
+  "express",
+  "react",
+  "spring",
+  "flask",
+  "django",
+  "rust",
+  "swift",
+  "dart",
+  "next.js",
+  "go",
+  "c",
+  "r",
+]);
+
+function containsCapitalizedSkillAlias(
+  text: string,
+  aliases: readonly string[]
+): boolean {
+  for (const alias of aliases) {
+    const trimmed = alias.trim();
+    if (!trimmed) continue;
+    const capitalized = `${trimmed.charAt(0).toUpperCase()}${trimmed.slice(1)}`;
+    const re = new RegExp(
+      `(?<![A-Za-z0-9_+#])${escapeRegExp(capitalized)}(?![A-Za-z0-9_+#])`
+    );
+    if (re.test(text)) return true;
+  }
+  return false;
+}
+
+function isSkillMentionSupported(
+  rawCorpus: string,
+  claimText: string,
+  skill: string,
+  aliases: readonly string[]
+): boolean {
+  if (
+    AMBIGUOUS_PROSE_SKILLS.has(skill) &&
+    !containsCapitalizedSkillAlias(claimText, aliases)
+  ) {
+    // Lowercase ordinary-language usage (e.g. "express my interest") is not
+    // a technical claim and must not be treated as a hallucination.
+    return true;
+  }
+  return textContainsSkillAlias(rawCorpus, aliases);
+}
 
 export const PAPER_SIZES = ["A4", "Letter"] as const;
 export const PaperSizeSchema = z.enum(PAPER_SIZES);
@@ -191,6 +249,8 @@ export interface VerifiedFactCatalogItem {
   excerpt: string;
   textCorpus: string;
   defaultEvidenceLinkId: string | null;
+  parentExperienceId?: string | null;
+  parentProjectId?: string | null;
 }
 
 export interface VerifiedFactCatalog {
@@ -408,6 +468,8 @@ export function buildVerifiedFactCatalog(
         collectEvidenceExcerpts(ach.evidenceLinks),
       ]),
       defaultEvidenceLinkId: pickDefaultEvidenceLinkId(ach.evidenceLinks),
+      parentExperienceId: ach.experienceId ?? null,
+      parentProjectId: ach.projectId ?? null,
     });
   }
 
@@ -643,7 +705,8 @@ export function validateClaimAgainstCatalog(params: {
   }
 
   if (userEditedState === "generated" && citedCorpusParts.length > 0) {
-    const combinedCorpus = normalizeNumericCorpus(citedCorpusParts.join(" | "));
+    const rawCorpus = citedCorpusParts.join(" | ");
+    const combinedCorpus = normalizeNumericCorpus(rawCorpus);
     const numericTokens = extractNumericClaims(text);
     for (const token of numericTokens) {
       if (!isNumericTokenSupportedByCorpus(token, combinedCorpus)) {
@@ -652,9 +715,68 @@ export function validateClaimAgainstCatalog(params: {
         );
       }
     }
+
+    // Zero-hallucination skill check: generated wording may only mention
+    // technologies/skills that are actually supported by the cited facts.
+    // This closes the loophole where a "verified" bullet variant could
+    // introduce unverified skills (e.g. Go/Kafka) and earn ATS credit.
+    const mentionedSkills = detectSkillsInText(text);
+    for (const skill of mentionedSkills) {
+      if (GENERIC_CLAIM_SKILLS.has(skill)) continue;
+      const aliases = expandSkillAliases(skill);
+      if (aliases.length === 0) continue;
+      if (!isSkillMentionSupported(rawCorpus, text, skill, aliases)) {
+        violations.push(
+          `Generated ${claimLabel} introduces unverified skill claim "${skill}" not present in the cited Master facts.`
+        );
+      }
+    }
   }
 
   return violations;
+}
+
+function validateEntryFactAttribution(params: {
+  section: ResumeSection;
+  entry: ResumeSectionEntry;
+  catalog: VerifiedFactCatalog;
+  violations: string[];
+}): void {
+  const { section, entry, catalog, violations } = params;
+  if (section.type !== "experience" && section.type !== "projects") return;
+
+  const expectedPrefix =
+    section.type === "experience" ? "entry-exp-" : "entry-proj-";
+  if (!entry.id.startsWith(expectedPrefix)) return;
+
+  const expectedFactId = entry.id.slice(expectedPrefix.length);
+  const expectedFactType =
+    section.type === "experience" ? "experience" : "project";
+
+  for (const bullet of entry.bullets) {
+    for (const ref of bullet.evidenceRefs) {
+      if (ref.factType === expectedFactType && ref.factId !== expectedFactId) {
+        violations.push(
+          `Bullet "${bullet.id}" in entry "${entry.id}" cites ${ref.factType} "${ref.factId}" but must cite "${expectedFactId}" for this entry.`
+        );
+        continue;
+      }
+
+      if (ref.factType === "achievement") {
+        const fact = catalog.byKey[makeFactCatalogKey("achievement", ref.factId)];
+        if (!fact) continue;
+        const parentForEntry =
+          section.type === "experience"
+            ? fact.parentExperienceId
+            : fact.parentProjectId;
+        if (parentForEntry && parentForEntry !== expectedFactId) {
+          violations.push(
+            `Bullet "${bullet.id}" in entry "${entry.id}" cites achievement "${ref.factId}" belonging to a different ${expectedFactType}.`
+          );
+        }
+      }
+    }
+  }
 }
 
 /**
@@ -764,6 +886,13 @@ export function validateStructuredResumeFactuality(
           })
         );
       }
+
+      validateEntryFactAttribution({
+        section,
+        entry,
+        catalog,
+        violations,
+      });
     }
 
     // Check skillGroups evidence refs

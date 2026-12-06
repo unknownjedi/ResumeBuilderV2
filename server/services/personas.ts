@@ -3,6 +3,11 @@ import { and, asc, desc, eq, ne } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, type AppDatabase } from "../db/client";
 import {
+  detectSkillsInText,
+  expandSkillAliases,
+  textContainsSkillAlias,
+} from "../ai/workflows/analyze-job";
+import {
   BULLET_VARIANT_PARENT_TYPES,
   PERSONA_ITEM_TYPES,
   VERIFICATION_STATUSES,
@@ -935,8 +940,9 @@ function collectVerifiedParentCorpus(
   db: AppDatabase,
   parentType: BulletVariantParentType,
   parentId: string
-): string {
+): { rawCorpus: string; normalizedCorpus: string } {
   const parts: string[] = [];
+  const fullProfile = getFullCareerProfile(db);
 
   if (parentType === "experience") {
     const exp = db
@@ -965,6 +971,12 @@ function collectVerifiedParentCorpus(
       if (exp.startDate) parts.push(exp.startDate);
       if (exp.endDate) parts.push(exp.endDate);
       if (exp.description) parts.push(exp.description);
+      const profileExp = fullProfile.experiences.find((e) => e.id === parentId);
+      for (const skill of profileExp?.skills ?? []) {
+        if (skill.verificationStatus === "verified") {
+          parts.push(skill.canonicalName);
+        }
+      }
     }
   } else if (parentType === "project") {
     const proj = db
@@ -996,6 +1008,12 @@ function collectVerifiedParentCorpus(
       if (proj.outcomes) parts.push(proj.outcomes);
       if (proj.startDate) parts.push(proj.startDate);
       if (proj.endDate) parts.push(proj.endDate);
+      const profileProj = fullProfile.projects.find((p) => p.id === parentId);
+      for (const skill of profileProj?.skills ?? []) {
+        if (skill.verificationStatus === "verified") {
+          parts.push(skill.canonicalName);
+        }
+      }
       if (proj.metricsJson) {
         parts.push(proj.metricsJson);
         try {
@@ -1048,6 +1066,12 @@ function collectVerifiedParentCorpus(
       }
       if (ach.metricUnit) parts.push(ach.metricUnit);
       if (ach.metricContext) parts.push(ach.metricContext);
+      const profileAch = fullProfile.achievements.find((a) => a.id === parentId);
+      for (const skill of profileAch?.skills ?? []) {
+        if (skill.verificationStatus === "verified") {
+          parts.push(skill.canonicalName);
+        }
+      }
     }
   }
 
@@ -1069,7 +1093,11 @@ function collectVerifiedParentCorpus(
     }
   }
 
-  return normalizeVariantNumericCorpus(parts.join(" | "));
+  const rawCorpus = parts.join(" | ");
+  return {
+    rawCorpus,
+    normalizedCorpus: normalizeVariantNumericCorpus(rawCorpus),
+  };
 }
 
 function assertBulletVariantFactuality(
@@ -1078,12 +1106,16 @@ function assertBulletVariantFactuality(
   parentId: string,
   text: string
 ): void {
-  const corpus = collectVerifiedParentCorpus(db, parentType, parentId);
+  const { rawCorpus, normalizedCorpus } = collectVerifiedParentCorpus(
+    db,
+    parentType,
+    parentId
+  );
   const metricTokens = extractVariantMetricTokens(text);
 
   const unsupported: string[] = [];
   for (const token of metricTokens) {
-    if (!isMetricTokenSupportedByCorpus(token, corpus)) {
+    if (!isMetricTokenSupportedByCorpus(token, normalizedCorpus)) {
       unsupported.push(token);
     }
   }
@@ -1093,6 +1125,23 @@ function assertBulletVariantFactuality(
       "BULLET_VARIANT_FACTUALITY_FAILED",
       400,
       `Bullet variant introduces unverified numeric/scale metric(s): ${unsupported.join(", ")}. Metrics must exist in the parent verified text, metrics, or verified evidence links.`
+    );
+  }
+
+  const genericSkills = new Set(["ai", "ml", "llm"]);
+  const unsupportedSkills = detectSkillsInText(text).filter((skill) => {
+    if (genericSkills.has(skill)) return false;
+    const aliases = expandSkillAliases(skill);
+    if (aliases.length === 0) return false;
+    return !textContainsSkillAlias(rawCorpus, aliases);
+  });
+  if (unsupportedSkills.length > 0) {
+    throw new PersonaServiceError(
+      "BULLET_VARIANT_FACTUALITY_FAILED",
+      400,
+      `Bullet variant introduces unverified skill claim(s): ${Array.from(
+        new Set(unsupportedSkills)
+      ).join(", ")}. Skills must exist in the parent verified text, linked verified skills, metrics, or verified evidence links.`
     );
   }
 }
