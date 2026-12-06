@@ -104,6 +104,71 @@ export interface OverviewDueFollowup {
   note: string | null;
 }
 
+export interface OverviewFunnelCount {
+  status: string;
+  count: number;
+}
+
+export interface OverviewAnalyticsTotals {
+  applications: number;
+  applied: number;
+  responses: number;
+  interviews: number;
+  offers: number;
+  accepted: number;
+  active: number;
+}
+
+export interface OverviewConversionRates {
+  appliedToResponse: number;
+  responseToInterview: number;
+  interviewToOffer: number;
+  offerToAccepted: number;
+}
+
+export interface OverviewAnalyticsBreakdown {
+  key: string;
+  label: string;
+  total: number;
+  applied: number;
+  responses: number;
+  interviews: number;
+  offers: number;
+  accepted: number;
+  interviewRate: number;
+  offerRate: number;
+}
+
+export interface OverviewWeeklyTrendPoint {
+  weekStart: string;
+  weekLabel: string;
+  applied: number;
+  responses: number;
+  interviews: number;
+  offers: number;
+}
+
+export interface OverviewAnalyticsSummary {
+  windowDays: number;
+  funnel: OverviewFunnelCount[];
+  totals: OverviewAnalyticsTotals;
+  conversionRates: OverviewConversionRates;
+  weeklyTrend: OverviewWeeklyTrendPoint[];
+  bestPersona: OverviewAnalyticsBreakdown | null;
+  bestSource: OverviewAnalyticsBreakdown | null;
+}
+
+export interface OverviewNotificationSummary {
+  unreadTotal: number;
+  unreadCounts: Record<string, number>;
+  week: {
+    newMatches: number;
+    dueFollowups: number;
+    interviews: number;
+    offers: number;
+  };
+}
+
 export interface OverviewPayload {
   activeProfileId: string | null;
   activeProfileName: string | null;
@@ -117,6 +182,8 @@ export interface OverviewPayload {
   needsAttention: NeedsAttentionItem[];
   dueFollowups: OverviewDueFollowup[];
   scanStatus: OverviewScanStatus;
+  analyticsSummary: OverviewAnalyticsSummary;
+  notificationSummary: OverviewNotificationSummary;
   hasProfileFacts: boolean;
   hasSearchProfiles: boolean;
   hasAnyJobs: boolean;
@@ -382,6 +449,142 @@ export function getOverviewSalaryDisplay(
     }
   }
   return null;
+}
+
+function normalizeBreakdownEntry(
+  raw: unknown
+): OverviewAnalyticsBreakdown | null {
+  const rec = asRecord(raw);
+  if (!rec) return null;
+  const key = pickString(rec, ["key", "id"]) ?? "unknown";
+  return {
+    key,
+    label: pickString(rec, ["label", "name"]) ?? key,
+    total: pickNumber(rec, ["total", "count"]) ?? 0,
+    applied: pickNumber(rec, ["applied"]) ?? 0,
+    responses: pickNumber(rec, ["responses"]) ?? 0,
+    interviews: pickNumber(rec, ["interviews"]) ?? 0,
+    offers: pickNumber(rec, ["offers"]) ?? 0,
+    accepted: pickNumber(rec, ["accepted"]) ?? 0,
+    interviewRate: pickNumber(rec, ["interviewRate", "interview_rate"]) ?? 0,
+    offerRate: pickNumber(rec, ["offerRate", "offer_rate"]) ?? 0,
+  };
+}
+
+function emptyAnalyticsSummary(): OverviewAnalyticsSummary {
+  return {
+    windowDays: 90,
+    funnel: [],
+    totals: {
+      applications: 0,
+      applied: 0,
+      responses: 0,
+      interviews: 0,
+      offers: 0,
+      accepted: 0,
+      active: 0,
+    },
+    conversionRates: {
+      appliedToResponse: 0,
+      responseToInterview: 0,
+      interviewToOffer: 0,
+      offerToAccepted: 0,
+    },
+    weeklyTrend: [],
+    bestPersona: null,
+    bestSource: null,
+  };
+}
+
+function normalizeAnalyticsSummary(raw: unknown): OverviewAnalyticsSummary {
+  const rec = asRecord(raw);
+  if (!rec) return emptyAnalyticsSummary();
+
+  const totalsRec = asRecord(rec.totals) ?? rec;
+  const ratesRec = asRecord(rec.conversionRates) ?? {};
+  const rawFunnel = Array.isArray(rec.funnel) ? rec.funnel : [];
+  const funnel = rawFunnel
+    .map((item): OverviewFunnelCount | null => {
+      const entry = asRecord(item);
+      if (!entry) return null;
+      const status = pickString(entry, ["status"]);
+      if (!status) return null;
+      return { status, count: pickNumber(entry, ["count"]) ?? 0 };
+    })
+    .filter((item): item is OverviewFunnelCount => item !== null);
+
+  const rawTrend = Array.isArray(rec.weeklyTrend) ? rec.weeklyTrend : [];
+  const weeklyTrend = rawTrend
+    .map((item): OverviewWeeklyTrendPoint | null => {
+      const entry = asRecord(item);
+      if (!entry) return null;
+      const weekStart = pickString(entry, ["weekStart", "week_start"]);
+      if (!weekStart) return null;
+      return {
+        weekStart,
+        weekLabel: pickString(entry, ["weekLabel", "week_label"]) ?? weekStart,
+        applied: pickNumber(entry, ["applied"]) ?? 0,
+        responses: pickNumber(entry, ["responses"]) ?? 0,
+        interviews: pickNumber(entry, ["interviews"]) ?? 0,
+        offers: pickNumber(entry, ["offers"]) ?? 0,
+      };
+    })
+    .filter((item): item is OverviewWeeklyTrendPoint => item !== null);
+
+  return {
+    windowDays: pickNumber(rec, ["windowDays", "window_days"]) ?? 90,
+    funnel,
+    totals: {
+      applications:
+        pickNumber(totalsRec, ["applications", "totalApplications"]) ?? 0,
+      applied: pickNumber(totalsRec, ["applied"]) ?? 0,
+      responses: pickNumber(totalsRec, ["responses"]) ?? 0,
+      interviews: pickNumber(totalsRec, ["interviews"]) ?? 0,
+      offers: pickNumber(totalsRec, ["offers"]) ?? 0,
+      accepted: pickNumber(totalsRec, ["accepted"]) ?? 0,
+      active: pickNumber(totalsRec, ["active"]) ?? 0,
+    },
+    conversionRates: {
+      appliedToResponse:
+        pickNumber(ratesRec, ["appliedToResponse", "applied_to_response"]) ?? 0,
+      responseToInterview:
+        pickNumber(ratesRec, ["responseToInterview", "response_to_interview"]) ??
+        0,
+      interviewToOffer:
+        pickNumber(ratesRec, ["interviewToOffer", "interview_to_offer"]) ?? 0,
+      offerToAccepted:
+        pickNumber(ratesRec, ["offerToAccepted", "offer_to_accepted"]) ?? 0,
+    },
+    weeklyTrend,
+    bestPersona: normalizeBreakdownEntry(rec.bestPersona ?? rec.best_persona),
+    bestSource: normalizeBreakdownEntry(rec.bestSource ?? rec.best_source),
+  };
+}
+
+function normalizeNotificationSummary(
+  raw: unknown
+): OverviewNotificationSummary {
+  const rec = asRecord(raw);
+  const rawCounts = asRecord(rec?.unreadCounts) ?? {};
+  const unreadCounts: Record<string, number> = {};
+  for (const [key, value] of Object.entries(rawCounts)) {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      unreadCounts[key] = value;
+    }
+  }
+  const weekRec = asRecord(rec?.week) ?? {};
+  return {
+    unreadTotal: pickNumber(rec ?? {}, ["unreadTotal", "unread_total"]) ?? 0,
+    unreadCounts,
+    week: {
+      newMatches:
+        pickNumber(weekRec, ["newMatches", "new_matches"]) ?? 0,
+      dueFollowups:
+        pickNumber(weekRec, ["dueFollowups", "due_followups"]) ?? 0,
+      interviews: pickNumber(weekRec, ["interviews"]) ?? 0,
+      offers: pickNumber(weekRec, ["offers"]) ?? 0,
+    },
+  };
 }
 
 export function normalizeOverviewPayload(raw: unknown): OverviewPayload {
@@ -727,6 +930,8 @@ export function normalizeOverviewPayload(raw: unknown): OverviewPayload {
         pickNumber(scanRec, ["pendingApprovalSourcesCount"]) ?? 0,
       latestDiscoveryScan,
     },
+    analyticsSummary: normalizeAnalyticsSummary(root.analyticsSummary),
+    notificationSummary: normalizeNotificationSummary(root.notificationSummary),
     hasProfileFacts:
       typeof root.hasProfileFacts === "boolean" ? root.hasProfileFacts : true,
     hasSearchProfiles:

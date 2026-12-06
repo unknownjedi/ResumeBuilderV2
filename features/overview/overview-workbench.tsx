@@ -7,8 +7,10 @@ import {
   AlertTriangle,
   ArrowRight,
   ArrowUpRight,
+  BarChart3,
   Bookmark,
   BookmarkCheck,
+  CalendarClock,
   CheckCircle2,
   Circle,
   Radar,
@@ -41,6 +43,7 @@ import {
 } from "@/features/job-discovery/types";
 import {
   analyzeTopCandidates,
+  createWeeklyDigest,
   getDiscoveryScanStatus,
   getOverview,
   startDiscoveryScan,
@@ -48,8 +51,11 @@ import {
 import {
   getOverviewSalaryDisplay,
   type NeedsAttentionItem,
+  type OverviewAnalyticsBreakdown,
+  type OverviewAnalyticsSummary,
   type OverviewDiscoveryScanSummary,
   type OverviewDueFollowup,
+  type OverviewNotificationSummary,
   type OverviewPayload,
   type OverviewRecommendationItem,
 } from "./types";
@@ -213,6 +219,262 @@ function buildFactorNote(item: OverviewRecommendationItem): string | null {
   return null;
 }
 
+function PipelineHealthCard({
+  analytics,
+}: {
+  analytics: OverviewAnalyticsSummary;
+}) {
+  const { totals, conversionRates } = analytics;
+  const stageCells = [
+    { label: "Applied", value: totals.applied },
+    { label: "Responses", value: totals.responses },
+    { label: "Interviews", value: totals.interviews },
+    { label: "Offers", value: totals.offers },
+    { label: "Accepted", value: totals.accepted },
+  ];
+  const conversionRows = [
+    {
+      label: "Applied → response",
+      value: conversionRates.appliedToResponse,
+    },
+    {
+      label: "Response → interview",
+      value: conversionRates.responseToInterview,
+    },
+    {
+      label: "Interview → offer",
+      value: conversionRates.interviewToOffer,
+    },
+    { label: "Offer → accepted", value: conversionRates.offerToAccepted },
+  ];
+
+  return (
+    <section
+      aria-labelledby="pipeline-health-heading"
+      className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] p-4"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <BarChart3
+            className="h-4 w-4 text-[var(--accent)]"
+            aria-hidden="true"
+          />
+          <h3
+            id="pipeline-health-heading"
+            className="text-[14px] font-semibold text-[var(--text-primary)]"
+          >
+            Pipeline health
+          </h3>
+        </div>
+        <Badge tone="neutral" className="font-data">
+          Last {analytics.windowDays} days
+        </Badge>
+      </div>
+
+      {totals.applications === 0 ? (
+        <div className="mt-3 rounded-[6px] border border-dashed border-[var(--border)] bg-[var(--canvas)] px-4 py-5 text-center">
+          <p className="text-[13px] font-medium text-[var(--text-primary)]">
+            No applications in this window yet
+          </p>
+          <p className="mx-auto mt-1 max-w-sm text-[12px] text-[var(--text-secondary)]">
+            Tailor a resume and submit an application to start tracking funnel
+            conversion and timing here.
+          </p>
+          <div className="mt-3 flex flex-wrap justify-center gap-2">
+            <Link
+              href="/discover"
+              className="inline-flex h-8 items-center gap-1.5 rounded-[4px] border border-[var(--accent)] bg-[var(--accent)] px-3 text-[12px] font-medium text-[var(--on-accent)] hover:bg-[#365545]"
+            >
+              Find jobs
+            </Link>
+            <Link
+              href="/applications"
+              className="inline-flex h-8 items-center gap-1.5 rounded-[4px] border border-[var(--control-border)] bg-[var(--surface-raised)] px-3 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-muted)]"
+            >
+              Open applications
+            </Link>
+          </div>
+        </div>
+      ) : (
+        <div className="mt-3 space-y-4">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+            {stageCells.map((cell) => (
+              <div
+                key={cell.label}
+                className="rounded-[6px] border border-[var(--border)] bg-[var(--canvas)] px-2.5 py-2"
+              >
+                <div className="font-data text-[18px] font-semibold leading-tight text-[var(--text-primary)]">
+                  {cell.value}
+                </div>
+                <div className="text-[11px] text-[var(--text-tertiary)]">
+                  {cell.label}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="space-y-2">
+            {conversionRows.map((row) => {
+              const pct = Math.max(0, Math.min(100, row.value));
+              return (
+                <div key={row.label}>
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-[var(--text-secondary)]">
+                      {row.label}
+                    </span>
+                    <span className="font-data font-medium text-[var(--text-primary)]">
+                      {pct.toFixed(1)}%
+                    </span>
+                  </div>
+                  <div
+                    role="img"
+                    aria-label={`${row.label}: ${pct.toFixed(1)}%`}
+                    className="mt-1 h-1.5 w-full overflow-hidden rounded-[2px] border border-[var(--border)] bg-[var(--surface-muted)]"
+                  >
+                    <div
+                      className="h-full bg-[var(--accent)]"
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {analytics.bestPersona || analytics.bestSource ? (
+            <div className="flex flex-wrap gap-x-4 gap-y-1 border-t border-[var(--border)] pt-2 text-[11px] text-[var(--text-secondary)]">
+              {analytics.bestPersona ? (
+                <span>
+                  Best persona:{" "}
+                  <span className="font-medium text-[var(--text-primary)]">
+                    {analytics.bestPersona.label}
+                  </span>{" "}
+                  <span className="font-data text-[var(--text-tertiary)]">
+                    ({formatBreakdownRates(analytics.bestPersona)})
+                  </span>
+                </span>
+              ) : null}
+              {analytics.bestSource ? (
+                <span>
+                  Best source:{" "}
+                  <span className="font-medium text-[var(--text-primary)]">
+                    {analytics.bestSource.label}
+                  </span>{" "}
+                  <span className="font-data text-[var(--text-tertiary)]">
+                    ({formatBreakdownRates(analytics.bestSource)})
+                  </span>
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function formatBreakdownRates(entry: OverviewAnalyticsBreakdown): string {
+  return `${entry.applied} applied · ${entry.interviewRate.toFixed(0)}% interview · ${entry.offerRate.toFixed(0)}% offer`;
+}
+
+function WeekDigestCard({
+  summary,
+  onSave,
+  saving,
+}: {
+  summary: OverviewNotificationSummary;
+  onSave: () => void;
+  saving: boolean;
+}) {
+  const tiles = [
+    {
+      label: "New matches",
+      value: summary.week.newMatches,
+      href: "/discover",
+    },
+    {
+      label: "Follow-ups due",
+      value: summary.week.dueFollowups,
+      href: "/applications",
+    },
+    {
+      label: "Interviews",
+      value: summary.week.interviews,
+      href: "/applications",
+    },
+    {
+      label: "Offer deadlines",
+      value: summary.week.offers,
+      href: "/applications",
+    },
+  ];
+  const total = tiles.reduce((sum, tile) => sum + tile.value, 0);
+
+  return (
+    <section
+      aria-labelledby="week-digest-heading"
+      className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] p-4"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <CalendarClock
+            className="h-4 w-4 text-[var(--accent)]"
+            aria-hidden="true"
+          />
+          <h3
+            id="week-digest-heading"
+            className="text-[14px] font-semibold text-[var(--text-primary)]"
+          >
+            This week
+          </h3>
+        </div>
+        {summary.unreadTotal > 0 ? (
+          <Badge tone="accent" className="font-data">
+            {summary.unreadTotal} unread
+          </Badge>
+        ) : (
+          <Badge tone="neutral">All caught up</Badge>
+        )}
+      </div>
+
+      <div className="mt-3 grid grid-cols-2 gap-2">
+        {tiles.map((tile) => (
+          <Link
+            key={tile.label}
+            href={tile.href}
+            className="rounded-[6px] border border-[var(--border)] bg-[var(--canvas)] px-2.5 py-2 transition-colors hover:border-[var(--control-border)] hover:bg-[var(--surface-raised)]"
+          >
+            <div className="font-data text-[18px] font-semibold leading-tight text-[var(--text-primary)]">
+              {tile.value}
+            </div>
+            <div className="text-[11px] text-[var(--text-tertiary)]">
+              {tile.label}
+            </div>
+          </Link>
+        ))}
+      </div>
+
+      <p className="mt-3 text-[12px] text-[var(--text-secondary)]">
+        {total === 0
+          ? "No matches, follow-ups, interviews, or offer deadlines this week."
+          : "Scan new matches, clear due follow-ups, and confirm upcoming interviews from one place."}
+      </p>
+
+      <div className="mt-3 flex justify-end">
+        <Button
+          variant="secondary"
+          size="sm"
+          loading={saving}
+          onClick={onSave}
+          title="Save or update this week's digest notification"
+        >
+          Save weekly digest
+        </Button>
+      </div>
+    </section>
+  );
+}
+
 /**
  * Action-oriented Overview workspace showing the active search profile,
  * up to 10 ranked open recommendations with distinct Documented Fit / Skill Alignment /
@@ -242,6 +504,7 @@ export function OverviewWorkbench() {
   const [quickFollowupBusy, setQuickFollowupBusy] = React.useState<
     string | null
   >(null);
+  const [digestSaving, setDigestSaving] = React.useState(false);
 
   const fetchOverview = React.useCallback(
     async (quiet = false) => {
@@ -424,6 +687,28 @@ export function OverviewWorkbench() {
         description: err instanceof Error ? err.message : "Request failed.",
         tone: "danger",
       });
+    }
+  };
+
+  const handleSaveWeeklyDigest = async () => {
+    setDigestSaving(true);
+    try {
+      const result = await createWeeklyDigest();
+      toast({
+        title: "Weekly digest saved",
+        description:
+          result.body || "Digest notification updated for this week.",
+        tone: "accent",
+      });
+      await fetchOverview(true);
+    } catch (err) {
+      toast({
+        title: "Could not save weekly digest",
+        description: err instanceof Error ? err.message : "Request failed.",
+        tone: "danger",
+      });
+    } finally {
+      setDigestSaving(false);
     }
   };
 
@@ -682,6 +967,17 @@ export function OverviewWorkbench() {
           </div>
         );
       })()}
+
+      {overview ? (
+        <div className="grid gap-4 lg:grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)]">
+          <PipelineHealthCard analytics={overview.analyticsSummary} />
+          <WeekDigestCard
+            summary={overview.notificationSummary}
+            onSave={() => void handleSaveWeeklyDigest()}
+            saving={digestSaving}
+          />
+        </div>
+      ) : null}
 
       {/* Main Actionable Grid */}
       <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]">

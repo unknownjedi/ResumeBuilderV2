@@ -104,6 +104,53 @@ export async function analyzeTopCandidates(options: {
   return { queuedCount: targets.length, taskIds };
 }
 
+export interface WeeklyDigestResponse {
+  notificationId: string;
+  body: string;
+  counts: {
+    newMatches: number;
+    dueFollowups: number;
+    interviews: number;
+    offers: number;
+  };
+}
+
+/**
+ * Materializes/updates the current ISO-week digest notification and returns
+ * its summary counts so the Overview card can reflect saved state.
+ */
+export async function createWeeklyDigest(): Promise<WeeklyDigestResponse> {
+  const response = await fetch("/api/notifications/digest", {
+    method: "POST",
+    headers: { Accept: "application/json" },
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiErrorMessage(
+        data,
+        `Failed to save weekly digest (HTTP ${response.status}).`
+      )
+    );
+  }
+  const root = asRecord(data);
+  const notification = asRecord(root?.notification);
+  const counts = asRecord(root?.counts);
+  return {
+    notificationId:
+      typeof notification?.id === "string" ? notification.id : "",
+    body: typeof notification?.body === "string" ? notification.body : "",
+    counts: {
+      newMatches:
+        typeof counts?.newMatches === "number" ? counts.newMatches : 0,
+      dueFollowups:
+        typeof counts?.dueFollowups === "number" ? counts.dueFollowups : 0,
+      interviews: typeof counts?.interviews === "number" ? counts.interviews : 0,
+      offers: typeof counts?.offers === "number" ? counts.offers : 0,
+    },
+  };
+}
+
 export async function startDiscoveryScan(options?: {
   searchProfileId?: string | null;
   regionFilter?: string;
