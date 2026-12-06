@@ -204,6 +204,8 @@ const SKILL_ALIAS_GROUPS: ReadonlyArray<readonly [string, readonly string[]]> = 
   ["tool calling", ["tool calling", "function calling"]],
   ["observability", ["observability", "observable systems"]],
   ["context engineering", ["context engineering"]],
+  ["mcp", ["mcp", "model context protocol"]],
+  ["agent workflow", ["agent workflow", "agentic workflow", "agentic workflows"]],
   [
     "inference optimization",
     ["inference optimisation", "inference optimization", "inference latency"],

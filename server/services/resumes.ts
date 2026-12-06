@@ -27,6 +27,11 @@ import {
   type FlattenedResumeClaim,
   type MaterialGenerationMode,
 } from "../ai/workflows/generate-materials";
+import {
+  detectSkillsInText,
+  expandSkillAliases,
+  textContainsSkillAlias,
+} from "../ai/workflows/analyze-job";
 import { getDb, type AppDatabase } from "../db/client";
 import {
   DOCUMENT_EXPORT_TYPES,
@@ -1526,13 +1531,36 @@ function applyPersonaSnapshotOverrides(params: {
     const summaryText = persona.customSummary.trim();
     let summarySec = nextDoc.sections.find((s) => s.type === "summary");
     const defaultRefs = summarySec?.summaryEvidenceRefs.length
-      ? summarySec.summaryEvidenceRefs
+      ? [...summarySec.summaryEvidenceRefs]
       : catalog.items.slice(0, 3).map((item) => ({
           factType: item.factType,
           factId: item.factId,
           evidenceLinkId: item.defaultEvidenceLinkId,
           excerpt: item.excerpt,
         }));
+
+    // Persona summaries often mention several verified skills. Add the matching
+    // verified skill facts as evidence so a true summary is not downgraded to
+    // needs_review merely because the default first-three refs were incomplete.
+    const refKeys = new Set(
+      defaultRefs.map((ref) => makeFactCatalogKey(ref.factType, ref.factId))
+    );
+    for (const skill of detectSkillsInText(summaryText)) {
+      const aliases = expandSkillAliases(skill);
+      const match = catalog.byType.skill.find((item) =>
+        textContainsSkillAlias(item.textCorpus, aliases)
+      );
+      if (!match) continue;
+      const key = makeFactCatalogKey("skill", match.factId);
+      if (refKeys.has(key)) continue;
+      refKeys.add(key);
+      defaultRefs.push({
+        factType: "skill",
+        factId: match.factId,
+        evidenceLinkId: match.defaultEvidenceLinkId,
+        excerpt: match.excerpt,
+      });
+    }
 
     if (defaultRefs.length > 0) {
       const generatedViolations = validateClaimAgainstCatalog({
