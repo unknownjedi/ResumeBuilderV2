@@ -103,7 +103,7 @@ export function detectLanguage(text: string | null | undefined): DetectedLanguag
   if (tokens.length < 25) return "unknown";
 
   const scores: Record<string, number> = {};
-  for (const [code, stopwords] of Object.entries(STOPWORDS)) {
+  for (const code of Object.keys(STOPWORDS)) {
     scores[code] = 0;
   }
   for (const token of tokens) {
