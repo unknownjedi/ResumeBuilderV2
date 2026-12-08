@@ -10,6 +10,10 @@ import {
   TextRun,
 } from "docx";
 import {
+  getResumeTemplateDefinition,
+  type ResumeTemplateStyle,
+} from "../../shared/resume-templates";
+import {
   ResumeTemplateSettingsSchema,
   type CoverLetterContent,
   type MarginPreset,
@@ -177,6 +181,19 @@ function getFontStack(fontFamily: "sans" | "serif" = "sans"): string {
   return '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
 }
 
+function getCssRule(
+  rule: ResumeTemplateStyle["sectionRule"],
+  color: string,
+  widthPt: number
+): string {
+  if (rule === "none") {
+    return "none";
+  }
+  return rule === "accent"
+    ? `${widthPt}pt solid ${color}`
+    : `${widthPt}pt solid ${color}`;
+}
+
 /**
  * Renders a crisp, single-column, ATS-safe HTML resume document with full HTML escaping.
  */
@@ -186,11 +203,27 @@ export function renderResumeHtml(
   options?: ResumeRenderOptions
 ): string {
   const settings = resolveTemplateSettings(rawSettings);
-  const accentColor = resolveAccentColor(options?.accentColor);
-  const fontStack = getFontStack(options?.fontFamily ?? "sans");
+  const template = getResumeTemplateDefinition(settings.template);
+  const style = template.style;
+  const fontStack = getFontStack(options?.fontFamily ?? style.fontFamily);
   const pageMargin = getCssPageMargin(settings.marginPreset, settings.paperSize);
-  const baseFontPt = Number((10.5 * settings.fontSizeScale).toFixed(2));
-  const lineHeight = Number((1.38 * settings.lineHeightScale).toFixed(2));
+  const baseFontPt = Number(
+    (10.5 * style.baseFontScale * settings.fontSizeScale).toFixed(2)
+  );
+  const lineHeight = Number(
+    (1.38 * style.lineHeightScale * settings.lineHeightScale).toFixed(2)
+  );
+  const headerAlign = style.headerAlign;
+  const sectionTitleRule = getCssRule(
+    style.sectionRule,
+    style.sectionRuleColor,
+    style.sectionRuleWidthPt
+  );
+  const headerRule = getCssRule(
+    style.headerRule,
+    style.headerRuleColor,
+    style.headerRuleWidthPt
+  );
   const docTitle = escapeHtml(
     options?.title?.trim() || `${doc.header.fullName} - Resume`
   );
@@ -329,6 +362,12 @@ export function renderResumeHtml(
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
   }
+  @media screen {
+    /* @page margins only apply when printing, so add the page gutter on screen. */
+    body {
+      padding: ${pageMargin};
+    }
+  }
   .resume-document {
     width: 100%;
     max-width: 100%;
@@ -336,14 +375,15 @@ export function renderResumeHtml(
   .resume-header {
     margin-bottom: 12pt;
     padding-bottom: 8pt;
-    border-bottom: 1.25pt solid ${accentColor};
+    text-align: ${headerAlign};
+    border-bottom: ${headerRule};
   }
   .candidate-name {
     margin: 0;
-    font-size: 1.85em;
+    font-size: ${style.nameSizeEm}em;
     font-weight: 700;
     letter-spacing: -0.015em;
-    color: #0f172a;
+    color: ${style.nameColor};
     line-height: 1.15;
   }
   .candidate-headline {
@@ -359,23 +399,24 @@ export function renderResumeHtml(
     display: flex;
     flex-wrap: wrap;
     gap: 4pt 10pt;
+    ${headerAlign === "center" ? "justify-content: center;" : ""}
   }
   .contact-line a {
     color: inherit;
     text-decoration: none;
   }
   .resume-section {
-    margin-top: 10pt;
+    margin-top: ${style.sectionGapPt}pt;
   }
   .section-title {
     margin: 0 0 5pt 0;
     padding-bottom: 2pt;
     font-size: 0.95em;
     font-weight: 700;
-    letter-spacing: 0.06em;
+    letter-spacing: ${style.sectionHeadingLetterSpacingEm}em;
     text-transform: uppercase;
-    color: ${accentColor};
-    border-bottom: 0.75pt solid #d1d5db;
+    color: ${style.headingColor};
+    border-bottom: ${sectionTitleRule};
     break-after: avoid;
     page-break-after: avoid;
   }
@@ -391,10 +432,10 @@ export function renderResumeHtml(
   }
   .skill-group-label {
     font-weight: 600;
-    color: #111827;
+    color: ${style.headingColor};
   }
   .resume-entry {
-    margin-top: 6pt;
+    margin-top: ${style.entryGapPt}pt;
     break-inside: avoid;
     page-break-inside: avoid;
   }
@@ -426,7 +467,7 @@ export function renderResumeHtml(
   }
   .entry-bullets {
     margin: 3pt 0 0 0;
-    padding-left: 14pt;
+    padding-left: ${style.bulletIndentPt}pt;
   }
   .entry-bullets li {
     margin: 1.5pt 0;
@@ -610,25 +651,36 @@ export async function exportResumeToDocxBuffer(
   rawSettings?: Partial<ResumeTemplateSettings>
 ): Promise<Buffer> {
   const settings = resolveTemplateSettings(rawSettings);
+  const template = getResumeTemplateDefinition(settings.template);
+  const style = template.style;
   const margin = getDocxMarginTwips(settings.marginPreset);
   const pageSize = getDocxPageSizeTwips(settings.paperSize);
+  const headerAlignment =
+    style.headerAlign === "center" ? AlignmentType.CENTER : AlignmentType.LEFT;
+  const docxFont = style.fontFamily === "serif" ? "Georgia" : "Calibri";
 
   const scalePt = (basePt: number) =>
-    Math.round(basePt * settings.fontSizeScale * 2); // half-points
-  const lineSpacing = Math.round(240 * settings.lineHeightScale);
+    Math.round(
+      basePt * style.baseFontScale * settings.fontSizeScale * 2
+    ); // half-points
+  const lineSpacing = Math.round(
+    240 * style.lineHeightScale * settings.lineHeightScale
+  );
 
   const children: Paragraph[] = [];
 
   // Header: Name
   children.push(
     new Paragraph({
+      alignment: headerAlignment,
       spacing: { after: 60 },
       children: [
         new TextRun({
           text: doc.header.fullName,
           bold: true,
-          size: scalePt(18),
-          color: "0F172A",
+          size: Math.round(scalePt(18) * (style.nameSizeEm / 1.85)),
+          color: style.nameColor.replace("#", "").toUpperCase(),
+          font: docxFont,
         }),
       ],
     })
@@ -638,12 +690,14 @@ export async function exportResumeToDocxBuffer(
   if (doc.header.headline?.trim()) {
     children.push(
       new Paragraph({
+        alignment: headerAlignment,
         spacing: { after: 60 },
         children: [
           new TextRun({
             text: doc.header.headline.trim(),
             size: scalePt(11),
             color: "374151",
+            font: docxFont,
           }),
         ],
       })
@@ -724,12 +778,13 @@ export async function exportResumeToDocxBuffer(
 
   children.push(
     new Paragraph({
+      alignment: headerAlignment,
       spacing: { after: 140 },
       border: {
         bottom: {
           style: BorderStyle.SINGLE,
-          size: 8,
-          color: "1F2937",
+          size: Math.max(4, Math.round(style.headerRuleWidthPt * 6)),
+          color: style.headerRuleColor.replace("#", "").toUpperCase(),
           space: 6,
         },
       },
@@ -742,12 +797,15 @@ export async function exportResumeToDocxBuffer(
     children.push(
       new Paragraph({
         keepNext: true,
-        spacing: { before: 180, after: 80 },
+        spacing: {
+          before: Math.round(style.sectionGapPt * 20),
+          after: 80,
+        },
         border: {
           bottom: {
             style: BorderStyle.SINGLE,
-            size: 4,
-            color: "D1D5DB",
+            size: Math.max(2, Math.round(style.sectionRuleWidthPt * 4)),
+            color: style.sectionRuleColor.replace("#", "").toUpperCase(),
             space: 3,
           },
         },
@@ -756,7 +814,8 @@ export async function exportResumeToDocxBuffer(
             text: section.title.toUpperCase(),
             bold: true,
             size: scalePt(10),
-            color: "1F2937",
+            color: style.headingColor.replace("#", "").toUpperCase(),
+            font: docxFont,
           }),
         ],
       })
@@ -845,7 +904,11 @@ export async function exportResumeToDocxBuffer(
       children.push(
         new Paragraph({
           keepNext: entry.bullets.length > 0,
-          spacing: { before: 100, after: 40, line: lineSpacing },
+          spacing: {
+            before: Math.round(style.entryGapPt * 18),
+            after: 40,
+            line: lineSpacing,
+          },
           children: headingRuns,
         })
       );
@@ -873,6 +936,13 @@ export async function exportResumeToDocxBuffer(
   const docxDoc = new Document({
     creator: "Personal Job Copilot",
     title: `${doc.header.fullName} Resume`,
+    styles: {
+      default: {
+        document: {
+          run: { font: docxFont },
+        },
+      },
+    },
     sections: [
       {
         properties: {

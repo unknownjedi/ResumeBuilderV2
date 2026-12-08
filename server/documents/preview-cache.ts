@@ -1,8 +1,9 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import type {
-  PaperSize,
-  ResumeTemplateSettings,
+import {
+  ResumeTemplateSettingsSchema,
+  type PaperSize,
+  type ResumeTemplateSettings,
 } from "../ai/schemas/resume-generation";
 import {
   assertPathWithin,
@@ -74,8 +75,13 @@ function canonicalizeValue(value: unknown): unknown {
  * from document kind, rendered HTML, paper size, and template settings.
  */
 export function buildPreviewCacheKey(input: PreviewCacheKeyInput): string {
+  const parsedSettings = ResumeTemplateSettingsSchema.safeParse(
+    input.templateSettings
+  );
   const canonicalSettings = JSON.stringify(
-    canonicalizeValue(input.templateSettings)
+    canonicalizeValue(
+      parsedSettings.success ? parsedSettings.data : input.templateSettings
+    )
   );
   return crypto
     .createHash("sha256")

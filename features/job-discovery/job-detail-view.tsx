@@ -797,7 +797,7 @@ export function JobDetailView({
       });
       setActiveApplication(app);
       toast({
-        title: "Application workspace ready",
+        title: "Application & cover letter ready",
         description: `${job.title} at ${job.companyName}`,
         tone: "accent",
       });
@@ -1094,7 +1094,7 @@ export function JobDetailView({
             onClick={() => void handlePrepareApplication()}
           >
             <Briefcase className="h-4 w-4" aria-hidden="true" />
-            Prepare application
+            Application &amp; cover letter
           </Button>
 
           <Button

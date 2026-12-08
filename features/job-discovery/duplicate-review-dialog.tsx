@@ -21,6 +21,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { useToast } from "@/components/ui/toast";
 import {
+  autoResolveDuplicates,
   dismissDuplicateCandidate,
   listDuplicateCandidates,
   mergeDuplicateCandidate,
@@ -94,6 +95,7 @@ function JobSideCard({
               ? `Posted ${formatShortDate(job.employerPostedAt)}`
               : `Discovered ${formatShortDate(job?.firstSeenAt ?? null)}`}
           </span>
+          <span>Created {formatShortDate(job?.createdAt ?? null)}</span>
           {job && job.sourceNames.length > 0 ? (
             <span>Sources: {job.sourceNames.join(", ")}</span>
           ) : null}
@@ -147,6 +149,7 @@ export function DuplicateReviewDialog({
   const [error, setError] = React.useState<string | null>(null);
   const [keepChoice, setKeepChoice] = React.useState<Record<string, string>>({});
   const [actionId, setActionId] = React.useState<string | null>(null);
+  const [autoResolving, setAutoResolving] = React.useState(false);
   const [candidateErrors, setCandidateErrors] = React.useState<
     Record<string, string>
   >({});
@@ -217,6 +220,40 @@ export function DuplicateReviewDialog({
       setCandidateErrors((prev) => ({ ...prev, [candidate.id]: msg }));
     } finally {
       setActionId(null);
+    }
+  };
+
+  const handleAutoResolveAll = async () => {
+    if (candidates.length === 0) return;
+    const confirmed = window.confirm(
+      `Merge ${candidates.length} duplicate pair${
+        candidates.length === 1 ? "" : "s"
+      } by keeping the most recently created job in each pair? This cannot be undone.`
+    );
+    if (!confirmed) return;
+
+    setAutoResolving(true);
+    try {
+      const result = await autoResolveDuplicates();
+      toast({
+        title: "Duplicate auto-resolution complete",
+        description: `${result.resolved} merged, ${result.skipped} skipped${
+          result.failed > 0 ? `, ${result.failed} failed` : ""
+        }.`,
+        tone: result.failed > 0 ? "warning" : "accent",
+      });
+      setKeepChoice({});
+      setCandidateErrors({});
+      await loadCandidates();
+      onResolved();
+    } catch (err) {
+      toast({
+        title: "Could not auto-resolve duplicates",
+        description: err instanceof Error ? err.message : "Request failed.",
+        tone: "danger",
+      });
+    } finally {
+      setAutoResolving(false);
     }
   };
 
@@ -386,8 +423,20 @@ export function DuplicateReviewDialog({
         </div>
 
         <DialogFooter>
-          <Button variant="secondary" onClick={() => onOpenChange(false)}>
+          <Button
+            variant="secondary"
+            onClick={() => onOpenChange(false)}
+          >
             Close
+          </Button>
+          <Button
+            variant="primary"
+            loading={autoResolving}
+            disabled={autoResolving || candidates.length === 0}
+            onClick={() => void handleAutoResolveAll()}
+          >
+            <GitMerge className="h-3.5 w-3.5" aria-hidden="true" />
+            Auto-resolve all (keep latest created)
           </Button>
         </DialogFooter>
       </DialogContent>

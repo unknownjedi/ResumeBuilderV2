@@ -47,14 +47,14 @@ export const PRIMARY_NAV_ITEMS: NavItem[] = [
   },
   {
     href: "/applications",
-    label: "Applications",
-    shortDescription: "Preparing, ready, applied, and outcomes",
+    label: "Applications & letters",
+    shortDescription: "Track applications and draft tailored cover letters",
     icon: FolderKanban,
   },
   {
     href: "/resumes",
-    label: "Resumes",
-    shortDescription: "Tailored drafts and immutable exports",
+    label: "Resume drafts",
+    shortDescription: "Tailored drafts, ATS checks, and immutable exports",
     icon: ScrollText,
   },
   {

@@ -732,7 +732,10 @@ export function CoverLetterAnswersPanel({
   return (
     <div className="space-y-6">
       {/* 2-Pane Cover Letter Mini-Studio */}
-      <section className="space-y-3 rounded-[8px] border border-[var(--border)] bg-[var(--surface)] p-4">
+      <section
+        id="cover-letter"
+        className="space-y-3 scroll-mt-20 rounded-[8px] border border-[var(--border)] bg-[var(--surface)] p-4"
+      >
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h4 className="text-[14px] font-semibold text-[var(--text-primary)]">

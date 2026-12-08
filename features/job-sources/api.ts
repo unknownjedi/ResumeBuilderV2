@@ -6,9 +6,12 @@ import {
   normalizeSourceRun,
   type AdzunaCredentialStatus,
   type AdzunaTestResult,
+  type BulkSourceScanResult,
   type DiscoveryScanSummary,
   type JobSourceApprovalStatus,
   type JobSourceItem,
+  type SourceCsvImportRow,
+  type SourceCsvImportSummary,
   type SourceFormInput,
   type SourceRunItem,
   type SourceRunTaskResponse,
@@ -51,6 +54,179 @@ export async function listSources(): Promise<JobSourceItem[]> {
   return rawList
     .map(normalizeJobSource)
     .filter((item): item is JobSourceItem => item !== null);
+}
+
+export async function importSourcesCsv(
+  file: File,
+  options?: { enabled?: boolean }
+): Promise<SourceCsvImportSummary> {
+  const form = new FormData();
+  form.append("file", file);
+  if (options?.enabled === false) {
+    form.append("enabled", "false");
+  }
+
+  const response = await fetch("/api/sources/import-csv", {
+    method: "POST",
+    headers: { Accept: "application/json" },
+    body: form,
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiErrorMessage(
+        data,
+        `Failed to import source CSV (HTTP ${response.status}).`
+      )
+    );
+  }
+
+  const root = asRecord(data);
+  const summary = asRecord(root?.summary);
+  if (!summary) {
+    throw new Error("Server returned an unexpected CSV import response.");
+  }
+
+  const normalizeRows = (value: unknown): SourceCsvImportRow[] =>
+    Array.isArray(value)
+      ? value
+          .map((item) => {
+            const rec = asRecord(item);
+            if (!rec) return null;
+            const status = rec.status;
+            if (
+              status !== "imported" &&
+              status !== "updated" &&
+              status !== "skipped" &&
+              status !== "invalid"
+            ) {
+              return null;
+            }
+            return {
+              companyName:
+                typeof rec.companyName === "string" ? rec.companyName : "",
+              careersPage:
+                typeof rec.careersPage === "string" ? rec.careersPage : "",
+              sourceType:
+                typeof rec.sourceType === "string" ? rec.sourceType : "unknown",
+              sourceId:
+                typeof rec.sourceId === "string" ? rec.sourceId : null,
+              status,
+              reason: typeof rec.reason === "string" ? rec.reason : null,
+            } satisfies SourceCsvImportRow;
+          })
+          .filter((item): item is SourceCsvImportRow => item !== null)
+      : [];
+
+  const bySourceTypeRaw = asRecord(summary.bySourceType);
+  const bySourceType: Record<string, number> = {};
+  if (bySourceTypeRaw) {
+    for (const [key, value] of Object.entries(bySourceTypeRaw)) {
+      if (typeof value === "number" && Number.isFinite(value)) {
+        bySourceType[key] = value;
+      }
+    }
+  }
+
+  return {
+    importBatchId:
+      typeof summary.importBatchId === "string" ? summary.importBatchId : "",
+    totalRows:
+      typeof summary.totalRows === "number" ? summary.totalRows : 0,
+    imported: typeof summary.imported === "number" ? summary.imported : 0,
+    updated: typeof summary.updated === "number" ? summary.updated : 0,
+    skipped: typeof summary.skipped === "number" ? summary.skipped : 0,
+    invalid: typeof summary.invalid === "number" ? summary.invalid : 0,
+    enabled: typeof summary.enabled === "number" ? summary.enabled : 0,
+    disabled: typeof summary.disabled === "number" ? summary.disabled : 0,
+    bySourceType,
+    errors: normalizeRows(summary.errors),
+    sample: normalizeRows(summary.sample),
+  };
+}
+
+export async function scanAllSources(): Promise<BulkSourceScanResult> {
+  return postScanRequest("/api/sources/scan-all");
+}
+
+export async function scanDueSources(): Promise<BulkSourceScanResult> {
+  return postScanRequest("/api/sources/scan-due");
+}
+
+async function postScanRequest(path: string): Promise<BulkSourceScanResult> {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: { Accept: "application/json" },
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiErrorMessage(
+        data,
+        `Failed to enqueue scans (HTTP ${response.status}).`
+      )
+    );
+  }
+  const root = asRecord(data);
+  return {
+    enqueued: typeof root?.enqueued === "number" ? root.enqueued : 0,
+    deduplicated:
+      typeof root?.deduplicated === "number" ? root.deduplicated : 0,
+    skipped: typeof root?.skipped === "number" ? root.skipped : 0,
+    failed: Array.isArray(root?.failed)
+      ? root.failed
+          .map((item) => {
+            const rec = asRecord(item);
+            if (!rec || typeof rec.sourceId !== "string") return null;
+            return {
+              sourceId: rec.sourceId,
+              error: typeof rec.error === "string" ? rec.error : "Failed.",
+            };
+          })
+          .filter(
+            (item): item is { sourceId: string; error: string } => item !== null
+          )
+      : [],
+  };
+}
+
+export interface SourceRepairResponse {
+  repaired: boolean;
+  method: string | null;
+  sourceType: string | null;
+  itemCount: number | null;
+  message: string;
+}
+
+export async function repairSource(id: string): Promise<SourceRepairResponse> {
+  const response = await fetch(
+    `/api/sources/${encodeURIComponent(id)}/repair`,
+    {
+      method: "POST",
+      headers: { Accept: "application/json" },
+    }
+  );
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiErrorMessage(
+        data,
+        `Failed to repair source (HTTP ${response.status}).`
+      )
+    );
+  }
+  const root = asRecord(data);
+  return {
+    repaired: Boolean(root?.repaired),
+    method: typeof root?.method === "string" ? root.method : null,
+    sourceType: typeof root?.sourceType === "string" ? root.sourceType : null,
+    itemCount:
+      typeof root?.itemCount === "number" ? root.itemCount : null,
+    message:
+      typeof root?.message === "string"
+        ? root.message
+        : "Repair attempt finished.",
+  };
 }
 
 export async function createSource(input: SourceFormInput): Promise<JobSourceItem> {

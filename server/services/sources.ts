@@ -67,6 +67,13 @@ export const SOURCE_REFRESH_RULES: Record<
   greenhouse: { minMinutes: 60, defaultMinutes: 360 },
   lever: { minMinutes: 60, defaultMinutes: 360 },
   ashby: { minMinutes: 60, defaultMinutes: 360 },
+  smartrecruiters: { minMinutes: 60, defaultMinutes: 360 },
+  workday: { minMinutes: 60, defaultMinutes: 360 },
+  workable: { minMinutes: 60, defaultMinutes: 360 },
+  bamboohr: { minMinutes: 60, defaultMinutes: 360 },
+  breezy: { minMinutes: 60, defaultMinutes: 360 },
+  phenom: { minMinutes: 60, defaultMinutes: 360 },
+  scrape_recipe: { minMinutes: 180, defaultMinutes: 720 },
   generic_career_page: { minMinutes: 180, defaultMinutes: 720 },
   rss_feed: { minMinutes: 60, defaultMinutes: 360 },
   json_feed: { minMinutes: 60, defaultMinutes: 360 },
@@ -79,6 +86,13 @@ const FETCHABLE_SOURCE_TYPES = new Set<SourceType>([
   "greenhouse",
   "lever",
   "ashby",
+  "smartrecruiters",
+  "workday",
+  "workable",
+  "bamboohr",
+  "breezy",
+  "phenom",
+  "scrape_recipe",
   "generic_career_page",
   "rss_feed",
   "json_feed",
@@ -425,6 +439,7 @@ export function createSource(
 
   if (
     (input.sourceType === "generic_career_page" ||
+      input.sourceType === "scrape_recipe" ||
       input.sourceType === "rss_feed" ||
       input.sourceType === "json_feed") &&
     !baseUrl
@@ -1001,6 +1016,93 @@ export function enqueueSourceRun(
     taskId: result.task.id,
     deduplicated: result.deduplicated,
   };
+}
+
+export interface BulkSourceScanResult {
+  enqueued: number;
+  deduplicated: number;
+  skipped: number;
+  failed: Array<{ sourceId: string; error: string }>;
+}
+
+/**
+ * Enqueues scans for every enabled, approved, fetchable source.
+ *
+ * `onlyDue` is used on app open to catch up stale sources without re-scanning
+ * everything on every visit. `onlyDue: false` backs the explicit "Scan all"
+ * action and bypasses the per-source cooldown.
+ */
+export function enqueueAllSourceRuns(
+  sqlite: SqliteDatabase,
+  options?: { onlyDue?: boolean; now?: Date }
+): BulkSourceScanResult {
+  const db = drizzle(sqlite, { schema });
+  const now = options?.now ?? new Date();
+  const nowMs = now.getTime();
+  const rows = db
+    .select({
+      id: jobSources.id,
+      sourceType: jobSources.sourceType,
+      refreshIntervalMinutes: jobSources.refreshIntervalMinutes,
+      lastAttemptAt: jobSources.lastAttemptAt,
+    })
+    .from(jobSources)
+    .where(
+      and(
+        eq(jobSources.enabled, true),
+        eq(jobSources.approvalStatus, "approved")
+      )
+    )
+    .all();
+
+  let enqueued = 0;
+  let deduplicated = 0;
+  let skipped = 0;
+  const failed: Array<{ sourceId: string; error: string }> = [];
+
+  for (const row of rows) {
+    if (!FETCHABLE_SOURCE_TYPES.has(row.sourceType)) {
+      skipped++;
+      continue;
+    }
+
+    if (options?.onlyDue) {
+      if (!row.lastAttemptAt) {
+        // Due.
+      } else {
+        const lastAttemptMs = Date.parse(row.lastAttemptAt);
+        const intervalMs =
+          Math.max(1, row.refreshIntervalMinutes) * 60_000;
+        if (
+          Number.isFinite(lastAttemptMs) &&
+          lastAttemptMs + intervalMs > nowMs
+        ) {
+          skipped++;
+          continue;
+        }
+      }
+    }
+
+    try {
+      const result = enqueueSourceRun(sqlite, row.id, {
+        trigger: options?.onlyDue ? "startup_catchup" : "manual",
+        now,
+        bypassCooldown: !options?.onlyDue,
+      });
+      if (result.deduplicated) {
+        deduplicated++;
+      } else {
+        enqueued++;
+      }
+    } catch (err) {
+      failed.push({
+        sourceId: row.id,
+        error: err instanceof Error ? err.message : "Could not enqueue scan.",
+      });
+    }
+  }
+
+  return { enqueued, deduplicated, skipped, failed };
 }
 
 /**

@@ -36,6 +36,10 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { useToast } from "@/components/ui/toast";
 import { useWorkspace } from "@/components/shell/workspace-context";
+import {
+  DEFAULT_RESUME_TEMPLATE_ID,
+  RESUME_TEMPLATE_CATALOG,
+} from "@/shared/resume-templates";
 import { listSources } from "@/features/job-sources/api";
 import type { JobSourceItem } from "@/features/job-sources/types";
 import { ExclusionsPanel } from "./exclusions-panel";
@@ -2448,6 +2452,41 @@ export function SearchProfilesWorkbench() {
                       <SelectContent>
                         <SelectItem value="A4">A4</SelectItem>
                         <SelectItem value="Letter">US Letter</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="resume-template"
+                      className="block text-[13px] font-medium text-[var(--text-primary)]"
+                    >
+                      Resume template
+                    </label>
+                    <Select
+                      value={
+                        form.resumePreferences.template ??
+                        DEFAULT_RESUME_TEMPLATE_ID
+                      }
+                      onValueChange={(val) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          resumePreferences: {
+                            ...prev.resumePreferences,
+                            template: val,
+                          },
+                        }))
+                      }
+                    >
+                      <SelectTrigger id="resume-template">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {RESUME_TEMPLATE_CATALOG.map((template) => (
+                          <SelectItem key={template.id} value={template.id}>
+                            {template.name}
+                          </SelectItem>
+                        ))}
                       </SelectContent>
                     </Select>
                   </div>

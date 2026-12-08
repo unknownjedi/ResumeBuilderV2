@@ -61,6 +61,7 @@ import {
   type ImportJobResponseExclusion,
   type JobDetailItem,
   type JobListItem,
+  type JobMatchStatusFilter,
   type JobSortOption,
   type JobUserStateFilter,
   type PostedDateFilter,
@@ -149,6 +150,8 @@ export function DiscoverWorkbench({
   >("all");
   const [postedDateFilter, setPostedDateFilter] =
     React.useState<PostedDateFilter>("any");
+  const [matchStatusFilter, setMatchStatusFilter] =
+    React.useState<JobMatchStatusFilter>("eligible");
   const [sortOption, setSortOption] =
     React.useState<JobSortOption>("recommended");
 
@@ -165,6 +168,10 @@ export function DiscoverWorkbench({
   // Dialogs
   const [importDialogOpen, setImportDialogOpen] = React.useState(
     Boolean(initialOpenImport || initialCaptureUrl)
+  );
+  const [jobLinkInput, setJobLinkInput] = React.useState("");
+  const [jobLinkPrefill, setJobLinkPrefill] = React.useState<string | null>(
+    null
   );
   const [duplicateDialogOpen, setDuplicateDialogOpen] = React.useState(false);
   const [quickCaptureOpen, setQuickCaptureOpen] = React.useState(false);
@@ -188,6 +195,7 @@ export function DiscoverWorkbench({
   const invokingRowIdRef = React.useRef<string | null>(null);
   const selectedJobIdRef = React.useRef<string | null>(selectedJobId);
   const drawerOpenRef = React.useRef<boolean>(drawerOpen);
+  const jobsRefreshTimerRef = React.useRef<number | null>(null);
 
   React.useEffect(() => {
     selectedJobIdRef.current = selectedJobId;
@@ -239,6 +247,7 @@ export function DiscoverWorkbench({
           postedDate: postedDateFilter,
           sort: sortOption,
           searchProfileId: activeProfileId,
+          matchStatus: matchStatusFilter,
           limit: 100,
         });
         setJobs(res.items);
@@ -258,6 +267,7 @@ export function DiscoverWorkbench({
     [
       activeProfileId,
       debouncedQuery,
+      matchStatusFilter,
       postedDateFilter,
       sortOption,
       sourceFilter,
@@ -276,6 +286,7 @@ export function DiscoverWorkbench({
       postedDate: postedDateFilter,
       sort: sortOption,
       searchProfileId: activeProfileId,
+      matchStatus: matchStatusFilter,
       limit: 100,
     })
       .then((res) => {
@@ -304,6 +315,7 @@ export function DiscoverWorkbench({
   }, [
     activeProfileId,
     debouncedQuery,
+    matchStatusFilter,
     postedDateFilter,
     sortOption,
     sourceFilter,
@@ -358,6 +370,36 @@ export function DiscoverWorkbench({
     [isDesktopDrawer, loadDrawerJob, router]
   );
 
+  const fetchJobsRef = React.useRef(fetchJobs);
+  const loadDrawerJobRef = React.useRef(loadDrawerJob);
+  React.useEffect(() => {
+    fetchJobsRef.current = fetchJobs;
+  }, [fetchJobs]);
+  React.useEffect(() => {
+    loadDrawerJobRef.current = loadDrawerJob;
+  }, [loadDrawerJob]);
+
+  // Source scans emit many task/job events. Refresh at most once per 2.5s so
+  // large registries do not hammer /api/jobs on every SSE message.
+  const scheduleJobsRefresh = React.useCallback(() => {
+    if (jobsRefreshTimerRef.current !== null) return;
+    jobsRefreshTimerRef.current = window.setTimeout(() => {
+      jobsRefreshTimerRef.current = null;
+      void fetchJobsRef.current(true);
+      if (drawerOpenRef.current && selectedJobIdRef.current) {
+        void loadDrawerJobRef.current(selectedJobIdRef.current, true);
+      }
+    }, 2500);
+  }, []);
+
+  React.useEffect(() => {
+    return () => {
+      if (jobsRefreshTimerRef.current !== null) {
+        window.clearTimeout(jobsRefreshTimerRef.current);
+      }
+    };
+  }, []);
+
   // Handle ?job= query param passed from Command Palette or deep links.
   const handledInitialJobRef = React.useRef<string | null>(null);
   React.useEffect(() => {
@@ -383,10 +425,7 @@ export function DiscoverWorkbench({
   React.useEffect(() => {
     return subscribe((msg) => {
       if (msg.kind === "reset" || msg.kind === "poll") {
-        void fetchJobs(true);
-        if (drawerOpenRef.current && selectedJobIdRef.current) {
-          void loadDrawerJob(selectedJobIdRef.current, true);
-        }
+        scheduleJobsRefresh();
         return;
       }
 
@@ -403,19 +442,10 @@ export function DiscoverWorkbench({
         ev.eventType === "resource.updated" ||
         ev.eventType === "task.succeeded"
       ) {
-        void fetchJobs(true);
-        if (
-          drawerOpenRef.current &&
-          selectedJobIdRef.current &&
-          (ev.resourceType === "job"
-            ? !ev.resourceId || ev.resourceId === selectedJobIdRef.current
-            : true)
-        ) {
-          void loadDrawerJob(selectedJobIdRef.current, true);
-        }
+        scheduleJobsRefresh();
       }
     });
-  }, [fetchJobs, loadDrawerJob, subscribe]);
+  }, [scheduleJobsRefresh, subscribe]);
 
   const handleChangeJobState = React.useCallback(
     async (
@@ -591,6 +621,14 @@ export function DiscoverWorkbench({
     }
   };
 
+  const handleJobLinkSubmit = (event: React.FormEvent) => {
+    event.preventDefault();
+    const trimmed = jobLinkInput.trim();
+    if (!trimmed) return;
+    setJobLinkPrefill(trimmed);
+    setImportDialogOpen(true);
+  };
+
   const handleImportedJob = (
     importedJob: JobDetailItem,
     duplicateCandidates: Array<{ id: string }>,
@@ -601,11 +639,12 @@ export function DiscoverWorkbench({
       description: exclusion
         ? `${importedJob.title} was saved but matches a Never Show rule (${exclusion.reason}). It stays hidden unless you open it from Saved/All.`
         : duplicateCandidates.length > 0
-          ? `${importedJob.title} added with ${duplicateCandidates.length} duplicate suggestion(s) to review.`
-          : `${importedJob.title} — ${importedJob.companyName}`,
+          ? `${importedJob.title} added with ${duplicateCandidates.length} duplicate suggestion(s). Use Tailor resume next.`
+          : `${importedJob.title} — ${importedJob.companyName}. Use Tailor resume or Application & cover letter next.`,
       tone:
         exclusion || duplicateCandidates.length > 0 ? "warning" : "accent",
     });
+    setJobLinkInput("");
     void fetchJobs(true);
     if (isDesktopDrawer) {
       setSelectedJobId(importedJob.id);
@@ -621,7 +660,8 @@ export function DiscoverWorkbench({
     Boolean(debouncedQuery) ||
     sourceFilter !== "all" ||
     workplaceFilter !== "all" ||
-    postedDateFilter !== "any";
+    postedDateFilter !== "any" ||
+    matchStatusFilter !== "eligible";
 
   return (
     <div className="space-y-5">
@@ -632,7 +672,7 @@ export function DiscoverWorkbench({
             Discover jobs
           </h2>
           <p className="mt-1 max-w-2xl text-[14px] text-[var(--text-secondary)]">
-            Review normalized postings from configured sources and manual imports. Missing posted dates and salaries remain explicitly unknown.
+            Review normalized postings that pass the active search profile&apos;s target titles, location, seniority, and skill filters. Missing posted dates and salaries remain explicitly unknown.
           </p>
         </div>
 
@@ -668,6 +708,51 @@ export function DiscoverWorkbench({
           </Button>
         </div>
       </div>
+
+      {/* Paste-link quick start */}
+      <section
+        aria-labelledby="paste-job-link-heading"
+        className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] p-4"
+      >
+        <div className="flex flex-col justify-between gap-3 lg:flex-row lg:items-center">
+          <div className="min-w-0">
+            <h3
+              id="paste-job-link-heading"
+              className="flex items-center gap-2 text-[14px] font-semibold text-[var(--text-primary)]"
+            >
+              <Link2 className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
+              Paste a job link
+            </h3>
+            <p className="mt-0.5 max-w-xl text-[12px] text-[var(--text-secondary)]">
+              Paste a public job URL. The app fetches the title, company,
+              location, and description so you can review them, import the job,
+              and continue to tailored resume and cover letter.
+            </p>
+          </div>
+          <form
+            onSubmit={handleJobLinkSubmit}
+            className="flex w-full gap-2 lg:max-w-xl"
+          >
+            <Input
+              value={jobLinkInput}
+              onChange={(event) => setJobLinkInput(event.target.value)}
+              type="url"
+              aria-label="Public job URL"
+              placeholder="https://company.com/careers/job/123"
+              className="min-w-0 flex-1 font-data"
+            />
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              className="shrink-0"
+              disabled={!jobLinkInput.trim()}
+            >
+              Fetch job
+            </Button>
+          </form>
+        </div>
+      </section>
 
       <WatchlistPanel onSourceAttached={() => void fetchJobs(true)} />
 
@@ -726,7 +811,37 @@ export function DiscoverWorkbench({
         </div>
 
         {/* Facet filters & sort */}
-        <div className="grid gap-2 border-t border-[var(--border)] pt-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid gap-2 border-t border-[var(--border)] pt-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
+          <div className="space-y-1">
+            <label
+              htmlFor="filter-match-status"
+              className="block text-[11px] font-medium text-[var(--text-tertiary)] uppercase"
+            >
+              Profile fit
+            </label>
+            <Select
+              value={matchStatusFilter}
+              onValueChange={(val) =>
+                setMatchStatusFilter(val as JobMatchStatusFilter)
+              }
+            >
+              <SelectTrigger
+                id="filter-match-status"
+                className="h-8 text-[13px]"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="eligible">Eligible only</SelectItem>
+                <SelectItem value="pending_analysis">
+                  Pending analysis
+                </SelectItem>
+                <SelectItem value="excluded">Filtered out</SelectItem>
+                <SelectItem value="all">All matches</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+
           <div className="space-y-1">
             <label
               htmlFor="filter-source"
@@ -846,6 +961,7 @@ export function DiscoverWorkbench({
                 setSourceFilter("all");
                 setWorkplaceFilter("all");
                 setPostedDateFilter("any");
+                setMatchStatusFilter("eligible");
               }}
               className="font-medium text-[var(--accent)] hover:underline"
             >
@@ -894,18 +1010,22 @@ export function DiscoverWorkbench({
       ) : jobs.length === 0 ? (
         <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] px-5 py-10 text-center">
           <p className="text-[14px] font-medium text-[var(--text-primary)]">
-            {hasActiveFilters
-              ? "No jobs match the current filters"
-              : stateFilter === "saved"
-                ? "No saved jobs yet"
-                : stateFilter === "dismissed"
-                  ? "No dismissed jobs"
-                  : "No job postings imported or fetched yet"}
+            {matchStatusFilter === "eligible" && !hasActiveFilters
+              ? "No jobs match the active search profile"
+              : hasActiveFilters
+                ? "No jobs match the current filters"
+                : stateFilter === "saved"
+                  ? "No saved jobs yet"
+                  : stateFilter === "dismissed"
+                    ? "No dismissed jobs"
+                    : "No job postings imported or fetched yet"}
           </p>
           <p className="mx-auto mt-1 max-w-md text-[13px] text-[var(--text-secondary)]">
-            {hasActiveFilters
-              ? "Adjust your search query or facet filters to see more postings."
-              : "Import a job URL/description manually or configure a Greenhouse, Lever, Ashby, or Career Page source in Settings."}
+            {matchStatusFilter === "eligible" && !hasActiveFilters
+              ? "Switch Profile fit to All matches to inspect jobs excluded by the active search profile, or adjust that profile's target titles and filters."
+              : hasActiveFilters
+                ? "Adjust your search query or facet filters to see more postings."
+                : "Import a job URL/description manually or configure a Greenhouse, Lever, Ashby, or Career Page source in Settings."}
           </p>
           {!hasActiveFilters && stateFilter === "active" ? (
             <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
@@ -1208,9 +1328,12 @@ export function DiscoverWorkbench({
       {/* Manual Import Dialog */}
       <ManualImportDialog
         open={importDialogOpen}
-        onOpenChange={setImportDialogOpen}
+        onOpenChange={(open) => {
+          setImportDialogOpen(open);
+          if (!open) setJobLinkPrefill(null);
+        }}
         onImported={handleImportedJob}
-        initialUrl={initialCaptureUrl}
+        initialUrl={jobLinkPrefill ?? initialCaptureUrl}
         initialTitle={initialCaptureTitle}
         searchProfileId={activeProfileId}
       />

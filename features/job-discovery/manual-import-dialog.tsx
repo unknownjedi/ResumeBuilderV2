@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { AlertTriangle, Link2 } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Link2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -20,7 +20,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { importManualJob } from "./api";
+import { importManualJob, previewJobLink } from "./api";
 import type {
   DuplicateCandidateItem,
   ImportJobResponseExclusion,
@@ -73,6 +73,11 @@ export function ManualImportDialog({
   const [employmentType, setEmploymentType] = React.useState("");
   const [error, setError] = React.useState<string | null>(null);
   const [submitting, setSubmitting] = React.useState(false);
+  const [fetchingDetails, setFetchingDetails] = React.useState(false);
+  const [fetchedSummary, setFetchedSummary] = React.useState<string | null>(
+    null
+  );
+  const autoFetchUrlRef = React.useRef<string | null>(null);
 
   const resetForm = React.useCallback(() => {
     setUrl("");
@@ -83,6 +88,8 @@ export function ManualImportDialog({
     setWorkplaceType("unspecified");
     setEmploymentType("");
     setError(null);
+    setFetchedSummary(null);
+    autoFetchUrlRef.current = null;
   }, []);
 
   const handleOpenChange = (nextOpen: boolean) => {
@@ -97,7 +104,11 @@ export function ManualImportDialog({
     if (!open) return;
     // Defer past the render commit to avoid a synchronous cascading update.
     queueMicrotask(() => {
-      if (initialUrl?.trim()) setUrl(initialUrl.trim());
+      if (initialUrl?.trim()) {
+        const nextUrl = initialUrl.trim();
+        autoFetchUrlRef.current = nextUrl;
+        setUrl(nextUrl);
+      }
       if (initialTitle?.trim()) setTitle(initialTitle.trim());
     });
     // Only apply when the dialog opens; user edits remain local.
@@ -105,6 +116,58 @@ export function ManualImportDialog({
   }, [open]);
 
   const restrictedUrlDetected = isRestrictedPortalUrl(url);
+
+  const handleFetchDetails = React.useCallback(async () => {
+    const trimmedUrl = url.trim();
+    if (!trimmedUrl) {
+      setError("Paste a public job URL first.");
+      return;
+    }
+    if (restrictedUrlDetected) {
+      setError(
+        "LinkedIn and Naukri URLs cannot be fetched automatically. Paste the job description text instead."
+      );
+      return;
+    }
+
+    setError(null);
+    setFetchedSummary(null);
+    setFetchingDetails(true);
+    try {
+      const preview = await previewJobLink(trimmedUrl);
+      if (preview.title.trim()) setTitle(preview.title.trim());
+      if (preview.companyName.trim()) setCompanyName(preview.companyName.trim());
+      if (preview.locationText?.trim()) setLocationText(preview.locationText.trim());
+      if (preview.workplaceType !== "unspecified") {
+        setWorkplaceType(preview.workplaceType);
+      }
+      if (preview.employmentType?.trim()) {
+        setEmploymentType(preview.employmentType.trim());
+      }
+      if (preview.descriptionText.trim()) {
+        setDescriptionText(preview.descriptionText.trim());
+      }
+      setFetchedSummary(
+        `${preview.title || "Job"} — ${preview.companyName || "Company"} · ${preview.locationText || "Location not listed"}`
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? `${err.message} You can paste the job description manually below.`
+          : "Could not fetch job details. Paste the description manually below."
+      );
+    } finally {
+      setFetchingDetails(false);
+    }
+  }, [restrictedUrlDetected, url]);
+
+  React.useEffect(() => {
+    if (!open) return;
+    const pendingUrl = autoFetchUrlRef.current;
+    if (!pendingUrl || pendingUrl !== url.trim()) return;
+    autoFetchUrlRef.current = null;
+    void handleFetchDetails();
+  }, [handleFetchDetails, open, url]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -152,9 +215,9 @@ export function ManualImportDialog({
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="max-h-[90vh] max-w-xl overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>Import job posting</DialogTitle>
+          <DialogTitle>Import a job from a link or description</DialogTitle>
           <DialogDescription>
-            Paste a job description and/or a public job URL. For LinkedIn or Naukri, paste the job description text and store the URL as a reference — restricted sites are never fetched automatically.
+            Paste a public job URL and click <strong>Fetch details</strong> to pull in the title, company, location, and description. Review or edit the fields, then import the job and continue to resume tailoring. LinkedIn and Naukri URLs are saved as references only — paste their description text manually.
           </DialogDescription>
         </DialogHeader>
 
@@ -166,20 +229,48 @@ export function ManualImportDialog({
             >
               Job URL or LinkedIn / Naukri reference URL
             </label>
-            <div className="relative">
-              <Link2
-                className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-[var(--text-tertiary)]"
-                aria-hidden="true"
-              />
-              <Input
-                id="import-job-url"
-                type="url"
-                className="pl-9 font-data"
-                value={url}
-                onChange={(e) => setUrl(e.target.value)}
-                placeholder="https://boards.greenhouse.io/... or https://www.linkedin.com/jobs/view/..."
-              />
+            <div className="flex gap-2">
+              <div className="relative min-w-0 flex-1">
+                <Link2
+                  className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-[var(--text-tertiary)]"
+                  aria-hidden="true"
+                />
+                <Input
+                  id="import-job-url"
+                  type="url"
+                  className="pl-9 font-data"
+                  value={url}
+                  onChange={(e) => {
+                    setUrl(e.target.value);
+                    setFetchedSummary(null);
+                  }}
+                  placeholder="https://company.com/careers/job/123"
+                />
+              </div>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                className="shrink-0 self-start"
+                loading={fetchingDetails}
+                disabled={submitting || !url.trim() || restrictedUrlDetected}
+                onClick={() => void handleFetchDetails()}
+              >
+                Fetch details
+              </Button>
             </div>
+            {fetchedSummary ? (
+              <div className="flex items-start gap-2 rounded-[6px] border border-[#C4D6CA] bg-[var(--accent-soft)] px-3 py-2 text-[12px] text-[var(--text-primary)]">
+                <CheckCircle2
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent)]"
+                  aria-hidden="true"
+                />
+                <span>
+                  Fetched <strong>{fetchedSummary}</strong>. Review the fields
+                  below, then click <strong>Import &amp; tailor</strong>.
+                </span>
+              </div>
+            ) : null}
             {restrictedUrlDetected ? (
               <div className="flex items-start gap-2 rounded-[6px] border border-[#DFC99B] bg-[#F5EFE2] px-3 py-2 text-[12px] text-[var(--text-primary)]">
                 <AlertTriangle
@@ -299,7 +390,7 @@ export function ManualImportDialog({
               Cancel
             </Button>
             <Button type="submit" variant="primary" loading={submitting}>
-              Import job
+              Import &amp; tailor
             </Button>
           </DialogFooter>
         </form>

@@ -50,6 +50,10 @@ import {
   type WorkplaceType,
 } from "../db/schema/jobs";
 import {
+  deriveRoleCoreTokens,
+  matchesTargetRoleTitle,
+} from "./role-matching";
+import {
   CANONICAL_SENIORITIES,
   classifyJobSeniority,
   DEFAULT_ALLOWED_SENIORITIES,
@@ -491,6 +495,12 @@ function parseLocationParts(
   };
 }
 
+const INDIA_FRIENDLY_REMOTE_LOCATION_RE =
+  /\b(worldwide|anywhere|global|asia|apac)\b/i;
+
+const FOREIGN_REMOTE_LOCATION_RE =
+  /\b(united states|usa|u\.s\.|north america|americas?|canada|toronto|vancouver|montreal|united kingdom|u\.k\.|uk|england|london|europe|european union|emea|germany|berlin|munich|frankfurt|france|paris|netherlands|amsterdam|spain|madrid|italy|poland|czech|australia|brazil|latam|mexico|homeoffice)\b/i;
+
 type LocationMatchLevel = "exact" | "alternative" | "mismatch" | "unknown";
 
 function evaluateLocationAgainstPreferences(
@@ -654,6 +664,8 @@ interface ParsedHardFilters {
   dispreferredIndustries: string[];
   includedSourceIds: string[];
   excludedSourceIds: string[];
+  titleAliases: string[];
+  excludedKeywords: string[];
 }
 
 function toStringList(value: unknown): string[] {
@@ -808,6 +820,8 @@ function parseHardFiltersConfig(
     excludedSourceIds: toStringList(
       raw.excludedSourceIds ?? raw.excludedSources
     ),
+    titleAliases: toStringList(raw.titleAliases),
+    excludedKeywords: toStringList(raw.excludedKeywords),
   };
 }
 
@@ -1790,6 +1804,28 @@ export function computeJobMatch(
   const hardFilters = parseHardFiltersConfig(searchProfileRow);
   const failClosed = searchProfileRow.failClosedOnUnknown;
 
+  // 3a-role. Target title relevance
+  // A search profile is an actual search strategy, not only a scorecard: jobs
+  // whose title has nothing to do with the target roles must be excluded.
+  const profileTargetTitles = parseStringArrayJson(
+    searchProfileRow.targetTitlesJson
+  )
+    .map((title) => title.trim())
+    .filter(Boolean);
+  const roleTargetTitles = Array.from(
+    new Set([...profileTargetTitles, ...hardFilters.titleAliases])
+  );
+  if (
+    roleTargetTitles.length > 0 &&
+    !matchesTargetRoleTitle(job.title, {
+      targetTitles: roleTargetTitles,
+      roleCoreTokens: deriveRoleCoreTokens(roleTargetTitles),
+      excludedKeywords: hardFilters.excludedKeywords,
+    })
+  ) {
+    hardFilterReasons.push("target_role_mismatch");
+  }
+
   // 3a. Included / excluded companies
   const companyNorm = normalizeCompanyKey(
     companyRow?.canonicalName ?? job.companyName
@@ -1954,6 +1990,16 @@ export function computeJobMatch(
   }
 
   const jobLoc = parseLocationParts(job.locationText, job.countryCode);
+  const profileTargetsIndia = configuredLocations.some(
+    (location) => location.countryCode === "IN"
+  );
+  const jobLocationText = job.locationText ?? "";
+  const indiaFriendlyRemote =
+    job.workplaceType === "remote" &&
+    profileTargetsIndia &&
+    (jobLoc.isUnrestrictedRemote ||
+      INDIA_FRIENDLY_REMOTE_LOCATION_RE.test(jobLocationText)) &&
+    !FOREIGN_REMOTE_LOCATION_RE.test(jobLocationText);
 
   if (
     job.workplaceType === "remote" &&
@@ -1987,7 +2033,9 @@ export function computeJobMatch(
   if (hardFilters.locationHard && configuredLocations.length > 0) {
     const isRemoteWithoutLocationRestriction =
       job.workplaceType === "remote" &&
-      (configuredRemoteCountries.length > 0 || jobLoc.isUnrestrictedRemote);
+      (configuredRemoteCountries.length > 0 ||
+        jobLoc.isUnrestrictedRemote ||
+        indiaFriendlyRemote);
 
     if (!isRemoteWithoutLocationRestriction) {
       const locEval = evaluateLocationAgainstPreferences(

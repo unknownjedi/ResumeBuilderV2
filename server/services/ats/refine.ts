@@ -22,6 +22,7 @@ import {
   textContainsSkillAlias,
 } from "../../ai/workflows/analyze-job";
 import { generateStructuredWithTracking } from "../../ai/providers/index";
+import { fitResumeToPageBudget } from "../../ai/resume-content-budget";
 import {
   flattenResumeClaims,
   type FlattenedResumeClaim,
@@ -36,6 +37,7 @@ import {
 import { bulletVariants, careerPersonaItems, evidenceLinks } from "../../db/schema/career";
 import { jobRequirements, jobs } from "../../db/schema/jobs";
 import { getFullCareerProfile, type FullCareerProfile } from "../profile";
+import { getSearchProfileById } from "../search-profiles";
 import { getSettings } from "../settings";
 import {
   AtsEvaluationError,
@@ -1493,6 +1495,9 @@ export async function refineResumeToAtsThreshold(
 
   const careerProfile = getFullCareerProfile(db);
   const catalog = buildVerifiedFactCatalog(careerProfile);
+  const searchProfile = draft.searchProfileId
+    ? getSearchProfileById(draft.searchProfileId, db)
+    : null;
   const personaExclusions = loadPersonaExclusions(db, draft.personaId);
   const existingEvalRows = listAtsEvaluationsForDraft(draft.id, db);
   const recordedEvaluations: AtsEvaluationRecord[] = [];
@@ -1669,6 +1674,18 @@ export async function refineResumeToAtsThreshold(
       stopReason = "no_remaining_evidence";
       break;
     }
+
+    // Keep every refinement pass inside the same page budget as generation so
+    // ATS keyword coverage cannot grow the resume into a third page.
+    candidateDoc = fitResumeToPageBudget({
+      document: candidateDoc,
+      job,
+      requirements: reqRows,
+      searchProfile,
+      skills: careerProfile.skills,
+      templateSettings,
+      pagePreference: searchProfile?.resumePreferences.pagePreference,
+    });
 
     const factualityCheck = validateStructuredResumeFactuality(
       candidateDoc,

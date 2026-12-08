@@ -14,7 +14,7 @@ const AiUpdateRequestSchema = z
     scope: z.enum(AI_UPDATE_SCOPES).default("full_resume"),
     targetEntryId: z.string().trim().min(1).max(128).optional(),
     instruction: z.string().trim().min(1).max(2000),
-    focusKeywords: z.array(z.string().trim().min(1).max(80)).max(30).optional(),
+    focusKeywords: z.array(z.string().trim().min(1).max(200)).max(30).optional(),
     apply: z.boolean().optional(),
   })
   .strict();

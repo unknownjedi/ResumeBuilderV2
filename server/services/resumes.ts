@@ -23,10 +23,12 @@ import {
   DEFAULT_RESUME_TEMPLATE_SETTINGS,
   flattenResumeClaims,
   generateTailoredResume,
+  loadActiveJobRequirements,
   MaterialsGenerationError,
   type FlattenedResumeClaim,
   type MaterialGenerationMode,
 } from "../ai/workflows/generate-materials";
+import { fitResumeToPageBudget } from "../ai/resume-content-budget";
 import {
   detectSkillsInText,
   expandSkillAliases,
@@ -425,6 +427,7 @@ function normalizeIncomingTemplateSettings(
         : current.lineHeightScale;
 
   return ResumeTemplateSettingsSchema.parse({
+    template: obj.template ?? current.template,
     paperSize: obj.paperSize ?? current.paperSize,
     fontSizeScale,
     lineHeightScale,
@@ -1861,7 +1864,8 @@ export async function createOrTailorResumeDraft(
     throw err;
   }
 
-  const catalog = buildVerifiedFactCatalog(getFullCareerProfile(db));
+  const careerProfile = getFullCareerProfile(db);
+  const catalog = buildVerifiedFactCatalog(careerProfile);
   let finalDocument = generated.document;
   let finalTemplateSettings = generated.templateSettings;
   let finalClaims = generated.claims;
@@ -1895,6 +1899,19 @@ export async function createOrTailorResumeDraft(
       finalClaims = flattenResumeClaims(finalDocument);
     }
   }
+
+  // Persona bullet variants can prepend extra bullets; re-apply the page budget
+  // so the saved draft still fits the target page count.
+  finalDocument = fitResumeToPageBudget({
+    document: finalDocument,
+    job: canonicalJob,
+    requirements: loadActiveJobRequirements(db, canonicalJob.id),
+    searchProfile,
+    skills: careerProfile.skills,
+    templateSettings: finalTemplateSettings,
+    pagePreference: searchProfile.resumePreferences.pagePreference,
+  });
+  finalClaims = flattenResumeClaims(finalDocument);
 
   const nowIso = (input.now ? input.now() : new Date()).toISOString();
   const structuredContentJson = JSON.stringify(finalDocument);

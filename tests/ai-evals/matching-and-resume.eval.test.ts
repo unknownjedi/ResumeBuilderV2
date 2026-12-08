@@ -1173,8 +1173,13 @@ describe("Slice 6 AI Evals: 20x50 Matching Benchmark & Resume Grounding", () => 
             expect(match.documentedFitScore).toBeGreaterThanOrEqual(0);
             expect(match.documentedFitScore).toBeLessThanOrEqual(100);
           }
-          expect(match.priorityScore).toBeGreaterThanOrEqual(0);
-          expect(match.priorityScore).toBeLessThanOrEqual(100);
+          if (match.hardFilterPassed) {
+            expect(match.priorityScore).toBeGreaterThanOrEqual(0);
+            expect(match.priorityScore).toBeLessThanOrEqual(100);
+          } else {
+            // Excluded pairs intentionally have no composite priority score.
+            expect(match.priorityScore).toBeNull();
+          }
 
           // Invariant 3: Weighted preference & -25 excluded-skill penalty formula
           let positiveWeightTotal = 0;

@@ -343,6 +343,18 @@ export function ApplicationsWorkbench({
   const selectedApplicationId = selectedApplication?.id ?? null;
 
   React.useEffect(() => {
+    if (!selectedApplicationId || window.location.hash !== "#cover-letter") {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      document
+        .getElementById("cover-letter")
+        ?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [selectedApplicationId]);
+
+  React.useEffect(() => {
     if (!selectedApplicationId) return;
     let active = true;
     void getApplication(selectedApplicationId)
@@ -870,6 +882,12 @@ export function ApplicationsWorkbench({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
+                      <a
+                        href="#cover-letter"
+                        className="inline-flex h-8 items-center gap-1 rounded-[4px] border border-[var(--control-border)] bg-[var(--surface-raised)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-muted)]"
+                      >
+                        Cover letter
+                      </a>
                       <Button
                         variant="secondary"
                         size="sm"

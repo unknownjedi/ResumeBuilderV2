@@ -55,6 +55,12 @@ import {
 } from "./jobs";
 import { recomputeMatchesForJob } from "./matching";
 import {
+  deriveRoleCoreTokens,
+  matchesRoleKeywords,
+} from "./role-matching";
+
+export { deriveRoleCoreTokens, matchesRoleKeywords } from "./role-matching";
+import {
   classifyJobSeniority,
   DEFAULT_ALLOWED_SENIORITIES,
   evaluateSeniorityMatch,
@@ -278,6 +284,14 @@ const PREFERRED_CANADA_PATTERNS = [
   /\bmontreal\b/i,
 ];
 
+const INDIA_FRIENDLY_BROAD_REMOTE_RE = /\b(worldwide|anywhere|global|asia|apac)\b/i;
+
+// Remote postings that are explicitly limited to non-India regions. These are
+// rejected when a profile prefers India and the posting does not also mention
+// India or a broad worldwide/APAC eligibility.
+const FOREIGN_REMOTE_LOCATION_RE =
+  /\b(united states|usa|u\.s\.|north america|americas?|canada|toronto|vancouver|montreal|united kingdom|u\.k\.|uk|england|london|europe|european union|emea|germany|berlin|munich|frankfurt|france|paris|netherlands|amsterdam|spain|madrid|italy|poland|czech|australia|brazil|latam|mexico|homeoffice)\b/i;
+
 const FOREIGN_ONLY_RESTRICTIONS = [
   /\bus\s+only\b/i,
   /\busa\s+only\b/i,
@@ -294,101 +308,6 @@ const FOREIGN_ONLY_RESTRICTIONS = [
   /\baustralia\s+only\b/i,
   /\bgermany\s+only\b/i,
 ];
-
-const DEFAULT_ENGINEERING_KEYWORDS = [
-  "software",
-  "engineer",
-  "developer",
-  "backend",
-  "frontend",
-  "fullstack",
-  "full-stack",
-  "sde",
-  "platform",
-  "systems",
-  "devops",
-  "infrastructure",
-  "cloud",
-];
-
-const ENGINEERING_ROLE_SIGNAL_RE =
-  /\b(engineer|engineering|developer|programmer|architect|sde|swe|devops|sre|site reliability|member of technical staff|technical staff)\b/i;
-
-const NON_ENGINEERING_TITLE_RE =
-  /\b(sales|sale|account executive|account manager|business development|business manager|new business|marketing|marketer|growth|customer success|customer support|customer service|technical support|service desk|help desk|desktop support|tier\s+(?:i|ii|iii|1|2|3)|recruiter|talent acquisition|talent partner|finance|accounting|legal|compliance|human resources|people operations|office manager|office assistant|executive assistant|product manager|program manager|project manager|program management|project management|scrum master|designer|ux|ui designer|content|copywriter|editor|social media|community manager|physician|medical|clinical|nurse|assistant|consultant|sap|business central|erp|data entry|call center|unsolicited|initiativbewerbung|civil|structural|forensic|mechanical|electrical|chemical|industrial|transmission|substation|geotechnical|environmental|construction|manufacturing|process engineer)\b/i;
-
-const NON_TARGET_ENGINEERING_TITLE_RE =
-  /\b(test engineer|qa engineer|quality assurance|automation qa|solutions engineer|sales engineer|developer relations|developer advocate|support engineer|technical writer|engineering manager|engineering director|vp engineering|head of engineering)\b/i;
-
-const GENERIC_ROLE_TOKENS = new Set([
-  "senior",
-  "sr",
-  "staff",
-  "principal",
-  "lead",
-  "junior",
-  "jr",
-  "mid",
-  "entry",
-  "level",
-  "engineer",
-  "engineering",
-  "developer",
-  "software",
-  "sde",
-  "swe",
-  "ii",
-  "iii",
-  "iv",
-  "i",
-  "the",
-  "and",
-  "for",
-  "with",
-  "role",
-  "roles",
-  "position",
-  "remote",
-]);
-
-const AI_ROLE_TOKEN_ALIASES = [
-  "ai",
-  "ml",
-  "machine",
-  "learning",
-  "llm",
-  "genai",
-  "deep",
-];
-
-export function deriveRoleCoreTokens(titles: readonly string[]): string[] {
-  const tokens = new Set<string>();
-  for (const rawTitle of titles) {
-    const title = rawTitle.toLowerCase();
-    if (
-      /\bai\b|\bml\b|machine learning|\bllm\b|genai|deep learning/.test(title)
-    ) {
-      for (const alias of AI_ROLE_TOKEN_ALIASES) tokens.add(alias);
-    }
-    const matches =
-      title.match(/[a-z0-9]+(?:[+#./-][a-z0-9]+)*/g) ?? [];
-    for (const token of matches) {
-      if (token.length < 2) continue;
-      if (GENERIC_ROLE_TOKENS.has(token)) continue;
-      tokens.add(token);
-      if (token === "full-stack" || token === "fullstack") {
-        tokens.add("full-stack");
-        tokens.add("fullstack");
-        tokens.add("full stack");
-      }
-    }
-  }
-  return Array.from(tokens);
-}
-
-function escapeRegExpLiteral(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
 
 function resolveDbPair(
   dbArg?: AppDatabase,
@@ -977,6 +896,25 @@ export function matchesDiscoveryLocation(
     .map((l) => l.trim())
     .filter(Boolean);
 
+  const profileWantsIndia = preferred.some((location) =>
+    INDIA_LOCATION_PATTERNS.some((re) => re.test(location))
+  );
+  const isIndiaCandidate =
+    country === "IN" || INDIA_LOCATION_PATTERNS.some((re) => re.test(locLower));
+
+  // A profile that lists India plus "Remote" should only accept remote roles
+  // that are India-eligible, worldwide/APAC, or have no region restriction.
+  // This prevents US/EU-only remote listings from passing as "Remote".
+  if (remoteCandidate && profileWantsIndia && !isIndiaCandidate) {
+    if (INDIA_FRIENDLY_BROAD_REMOTE_RE.test(locLower)) {
+      // Worldwide/anywhere/global/Asia/APAC remote is India-friendly.
+    } else if (country && country !== "IN") {
+      return false;
+    } else if (FOREIGN_REMOTE_LOCATION_RE.test(locLower)) {
+      return false;
+    }
+  }
+
   const preferredImpliesCountry = (countryCode: string): boolean => {
     const patterns =
       countryCode === "US"
@@ -1051,85 +989,6 @@ export function matchesDiscoveryLocation(
   }
 
   return false;
-}
-
-/**
- * Checks whether a candidate job is a relevant engineering role for the active
- * persona/search profile. Title/tag relevance only: aggregator descriptions are
- * noisy and often contain every technology keyword, so they must not be used to
- * decide whether a Sales/Account Executive posting is an engineering role.
- */
-export function matchesRoleKeywords(
-  candidate: {
-    title: string;
-    descriptionText: string;
-    tags: string[];
-  },
-  options: {
-    keywords: readonly string[];
-    targetTitles?: readonly string[];
-    roleCoreTokens?: readonly string[];
-    excludedKeywords?: readonly string[];
-  }
-): boolean {
-  const titleLower = candidate.title.toLowerCase().trim();
-  const tagsLower = candidate.tags.map((t) => t.toLowerCase());
-  const titleAndTags = `${titleLower}\n${tagsLower.join(" ")}`;
-  const targetTitles = (options.targetTitles ?? []).map((t) =>
-    t.toLowerCase().trim()
-  );
-  const targetText = targetTitles.join(" ");
-
-  if (!titleLower) return false;
-  if (NON_ENGINEERING_TITLE_RE.test(titleLower)) return false;
-  if (
-    NON_TARGET_ENGINEERING_TITLE_RE.test(titleLower) &&
-    !NON_TARGET_ENGINEERING_TITLE_RE.test(targetText)
-  ) {
-    return false;
-  }
-
-  const engineeringSignal = ENGINEERING_ROLE_SIGNAL_RE.test(titleLower);
-  if (!engineeringSignal) return false;
-
-  const excludedKeywords = options.excludedKeywords ?? [];
-  if (
-    excludedKeywords.some(
-      (kw) => kw.length >= 3 && titleAndTags.includes(kw.toLowerCase())
-    )
-  ) {
-    return false;
-  }
-
-  for (const title of targetTitles) {
-    if (title.length >= 3 && titleLower.includes(title)) return true;
-  }
-
-  const coreTokens = options.roleCoreTokens ?? [];
-  if (coreTokens.length > 0) {
-    if (
-      coreTokens.some((token) => {
-        const re = new RegExp(
-          `(?<![a-z0-9])${escapeRegExpLiteral(token)}(?![a-z0-9])`
-        );
-        return re.test(titleAndTags);
-      })
-    ) {
-      return true;
-    }
-    // A generic target title (e.g. "Senior Software Engineer") makes the
-    // search broad. A profile that only has specialised targets (e.g. "AI
-    // Engineer") stays narrow unless another generic target is present.
-    const hasBroadTarget = targetTitles.some(
-      (title) =>
-        ENGINEERING_ROLE_SIGNAL_RE.test(title) &&
-        deriveRoleCoreTokens([title]).length === 0
-    );
-    return hasBroadTarget;
-  }
-
-  // No explicit target titles: keep the historical engineering fallback.
-  return DEFAULT_ENGINEERING_KEYWORDS.some((kw) => titleLower.includes(kw));
 }
 
 function parseRemotiveJobs(raw: unknown): AggregatorCandidateJob[] {

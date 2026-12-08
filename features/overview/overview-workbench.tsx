@@ -13,6 +13,7 @@ import {
   CalendarClock,
   CheckCircle2,
   Circle,
+  Link2,
   Radar,
   RefreshCw,
   SlidersHorizontal,
@@ -33,6 +34,7 @@ import { useToast } from "@/components/ui/toast";
 import { useSse } from "@/components/shell/sse-provider";
 import { useWorkspace } from "@/components/shell/workspace-context";
 import { updateJobDiscoveryState } from "@/features/job-discovery/api";
+import { scanDueSources } from "@/features/job-sources/api";
 import {
   computeFreshness,
   formatDateTime,
@@ -92,6 +94,34 @@ const SETUP_STEPS = [
       "Import job URLs or run source scans to inspect evidence-backed rankings and start tailored applications.",
     href: "/discover",
     actionLabel: "Go to discover jobs",
+  },
+];
+
+const WORKFLOW_STEPS = [
+  {
+    label: "Master profile",
+    detail: "Your verified resume and skills",
+    href: "/profile",
+  },
+  {
+    label: "Search profile",
+    detail: "Target roles, locations, and skills",
+    href: "/search-profiles",
+  },
+  {
+    label: "Find jobs",
+    detail: "Profile-filtered postings",
+    href: "/discover",
+  },
+  {
+    label: "Tailor resume",
+    detail: "Open a job, then Tailor resume",
+    href: "/discover",
+  },
+  {
+    label: "Apply + cover letter",
+    detail: "Prepare application in Applications",
+    href: "/applications",
   },
 ];
 
@@ -524,6 +554,23 @@ export function OverviewWorkbench() {
     [activeProfileId]
   );
 
+  const overviewRefreshTimerRef = React.useRef<number | null>(null);
+  const scheduleOverviewRefresh = React.useCallback(() => {
+    if (overviewRefreshTimerRef.current !== null) return;
+    overviewRefreshTimerRef.current = window.setTimeout(() => {
+      overviewRefreshTimerRef.current = null;
+      void fetchOverview(true);
+    }, 2500);
+  }, [fetchOverview]);
+
+  React.useEffect(() => {
+    return () => {
+      if (overviewRefreshTimerRef.current !== null) {
+        window.clearTimeout(overviewRefreshTimerRef.current);
+      }
+    };
+  }, []);
+
   const handleQuickFollowup = React.useCallback(
     async (followup: OverviewDueFollowup, note: string) => {
       setQuickFollowupBusy(followup.followupId);
@@ -586,6 +633,24 @@ export function OverviewWorkbench() {
       active = false;
     };
   }, [activeProfileId]);
+
+  // On app open, catch up stale company sources so new roles are available in
+  // recommendations without requiring a manual scan.
+  React.useEffect(() => {
+    const storageKey = "pjc:last-due-source-scan";
+    try {
+      const last = Number(sessionStorage.getItem(storageKey) ?? "0");
+      if (Number.isFinite(last) && Date.now() - last < 10 * 60_000) {
+        return;
+      }
+      sessionStorage.setItem(storageKey, String(Date.now()));
+    } catch {
+      // sessionStorage may be unavailable; still attempt the catch-up.
+    }
+    void scanDueSources().catch(() => {
+      // A scan failure should not block the Overview workspace.
+    });
+  }, []);
 
   React.useEffect(() => {
     return subscribe((msg) => {
@@ -650,7 +715,7 @@ export function OverviewWorkbench() {
           if (ev.taskType === "job.analyze" || ev.taskType === "job.match") {
             setAnalyzingBatch(false);
           }
-          void fetchOverview(true);
+          scheduleOverviewRefresh();
         } else if (
           ev.eventType === "task.failed" &&
           (ev.taskType === "job.analyze" || ev.taskType === "job.match")
@@ -659,7 +724,7 @@ export function OverviewWorkbench() {
         }
       }
     });
-  }, [fetchOverview, subscribe]);
+  }, [fetchOverview, scheduleOverviewRefresh, subscribe]);
 
   const handleScanNow = async () => {
     setScanningNow(true);
@@ -891,6 +956,14 @@ export function OverviewWorkbench() {
             </span>
           </div>
 
+          <Link
+            href="/discover?import=1"
+            className="inline-flex h-8 items-center gap-1.5 rounded-[4px] border border-[var(--control-border)] bg-[var(--surface-raised)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-muted)]"
+          >
+            <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Paste job link</span>
+          </Link>
+
           <Button
             variant="primary"
             size="sm"
@@ -906,6 +979,50 @@ export function OverviewWorkbench() {
           </Button>
         </div>
       </div>
+
+      {/* Persistent end-to-end workflow guide */}
+      <section
+        aria-labelledby="workflow-heading"
+        className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] px-4 py-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3
+            id="workflow-heading"
+            className="text-[12px] font-semibold tracking-wide text-[var(--text-tertiary)] uppercase"
+          >
+            Your workflow
+          </h3>
+          <span className="text-[11px] text-[var(--text-tertiary)]">
+            Start with a target role, then work left to right.
+          </span>
+        </div>
+        <ol className="mt-2 flex flex-wrap items-stretch gap-1.5">
+          {WORKFLOW_STEPS.map((step, index) => (
+            <li key={step.label} className="flex items-center gap-1.5">
+              <Link
+                href={step.href}
+                className="group flex min-w-[145px] flex-col rounded-[5px] border border-[var(--border)] bg-[var(--canvas)] px-2.5 py-1.5 transition-colors hover:border-[var(--accent)] hover:bg-[var(--surface-raised)]"
+              >
+                <span className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-primary)] group-hover:text-[var(--accent)]">
+                  <span className="font-data text-[10px] text-[var(--text-tertiary)]">
+                    {String(index + 1).padStart(2, "0")}
+                  </span>
+                  {step.label}
+                </span>
+                <span className="text-[10px] leading-snug text-[var(--text-tertiary)]">
+                  {step.detail}
+                </span>
+              </Link>
+              {index < WORKFLOW_STEPS.length - 1 ? (
+                <ArrowRight
+                  className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                  aria-hidden="true"
+                />
+              ) : null}
+            </li>
+          ))}
+        </ol>
+      </section>
 
       {/* Active or latest discovery scan status bar */}
       {(() => {
@@ -1163,6 +1280,22 @@ export function OverviewWorkbench() {
                           ) : null}
                         </div>
 
+                        {item.matchedSearchSkills.length > 0 ? (
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span className="text-[11px] font-medium text-[var(--text-tertiary)]">
+                              Matched skills:
+                            </span>
+                            {item.matchedSearchSkills.map((skill) => (
+                              <span
+                                key={skill}
+                                className="rounded-[3px] border border-[#C4D6CA] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]"
+                              >
+                                {skill}
+                              </span>
+                            ))}
+                          </div>
+                        ) : null}
+
                         {item.matchReason ? (
                           <p className="text-[12px] text-[var(--text-secondary)]">
                             {item.matchReason}
@@ -1243,7 +1376,9 @@ export function OverviewWorkbench() {
                           Skill{" "}
                           {typeof item.searchSkillAlignmentScore === "number"
                             ? `${Math.round(item.searchSkillAlignmentScore)}%`
-                            : "Omitted"}
+                            : item.analysisStatus === "pending"
+                              ? "Pending"
+                              : "N/A"}
                         </span>
 
                         {item.rankingMode === "priority" &&

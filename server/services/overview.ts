@@ -88,6 +88,7 @@ export interface OverviewRecommendationItem {
   analysisStatus: "pending" | "deterministic" | "ai" | "failed";
   includedFactors: string[];
   weightsRenormalized: boolean;
+  matchedSearchSkills: string[];
   matchReason: string;
   latestAts: CompactLatestAts | null;
   salaryMin: number | null;
@@ -1354,10 +1355,9 @@ export function getOverviewData(options?: {
   const roleCoreTokens = deriveRoleCoreTokens(targetTitles);
   if (activeProfile && targetTitles.length > 0) {
     const relevantCandidates = eligibleCandidates.filter((entry) => {
-      // Jobs the user imported manually are always shown. Auto-discovered
-      // jobs are filtered by role relevance so legacy aggregator noise (sales,
-      // medical, office support) does not crowd the Top-10.
-      if (!entry.row.discovery_scan_id) return true;
+      // Apply the active profile's role relevance to every source, including
+      // manual imports and ATS-board jobs. Otherwise stale "eligible" matches
+      // (or off-profile imports) can crowd the Top-10 with unrelated roles.
       return matchesRoleKeywords(
         {
           title: entry.row.title,
@@ -1467,6 +1467,7 @@ export function getOverviewData(options?: {
         analysisStatus: row.analysis_status,
         includedFactors: factorMeta.factors,
         weightsRenormalized: factorMeta.weightsRenormalized,
+        matchedSearchSkills: entry.matchedSkills.slice(0, 8),
         matchReason: isPriorityScored
           ? buildPriorityMatchReason(
               row,

@@ -266,6 +266,7 @@ export interface DuplicateJobSummary {
   applyUrl: string | null;
   employerPostedAt: string | null;
   firstSeenAt: string;
+  createdAt: string;
   status: JobStatus;
   sourceNames: string[];
 }
@@ -298,6 +299,12 @@ export interface JobsListResponse {
   sources: SourceFilterOption[];
 }
 
+export type JobMatchStatusFilter =
+  | "eligible"
+  | "pending_analysis"
+  | "excluded"
+  | "all";
+
 export interface ListJobsParams {
   q?: string;
   state?: JobUserStateFilter;
@@ -306,8 +313,26 @@ export interface ListJobsParams {
   postedDate?: PostedDateFilter;
   sort?: JobSortOption;
   searchProfileId?: string | null;
+  matchStatus?: JobMatchStatusFilter;
   limit?: number;
   offset?: number;
+}
+
+export interface JobLinkPreview {
+  title: string;
+  companyName: string;
+  locationText: string | null;
+  workplaceType: WorkplaceType;
+  employmentType: string | null;
+  descriptionText: string;
+  descriptionHtmlSanitized: string | null;
+  canonicalUrl: string | null;
+  applyUrl: string | null;
+  employerPostedAt: string | null;
+  salaryMin: number | null;
+  salaryMax: number | null;
+  salaryCurrency: string | null;
+  salaryPeriod: string | null;
 }
 
 export interface ImportJobInput {
@@ -1322,6 +1347,7 @@ function normalizeDuplicateJobSummary(raw: unknown): DuplicateJobSummary | null 
     applyUrl: pickString(rec, ["applyUrl", "apply_url"]),
     employerPostedAt: pickString(rec, ["employerPostedAt", "employer_posted_at"]),
     firstSeenAt: pickString(rec, ["firstSeenAt", "first_seen_at"]) ?? "",
+    createdAt: pickString(rec, ["createdAt", "created_at"]) ?? "",
     status: isJobStatus(rawStatus) ? rawStatus : "unknown",
     sourceNames,
   };

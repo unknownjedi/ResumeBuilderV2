@@ -19,6 +19,13 @@ import {
   parseRssFeed,
   rssFeedConnector,
 } from "./rss-feed";
+import { bambooHrConnector } from "./bamboohr";
+import { breezyConnector } from "./breezy";
+import { phenomConnector } from "./phenom";
+import { scrapeRecipeConnector } from "./scrape-recipe";
+import { smartRecruitersConnector } from "./smartrecruiters";
+import { workableConnector } from "./workable";
+import { workdayConnector } from "./workday";
 import {
   isRestrictedAutomatedSourceUrl,
   manualImportConnector,
@@ -45,6 +52,13 @@ const CONNECTORS: Record<ConnectorSourceType, JobSourceConnector> = {
   greenhouse: greenhouseConnector,
   lever: leverConnector,
   ashby: ashbyConnector,
+  smartrecruiters: smartRecruitersConnector,
+  workday: workdayConnector,
+  workable: workableConnector,
+  bamboohr: bambooHrConnector,
+  breezy: breezyConnector,
+  phenom: phenomConnector,
+  scrape_recipe: scrapeRecipeConnector,
   generic_career_page: genericCareersConnector,
   rss_feed: rssFeedConnector,
   json_feed: jsonFeedConnector,
@@ -92,6 +106,8 @@ export async function validateSourceConfig(
 export {
   adzunaConnector,
   ashbyConnector,
+  bambooHrConnector,
+  breezyConnector,
   canonicalizeJobUrl,
   ConnectorError,
   extractStructuredJobsFromDocument,
@@ -103,6 +119,7 @@ export {
   manualImportConnector,
   normalizeJsonFeedItem,
   normalizeRssFeedItem,
+  phenomConnector,
   parseAshbyBoardName,
   parseGreenhouseBoardToken,
   parseJsonFeedDocument,
@@ -111,6 +128,10 @@ export {
   parseRssFeed,
   rssFeedConnector,
   sanitizeJobHtml,
+  scrapeRecipeConnector,
+  smartRecruitersConnector,
+  workableConnector,
+  workdayConnector,
 };
 export {
   buildAdzunaSearchUrl,

@@ -213,7 +213,7 @@ function evaluateSingleRequirement(
 
   return {
     matched,
-    label: req.text.trim().slice(0, 90),
+    label: req.text.trim().slice(0, 80),
     bm25Contribution: contribution,
     bm25Max: Math.max(1, maxContribution),
   };

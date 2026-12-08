@@ -47,6 +47,7 @@ export interface OverviewRecommendationItem {
   priorityScore: number | null;
   rankingMode: "priority" | "basic_relevance";
   matchReason: string | null;
+  matchedSearchSkills: string[];
   includedFactorNames: string[];
   weightsRenormalized: boolean;
   requirementCounts: OverviewRequirementCounts | null;
@@ -348,6 +349,14 @@ export function normalizeRecommendationItem(
       ? rawUserState
       : null;
 
+  const matchedSearchSkills = (
+    Array.isArray(rec.matchedSearchSkills)
+      ? rec.matchedSearchSkills
+      : Array.isArray(rec.matched_search_skills)
+        ? rec.matched_search_skills
+        : []
+  ).filter((value): value is string => typeof value === "string" && value.trim().length > 0);
+
   const includedFactorNames = Array.isArray(rec.includedFactors)
     ? rec.includedFactors.filter((f): f is string => typeof f === "string")
     : [];
@@ -399,6 +408,7 @@ export function normalizeRecommendationItem(
       "reason",
       "summary",
     ]),
+    matchedSearchSkills,
     includedFactorNames,
     weightsRenormalized:
       Boolean(rec.weightsRenormalized) ||

@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { asc, eq } from "drizzle-orm";
 import { z } from "zod";
+import { isResumeTemplateId } from "../../../shared/resume-templates";
 import { getDb, type AppDatabase } from "../../db/client";
 import { jobRequirements, jobs } from "../../db/schema/jobs";
 import { logger } from "../../logging/logger";
@@ -18,6 +19,17 @@ import {
 } from "../../services/search-profiles";
 import { getSettings } from "../../services/settings";
 import { generateStructuredWithTracking } from "../providers/index";
+import {
+  applyResumeContentBudget,
+  fitResumeToPageBudget,
+  resolveResumeContentBudget,
+} from "../resume-content-budget";
+import {
+  buildRelevanceContext,
+  scoreSkill,
+  scoreTextOverlap,
+  type JobRelevanceContext,
+} from "../relevance";
 import {
   ANSWERS_PROMPT_VERSION,
   ApplicationAnswerItemSchema,
@@ -265,7 +277,7 @@ function resolveCanonicalJob(
   return current;
 }
 
-function loadActiveJobRequirements(
+export function loadActiveJobRequirements(
   db: AppDatabase,
   jobId: string
 ): Array<typeof jobRequirements.$inferSelect> {
@@ -492,98 +504,6 @@ function buildEducationHeading(
   }
 
   return `${qualificationText} in ${fieldText}`;
-}
-
-interface JobRelevanceContext {
-  targetSkillKeys: Set<string>;
-  preferredSkillKeys: Set<string>;
-  excludedSkillKeys: Set<string>;
-  keywords: Set<string>;
-}
-
-function tokenizeKeywords(text: string): string[] {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9+#./-]+/g, " ")
-    .split(/\s+/)
-    .filter((t) => t.length >= 3);
-}
-
-function buildRelevanceContext(
-  job: typeof jobs.$inferSelect,
-  requirements: Array<typeof jobRequirements.$inferSelect>,
-  searchProfile: SearchProfileRecord | null
-): JobRelevanceContext {
-  const targetSkillKeys = new Set<string>();
-  const preferredSkillKeys = new Set<string>();
-  const excludedSkillKeys = new Set<string>();
-  const keywords = new Set<string>(tokenizeKeywords(job.title));
-
-  for (const req of requirements) {
-    if (req.normalizedSkill) {
-      targetSkillKeys.add(normalizeSkillKey(req.normalizedSkill));
-    }
-    for (const kw of tokenizeKeywords(req.requirementText)) {
-      keywords.add(kw);
-    }
-  }
-
-  for (const kw of tokenizeKeywords(job.descriptionText).slice(0, 120)) {
-    keywords.add(kw);
-  }
-
-  if (searchProfile) {
-    for (const sk of searchProfile.skills) {
-      const key = normalizeSkillKey(sk.normalizedSkillKey || sk.displayLabel);
-      if (sk.preference === "excluded") {
-        excludedSkillKeys.add(key);
-      } else if (sk.preference === "must_have") {
-        preferredSkillKeys.add(key);
-        targetSkillKeys.add(key);
-      } else {
-        preferredSkillKeys.add(key);
-      }
-      for (const alias of sk.aliases) {
-        const aliasKey = normalizeSkillKey(alias);
-        if (sk.preference === "excluded") {
-          excludedSkillKeys.add(aliasKey);
-        } else {
-          preferredSkillKeys.add(aliasKey);
-        }
-      }
-    }
-  }
-
-  return {
-    targetSkillKeys,
-    preferredSkillKeys,
-    excludedSkillKeys,
-    keywords,
-  };
-}
-
-function scoreSkill(skill: SkillRecord, ctx: JobRelevanceContext): number {
-  const keys = [
-    normalizeSkillKey(skill.canonicalName),
-    normalizeSkillKey(skill.normalizedKey),
-    ...skill.aliases.map(normalizeSkillKey),
-  ];
-
-  if (keys.some((k) => ctx.excludedSkillKeys.has(k))) return -10;
-  let score = 0;
-  if (keys.some((k) => ctx.targetSkillKeys.has(k))) score += 10;
-  if (keys.some((k) => ctx.preferredSkillKeys.has(k))) score += 5;
-  if (keys.some((k) => ctx.keywords.has(k))) score += 3;
-  return score;
-}
-
-function scoreTextOverlap(text: string, ctx: JobRelevanceContext): number {
-  const tokens = new Set(tokenizeKeywords(text));
-  let score = 0;
-  for (const kw of ctx.keywords) {
-    if (tokens.has(kw)) score += 1;
-  }
-  return score;
 }
 
 function rankExperiences(
@@ -1321,7 +1241,8 @@ function hydrateEvidenceRefs(
 function mergeAiOutputIntoResume(
   baseDoc: StructuredResumeDocument,
   aiOutput: z.infer<typeof AiResumeTailoringOutputSchema>,
-  catalog: VerifiedFactCatalog
+  catalog: VerifiedFactCatalog,
+  bulletLimits?: Map<string, number>
 ): StructuredResumeDocument {
   const nextSections = baseDoc.sections.map((section) => ({
     ...section,
@@ -1367,9 +1288,12 @@ function mergeAiOutputIntoResume(
       const factId = entry.id.replace(/^entry-exp-/, "");
       const aiBullets = aiExpByFactId.get(factId);
       if (!aiBullets || aiBullets.length === 0) return entry;
+      const limit = bulletLimits?.get(entry.id);
+      const capped =
+        typeof limit === "number" ? aiBullets.slice(0, Math.max(1, limit)) : aiBullets;
       return {
         ...entry,
-        bullets: aiBullets.map((b, idx) => ({
+        bullets: capped.map((b, idx) => ({
           id: `claim-exp-${factId}-ai-${idx}`,
           sectionId: expSection.id,
           stableEntryId: entry.id,
@@ -1392,9 +1316,12 @@ function mergeAiOutputIntoResume(
       const factId = entry.id.replace(/^entry-proj-/, "");
       const aiBullets = aiProjByFactId.get(factId);
       if (!aiBullets || aiBullets.length === 0) return entry;
+      const limit = bulletLimits?.get(entry.id);
+      const capped =
+        typeof limit === "number" ? aiBullets.slice(0, Math.max(1, limit)) : aiBullets;
       return {
         ...entry,
-        bullets: aiBullets.map((b, idx) => ({
+        bullets: capped.map((b, idx) => ({
           id: `claim-proj-${factId}-ai-${idx}`,
           sectionId: projSection.id,
           stableEntryId: entry.id,
@@ -1478,7 +1405,11 @@ export async function generateTailoredResume(
     : null;
   const settings = getSettings(db);
 
+  const preferredTemplate = searchProfile?.resumePreferences.template;
   const templateSettings = ResumeTemplateSettingsSchema.parse({
+    ...(isResumeTemplateId(preferredTemplate)
+      ? { template: preferredTemplate }
+      : {}),
     paperSize:
       searchProfile?.resumePreferences.paperSize ?? settings.defaultPaperSize,
     ...(input.templateSettings ?? {}),
@@ -1501,7 +1432,21 @@ export async function generateTailoredResume(
     searchProfile,
   });
 
-  let finalDoc = deterministicDoc;
+  const pagePreference = searchProfile?.resumePreferences.pagePreference;
+  const contentBudget = resolveResumeContentBudget(pagePreference);
+  const selectionContext = {
+    job,
+    requirements,
+    searchProfile,
+    skills: careerProfile.skills,
+  };
+
+  // Pre-trim so AI rewrites only touch entries that survive the page budget.
+  let finalDoc = applyResumeContentBudget({
+    document: deterministicDoc,
+    ...selectionContext,
+    budget: contentBudget,
+  });
   let modelProvider = "deterministic";
   let modelName: string | null = null;
   let usedAi = false;
@@ -1555,10 +1500,28 @@ export async function generateTailoredResume(
           db,
         });
 
+        const bulletLimits = new Map<string, number>();
+        for (const section of finalDoc.sections) {
+          if (section.type !== "experience" && section.type !== "projects") {
+            continue;
+          }
+          for (const entry of section.entries) {
+            bulletLimits.set(
+              entry.id,
+              section.type === "projects"
+                ? contentBudget.projectBullets
+                : /present/i.test(entry.dateRange ?? "")
+                  ? contentBudget.currentRoleBullets
+                  : contentBudget.otherRoleBullets
+            );
+          }
+        }
+
         const candidateDoc = mergeAiOutputIntoResume(
-          deterministicDoc,
+          finalDoc,
           aiResult.data,
-          catalog
+          catalog,
+          bulletLimits
         );
         const aiValidation = validateStructuredResumeFactuality(
           candidateDoc,
@@ -1582,7 +1545,9 @@ export async function generateTailoredResume(
               meta: { violationCount: aiValidation.violations.length },
             }
           );
-          fallbackReason = `AI output failed factuality validation (${aiValidation.violations.length} violation(s)); fell back to verified deterministic synthesis.`;
+          fallbackReason = `AI output failed factuality validation (${aiValidation.violations.length} violation(s)): ${aiValidation.violations
+            .slice(0, 3)
+            .join("; ")}; fell back to verified deterministic synthesis.`;
         } else {
           finalDoc = candidateDoc;
           modelProvider = aiResult.provider;
@@ -1609,6 +1574,13 @@ export async function generateTailoredResume(
       }
     }
   }
+
+  finalDoc = fitResumeToPageBudget({
+    document: finalDoc,
+    ...selectionContext,
+    templateSettings,
+    pagePreference,
+  });
 
   const factualityValidation = validateStructuredResumeFactuality(
     finalDoc,

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
 import { createTestDatabase } from "@/server/db/client";
-import { applications, searchProfiles } from "@/server/db/schema/index";
+import { applications, jobs, searchProfiles } from "@/server/db/schema/index";
 import { greenhouseConnector } from "@/server/connectors/greenhouse/index";
 import { leverConnector } from "@/server/connectors/lever/index";
 import { ashbyConnector } from "@/server/connectors/ashby/index";
@@ -11,6 +12,7 @@ import {
 } from "@/server/connectors/manual-import/index";
 import { createSource, deleteSource } from "@/server/services/sources";
 import {
+  autoResolveDuplicateCandidates,
   dismissDuplicateCandidate,
   getJobDetail,
   ingestManualJob,
@@ -191,7 +193,7 @@ describe("Slice 3 Connectors, Ingestion, Closure & Deduplication", () => {
     expect(manualLinkedIn.canonicalUrl).toBe("https://www.linkedin.com/jobs/view/999");
   });
 
-  it("handles two-snapshot closure, reopening, FTS5 search, duplicate candidates, and transactional merge", async () => {
+  it("handles immediate closure on a complete snapshot, reopening, FTS5 search, duplicate candidates, and transactional merge", async () => {
     const { db, sqlite } = createTestDatabase();
     try {
       const src = createSource(
@@ -244,7 +246,8 @@ describe("Slice 3 Connectors, Ingestion, Closure & Deduplication", () => {
       expect(firstIngest.newCount).toBe(1);
       const job1Id = firstIngest.touchedJobIds[0];
 
-      // Missing from 1 complete snapshot -> possibly_closed
+      // Missing from a complete ATS snapshot means the employer removed it,
+      // so it closes immediately.
       const t1 = new Date("2026-11-20T06:00:00.000Z");
       ingestSourceBatch({
         db,
@@ -252,17 +255,6 @@ describe("Slice 3 Connectors, Ingestion, Closure & Deduplication", () => {
         source: sourceMeta,
         now: t1,
         batch: { isCompleteSnapshot: true, fetchedAt: t1.toISOString(), jobs: [] },
-      });
-      expect(getJobDetail(job1Id, db)?.job.status).toBe("possibly_closed");
-
-      // Missing from 2nd complete snapshot >= 360m later -> closed
-      const t2 = new Date("2026-11-20T12:30:00.000Z");
-      ingestSourceBatch({
-        db,
-        sqlite,
-        source: sourceMeta,
-        now: t2,
-        batch: { isCompleteSnapshot: true, fetchedAt: t2.toISOString(), jobs: [] },
       });
       expect(getJobDetail(job1Id, db)?.job.status).toBe("closed");
 
@@ -383,6 +375,61 @@ describe("Slice 3 Connectors, Ingestion, Closure & Deduplication", () => {
       expect(() => mergeDuplicateCandidate(c2!.id, { keepJobId: dup2Id }, db)).toThrow();
       const dismissed = dismissDuplicateCandidate(c2!.id, db);
       expect(dismissed.state).toBe("dismissed");
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("auto-resolves pending duplicates by keeping the latest-created job", async () => {
+    const { db, sqlite } = createTestDatabase();
+    try {
+      const first = await ingestManualJob(
+        {
+          title: "Senior Platform Engineer",
+          companyName: "Latest Co",
+          locationText: "Remote",
+          descriptionText: "Build platform services with TypeScript and Postgres.",
+          url: "https://latest.example/jobs/a",
+        },
+        db,
+        sqlite
+      );
+      const second = await ingestManualJob(
+        {
+          title: "Senior Platform Engineer",
+          companyName: "Latest Co",
+          locationText: "Remote",
+          descriptionText: "Build platform services with TypeScript and Postgres.",
+          url: "https://latest.example/jobs/b",
+        },
+        db,
+        sqlite
+      );
+      expect(first.job).not.toBeNull();
+      expect(second.job).not.toBeNull();
+
+      const firstId = first.job!.id;
+      const secondId = second.job!.id;
+      db.update(jobs)
+        .set({ createdAt: "2026-12-01T00:00:00.000Z" })
+        .where(eq(jobs.id, firstId))
+        .run();
+      db.update(jobs)
+        .set({ createdAt: "2026-12-02T00:00:00.000Z" })
+        .where(eq(jobs.id, secondId))
+        .run();
+
+      const candidates = listDuplicateCandidates(db);
+      expect(candidates.length).toBeGreaterThanOrEqual(1);
+
+      const result = autoResolveDuplicateCandidates(db, sqlite);
+      expect(result.resolved).toBeGreaterThanOrEqual(1);
+      expect(result.failed).toBe(0);
+      const keptJobId = result.results.find(
+        (item) => item.status === "merged"
+      )?.keepJobId;
+      expect(keptJobId).toBe(secondId);
+      expect(getJobDetail(firstId, db)?.job.id).toBe(secondId);
     } finally {
       sqlite.close();
     }

@@ -1,6 +1,10 @@
 import crypto from "node:crypto";
 import { and, asc, eq, ne } from "drizzle-orm";
 import { z } from "zod";
+import {
+  DEFAULT_RESUME_TEMPLATE_ID,
+  isResumeTemplateId,
+} from "../../shared/resume-templates";
 import { getDb, type AppDatabase } from "../db/client";
 import { applications, resumeVersions } from "../db/schema/applications";
 import { careerPersonas } from "../db/schema/career";
@@ -122,7 +126,7 @@ export const DEFAULT_RESUME_PREFERENCES: ResumePreferences = {
   paperSize: "A4",
   pagePreference: "auto",
   wordingStyle: "concise",
-  template: null,
+  template: DEFAULT_RESUME_TEMPLATE_ID,
   sectionOrder: [],
   coverLetterTone: null,
   coverLetterLength: "medium",
@@ -695,7 +699,9 @@ function parseResumePreferences(
       obj.wordingStyle === "concise" || obj.wordingStyle === "descriptive"
         ? obj.wordingStyle
         : DEFAULT_RESUME_PREFERENCES.wordingStyle,
-    template: typeof obj.template === "string" ? obj.template : null,
+    template: isResumeTemplateId(obj.template)
+      ? obj.template
+      : DEFAULT_RESUME_TEMPLATE_ID,
     sectionOrder: Array.isArray(obj.sectionOrder)
       ? obj.sectionOrder.filter((x): x is string => typeof x === "string")
       : [],

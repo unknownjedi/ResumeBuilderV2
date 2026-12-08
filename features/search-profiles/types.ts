@@ -1,3 +1,5 @@
+import { DEFAULT_RESUME_TEMPLATE_ID } from "@/shared/resume-templates";
+
 export const SKILL_PREFERENCES = ["must_have", "preferred", "excluded"] as const;
 export type SkillPreference = (typeof SKILL_PREFERENCES)[number];
 
@@ -314,7 +316,7 @@ export const DEFAULT_RESUME_PREFERENCES: SearchProfileResumePreferences = {
   paperSize: "A4",
   pagePreference: "1_page",
   wordingStyle: "concise",
-  template: null,
+  template: DEFAULT_RESUME_TEMPLATE_ID,
   sectionOrder: [...DEFAULT_SECTION_ORDER],
   coverLetterTone: "direct",
   coverLetterLength: "medium",

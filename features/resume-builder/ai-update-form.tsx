@@ -89,6 +89,22 @@ const QUICK_INSTRUCTION_CHIPS: ReadonlyArray<{
   },
 ];
 
+const MAX_FOCUS_KEYWORD_LENGTH = 80;
+
+/**
+ * ATS evaluators may surface long requirement phrases. The AI update endpoint
+ * caps each focus keyword at 80 characters, so normalize here before sending.
+ */
+function normalizeFocusKeywords(keywords: readonly string[]): string[] {
+  return Array.from(
+    new Set(
+      keywords
+        .map((keyword) => keyword.trim().slice(0, MAX_FOCUS_KEYWORD_LENGTH))
+        .filter((keyword) => keyword.length > 0)
+    )
+  );
+}
+
 export interface AiUpdateFormProps {
   draftId: string;
   structuredContent: StructuredResumeContent;
@@ -366,13 +382,11 @@ export function AiUpdateForm({
   }, [structuredContent.sections]);
 
   const unmetKeywords = React.useMemo(() => {
-    return Array.from(
-      new Set([
-        ...(latestEvaluation?.missingRequired ?? []),
-        ...(latestEvaluation?.missingPreferred ?? []),
-        ...(latestEvaluation?.mismatchDiagnosis?.unmatchedRequiredKeywords ?? []),
-      ])
-    );
+    return normalizeFocusKeywords([
+      ...(latestEvaluation?.missingRequired ?? []),
+      ...(latestEvaluation?.missingPreferred ?? []),
+      ...(latestEvaluation?.mismatchDiagnosis?.unmatchedRequiredKeywords ?? []),
+    ]);
   }, [latestEvaluation]);
 
   const unmetKeywordsKey = unmetKeywords.join("\u0000");
@@ -396,7 +410,10 @@ export function AiUpdateForm({
     keywords: string[];
   } | null>(() =>
     prefillRequest && prefillRequest.keywords.length > 0
-      ? { baseKey: unmetKeywordsKey, keywords: prefillRequest.keywords }
+      ? {
+          baseKey: unmetKeywordsKey,
+          keywords: normalizeFocusKeywords(prefillRequest.keywords),
+        }
       : null
   );
   const selectedKeywords = React.useMemo(() => {

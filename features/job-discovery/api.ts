@@ -12,6 +12,7 @@ import {
   type ImportJobInput,
   type ImportJobResponse,
   type JobDetailItem,
+  type JobLinkPreview,
   type JobListItem,
   type JobsListResponse,
   type ListJobsParams,
@@ -20,6 +21,7 @@ import {
   type SourceFilterOption,
   type UserJobDiscoveryState,
   type WatchlistItem,
+  type WorkplaceType,
 } from "./types";
 
 async function parseJsonSafe(response: Response): Promise<unknown> {
@@ -63,6 +65,7 @@ export async function listJobs(params: ListJobsParams = {}): Promise<JobsListRes
   if (params.searchProfileId) {
     qs.set("searchProfileId", params.searchProfileId);
   }
+  if (params.matchStatus) qs.set("matchStatus", params.matchStatus);
   if (typeof params.limit === "number") qs.set("limit", String(params.limit));
   if (typeof params.offset === "number") qs.set("offset", String(params.offset));
 
@@ -224,6 +227,77 @@ export async function importManualJob(
   };
 }
 
+export async function previewJobLink(url: string): Promise<JobLinkPreview> {
+  const response = await fetch("/api/jobs/preview", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify({ url: url.trim() }),
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiErrorMessage(
+        data,
+        `Failed to fetch job details (HTTP ${response.status}).`
+      )
+    );
+  }
+
+  const root = asRecord(data);
+  const preview = asRecord(root?.preview);
+  if (!preview) {
+    throw new Error("Server returned an unexpected job preview payload.");
+  }
+
+  const workplaceTypeRaw =
+    typeof preview.workplaceType === "string" ? preview.workplaceType : "";
+  const workplaceType: WorkplaceType =
+    workplaceTypeRaw === "remote" ||
+    workplaceTypeRaw === "hybrid" ||
+    workplaceTypeRaw === "onsite"
+      ? workplaceTypeRaw
+      : "unspecified";
+
+  return {
+    title: typeof preview.title === "string" ? preview.title : "",
+    companyName:
+      typeof preview.companyName === "string" ? preview.companyName : "",
+    locationText:
+      typeof preview.locationText === "string" ? preview.locationText : null,
+    workplaceType,
+    employmentType:
+      typeof preview.employmentType === "string" ? preview.employmentType : null,
+    descriptionText:
+      typeof preview.descriptionText === "string"
+        ? preview.descriptionText
+        : "",
+    descriptionHtmlSanitized:
+      typeof preview.descriptionHtmlSanitized === "string"
+        ? preview.descriptionHtmlSanitized
+        : null,
+    canonicalUrl:
+      typeof preview.canonicalUrl === "string" ? preview.canonicalUrl : null,
+    applyUrl: typeof preview.applyUrl === "string" ? preview.applyUrl : null,
+    employerPostedAt:
+      typeof preview.employerPostedAt === "string"
+        ? preview.employerPostedAt
+        : null,
+    salaryMin:
+      typeof preview.salaryMin === "number" ? preview.salaryMin : null,
+    salaryMax:
+      typeof preview.salaryMax === "number" ? preview.salaryMax : null,
+    salaryCurrency:
+      typeof preview.salaryCurrency === "string"
+        ? preview.salaryCurrency
+        : null,
+    salaryPeriod:
+      typeof preview.salaryPeriod === "string" ? preview.salaryPeriod : null,
+  };
+}
+
 export async function updateJobDiscoveryState(
   id: string,
   state: UserJobDiscoveryState | "active" | null,
@@ -347,6 +421,64 @@ export async function mergeDuplicateCandidate(
   return {
     canonicalJobId:
       typeof root?.canonicalJobId === "string" ? root.canonicalJobId : null,
+  };
+}
+
+export interface AutoResolveDuplicatesResult {
+  resolved: number;
+  skipped: number;
+  failed: number;
+  results: Array<{
+    id: string;
+    status: "merged" | "skipped" | "failed";
+    keepJobId: string | null;
+    error?: string;
+  }>;
+}
+
+export async function autoResolveDuplicates(): Promise<AutoResolveDuplicatesResult> {
+  const response = await fetch("/api/duplicates/auto-resolve", {
+    method: "POST",
+    headers: { Accept: "application/json" },
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(
+      extractApiErrorMessage(
+        data,
+        `Failed to auto-resolve duplicates (HTTP ${response.status}).`
+      )
+    );
+  }
+  const root = asRecord(data);
+  return {
+    resolved: typeof root?.resolved === "number" ? root.resolved : 0,
+    skipped: typeof root?.skipped === "number" ? root.skipped : 0,
+    failed: typeof root?.failed === "number" ? root.failed : 0,
+    results: Array.isArray(root?.results)
+      ? root.results
+          .map((item) => {
+            const rec = asRecord(item);
+            if (!rec || typeof rec.id !== "string") return null;
+            const status = rec.status;
+            if (status !== "merged" && status !== "skipped" && status !== "failed") {
+              return null;
+            }
+            return {
+              id: rec.id,
+              status,
+              keepJobId:
+                typeof rec.keepJobId === "string" ? rec.keepJobId : null,
+              ...(typeof rec.error === "string" ? { error: rec.error } : {}),
+            };
+          })
+          .filter(
+            (
+              item
+            ): item is AutoResolveDuplicatesResult["results"][number] =>
+              item !== null
+          )
+      : [],
   };
 }
 

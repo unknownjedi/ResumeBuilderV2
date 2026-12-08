@@ -1,4 +1,15 @@
 import type { EvidenceTargetType, VerificationStatus } from "@/features/career-profile/types";
+import {
+  estimateResumePages as estimateResumePagesShared,
+} from "@/shared/resume-pages";
+import {
+  DEFAULT_RESUME_TEMPLATE_ID,
+  getResumeTemplateDefinition,
+  isResumeTemplateId,
+  type ResumeTemplateId,
+} from "@/shared/resume-templates";
+
+export type { ResumeTemplateId } from "@/shared/resume-templates";
 
 export const RESUME_DRAFT_STATES = [
   "draft",
@@ -125,6 +136,7 @@ export interface StructuredResumeContent {
 }
 
 export interface ResumeTemplateSettings {
+  template: ResumeTemplateId;
   paperSize: PaperSize;
   fontSizeScale: number;
   lineHeightScale: number;
@@ -316,6 +328,7 @@ export interface ResumeDraftDetail extends ResumeDraftSummary {
 }
 
 export const DEFAULT_TEMPLATE_SETTINGS: ResumeTemplateSettings = {
+  template: DEFAULT_RESUME_TEMPLATE_ID,
   paperSize: "A4",
   fontSizeScale: 1,
   lineHeightScale: 1,
@@ -385,7 +398,13 @@ export function normalizeTemplateSettings(raw: unknown): ResumeTemplateSettings 
     Math.max(0.9, asNumber(obj.lineHeightScale, 1))
   );
 
+  const templateRaw = asString(obj.template, DEFAULT_RESUME_TEMPLATE_ID);
+  const template = isResumeTemplateId(templateRaw)
+    ? templateRaw
+    : DEFAULT_RESUME_TEMPLATE_ID;
+
   return {
+    template,
     paperSize,
     fontSizeScale,
     lineHeightScale,
@@ -1228,55 +1247,13 @@ export function isResumeSectionVisible(
 
 /**
  * Estimates page count from word & line density and paper/margin configuration.
+ * Delegates to the shared estimator used by the server-side tailoring budget.
  */
 export function estimateResumePages(
   content: StructuredResumeContent,
   settings: ResumeTemplateSettings
 ): number {
-  let words = 0;
-  let lines = 4;
-  for (const sec of content.sections) {
-    if (!isResumeSectionVisible(sec.type, settings)) continue;
-    lines += 2.2;
-    if (sec.summaryText) {
-      const w = sec.summaryText.trim().split(/\s+/).filter(Boolean).length;
-      words += w;
-      lines += Math.max(1, Math.ceil(w / 14));
-    }
-    for (const sg of sec.skillGroups) {
-      const w = sg.items
-        .map((i) => i.name)
-        .join(", ")
-        .split(/\s+/)
-        .filter(Boolean).length;
-      words += w;
-      lines += Math.max(1.3, Math.ceil(w / 13));
-    }
-    for (const ent of sec.entries) {
-      lines += 2;
-      for (const b of ent.bullets) {
-        const w = b.text.trim().split(/\s+/).filter(Boolean).length;
-        words += w;
-        lines += Math.max(1, Math.ceil(w / 13));
-      }
-    }
-  }
-  const marginLinesBonus =
-    settings.marginPreset === "compact"
-      ? 4
-      : settings.marginPreset === "relaxed"
-        ? -4
-        : 0;
-  const paperFactor = settings.paperSize === "A4" ? 1.04 : 1.0;
-  const linesPerPage = Math.max(
-    28,
-    (46 + marginLinesBonus) *
-      paperFactor *
-      (1 / settings.fontSizeScale) *
-      (1 / settings.lineHeightScale)
-  );
-  if (words === 0 && lines <= 5) return 1;
-  return Math.max(1, Math.ceil(lines / linesPerPage));
+  return estimateResumePagesShared(content, settings);
 }
 
 /**
@@ -1288,6 +1265,8 @@ export function buildClientResumePreviewHtml(
   options?: { highlightKeywords?: string[] }
 ): string {
   const highlightKeywords = options?.highlightKeywords;
+  const template = getResumeTemplateDefinition(settings.template);
+  const style = template.style;
   const marginMm =
     settings.marginPreset === "compact"
       ? "12mm 14mm"
@@ -1295,8 +1274,25 @@ export function buildClientResumePreviewHtml(
         ? "20mm 22mm"
         : "16mm 18mm";
 
-  const fontSizePt = Number((10.5 * settings.fontSizeScale).toFixed(2));
-  const lineHeight = Number((1.38 * settings.lineHeightScale).toFixed(2));
+  const fontSizePt = Number(
+    (10.5 * style.baseFontScale * settings.fontSizeScale).toFixed(2)
+  );
+  const lineHeight = Number(
+    (1.38 * style.lineHeightScale * settings.lineHeightScale).toFixed(2)
+  );
+  const fontStack =
+    style.fontFamily === "serif"
+      ? "Georgia, 'Times New Roman', Times, serif"
+      : "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif";
+  const headerAlign = style.headerAlign;
+  const sectionRule =
+    style.sectionRule === "none"
+      ? "none"
+      : `${style.sectionRuleWidthPt}px solid ${style.sectionRuleColor}`;
+  const headerRule =
+    style.headerRule === "none"
+      ? "none"
+      : `${style.headerRuleWidthPt}px solid ${style.headerRuleColor}`;
 
   const contactItems = [
     content.header.email,
@@ -1397,7 +1393,7 @@ export function buildClientResumePreviewHtml(
     padding: 0;
     background: #FFFFFF;
     color: #1F201D;
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;
+    font-family: ${fontStack};
     font-size: ${fontSizePt}pt;
     line-height: ${lineHeight};
     -webkit-font-smoothing: antialiased;
@@ -1406,16 +1402,17 @@ export function buildClientResumePreviewHtml(
     padding: ${marginMm};
   }
   header {
-    border-bottom: 1.5px solid #416653;
+    text-align: ${headerAlign};
+    border-bottom: ${headerRule};
     padding-bottom: 8px;
     margin-bottom: 12px;
   }
   h1 {
     margin: 0;
-    font-size: ${(fontSizePt * 1.85).toFixed(1)}pt;
+    font-size: ${(fontSizePt * style.nameSizeEm).toFixed(1)}pt;
     font-weight: 700;
     letter-spacing: -0.015em;
-    color: #111210;
+    color: ${style.nameColor};
   }
   .headline {
     margin-top: 2px;
@@ -1431,25 +1428,26 @@ export function buildClientResumePreviewHtml(
     flex-wrap: wrap;
     gap: 5px;
     align-items: center;
+    ${headerAlign === "center" ? "justify-content: center;" : ""}
   }
   .sep {
     color: #9A9C94;
   }
   .section {
-    margin-bottom: 11px;
+    margin-bottom: ${style.sectionGapPt}px;
   }
   h2 {
     margin: 0 0 6px 0;
     font-size: ${(fontSizePt * 1.02).toFixed(1)}pt;
     font-weight: 700;
     text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: #416653;
-    border-bottom: 1px solid #E2E1DA;
+    letter-spacing: ${style.sectionHeadingLetterSpacingEm}em;
+    color: ${style.headingColor};
+    border-bottom: ${sectionRule};
     padding-bottom: 2px;
   }
   .entry {
-    margin-bottom: 8px;
+    margin-bottom: ${style.entryGapPt}px;
     page-break-inside: avoid;
   }
   .entry-header {
@@ -1482,7 +1480,7 @@ export function buildClientResumePreviewHtml(
   }
   ul {
     margin: 3px 0 0 0;
-    padding-left: 16px;
+    padding-left: ${style.bulletIndentPt}px;
   }
   li {
     margin: 2px 0;
@@ -1495,6 +1493,9 @@ export function buildClientResumePreviewHtml(
   }
   .skill-row {
     color: #242622;
+  }
+  .skill-row strong {
+    color: ${style.headingColor};
   }
 </style>
 </head>

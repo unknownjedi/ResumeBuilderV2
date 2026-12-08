@@ -249,6 +249,15 @@ export interface IngestBatchResult {
   touchedJobIds: string[];
 }
 
+export const JOB_MATCH_STATUS_FILTERS = [
+  "eligible",
+  "pending_analysis",
+  "excluded",
+  "all",
+] as const;
+export type JobMatchStatusFilter =
+  (typeof JOB_MATCH_STATUS_FILTERS)[number];
+
 export interface SearchJobsFilters {
   q?: string;
   searchProfileId?: string;
@@ -262,6 +271,7 @@ export interface SearchJobsFilters {
   postedSince?: string;
   firstSeenSince?: string;
   discoveryState?: UserJobDiscoveryState | "unreviewed" | "active" | "all";
+  matchStatus?: JobMatchStatusFilter;
   sort?: JobSortOption;
   limit?: number;
   offset?: number;
@@ -1126,14 +1136,13 @@ export function ingestSourceBatch(
   const { source, batch } = params;
   const now = params.now ?? new Date(batch.fetchedAt || Date.now());
   const nowIso = now.toISOString();
-  const nowMs = now.getTime();
 
   const tx = sqlite.transaction((): IngestBatchResult => {
     let newCount = 0;
     let updatedCount = 0;
     let reopenedCount = 0;
     let closedCount = 0;
-    let possiblyClosedCount = 0;
+    const possiblyClosedCount = 0;
     let autoMergedCount = 0;
     let duplicateCandidatesCreated = 0;
     const touchedJobIds = new Set<string>();
@@ -1668,12 +1677,14 @@ export function ingestSourceBatch(
       touchedJobIds.add(jobId);
     }
 
-    // Section 7.7 Closure rules: ONLY when batch.isCompleteSnapshot === true and not 304 Not Modified
+    // Section 7.7 Closure rules: ONLY when batch.isCompleteSnapshot === true and not 304 Not Modified.
+    // A complete employer/ATS snapshot is authoritative: anything missing was
+    // removed by the company, so close it immediately instead of waiting for a
+    // second scan.
     if (batch.isCompleteSnapshot && !batch.notModified) {
-      const intervalMs = Math.max(1, source.refreshIntervalMinutes) * 60_000;
       const existingSourceRecords = sqlite
         .prepare(
-          `SELECT id, job_id, external_id, missing_run_count, record_status, last_seen_at, updated_at
+          `SELECT id, job_id, external_id, missing_run_count, record_status
            FROM job_source_records
            WHERE source_id = ? AND record_status != 'closed'`
         )
@@ -1683,8 +1694,6 @@ export function ingestSourceBatch(
         external_id: string;
         missing_run_count: number;
         record_status: "open" | "possibly_closed" | "closed";
-        last_seen_at: string;
-        updated_at: string;
       }>;
 
       for (const rec of existingSourceRecords) {
@@ -1695,65 +1704,25 @@ export function ingestSourceBatch(
         const canonicalJobId =
           resolveCanonicalJobIdSync(sqlite, rec.job_id) ?? rec.job_id;
 
-        if (rec.record_status === "open" || rec.missing_run_count === 0) {
-          sqlite
-            .prepare(
-              `UPDATE job_source_records
-               SET missing_run_count = 1,
-                   record_status = 'possibly_closed',
-                   updated_at = ?
-               WHERE id = ?`
-            )
-            .run(nowIso, rec.id);
+        sqlite
+          .prepare(
+            `UPDATE job_source_records
+             SET missing_run_count = missing_run_count + 1,
+                 record_status = 'closed',
+                 updated_at = ?
+             WHERE id = ?`
+          )
+          .run(nowIso, rec.id);
 
-          const { previousStatus, newStatus } = recomputeCanonicalJobStatusSync(
-            sqlite,
-            canonicalJobId,
-            nowIso
-          );
-          if (newStatus === "possibly_closed" && previousStatus !== "possibly_closed") {
-            possiblyClosedCount++;
-          }
-          touchedJobIds.add(canonicalJobId);
-        } else {
-          // Already missing in at least 1 complete snapshot (`possibly_closed`).
-          // Close only when separated from the prior missing snapshot by the source's refresh interval.
-          const firstMissingMs = Date.parse(rec.updated_at);
-          const elapsedSinceFirstMissing = Number.isNaN(firstMissingMs)
-            ? intervalMs
-            : nowMs - firstMissingMs;
-
-          if (elapsedSinceFirstMissing >= intervalMs) {
-            sqlite
-              .prepare(
-                `UPDATE job_source_records
-                 SET missing_run_count = missing_run_count + 1,
-                     record_status = 'closed',
-                     updated_at = ?
-                 WHERE id = ?`
-              )
-              .run(nowIso, rec.id);
-
-            const { previousStatus, newStatus } = recomputeCanonicalJobStatusSync(
-              sqlite,
-              canonicalJobId,
-              nowIso
-            );
-            if (newStatus === "closed" && previousStatus !== "closed") {
-              closedCount++;
-            }
-            touchedJobIds.add(canonicalJobId);
-          } else {
-            // Keep updated_at anchored at the initial missing snapshot until interval elapses
-            sqlite
-              .prepare(
-                `UPDATE job_source_records
-                 SET missing_run_count = missing_run_count + 1
-                 WHERE id = ?`
-              )
-              .run(rec.id);
-          }
+        const { previousStatus, newStatus } = recomputeCanonicalJobStatusSync(
+          sqlite,
+          canonicalJobId,
+          nowIso
+        );
+        if (newStatus === "closed" && previousStatus !== "closed") {
+          closedCount++;
         }
+        touchedJobIds.add(canonicalJobId);
       }
     }
 
@@ -2131,6 +2100,10 @@ export function searchJobs(
       whereClauses.push(`j.status IN (${list.map(() => "?").join(", ")})`);
       whereParams.push(...list);
     }
+  } else {
+    // Closed roles are archived from the working job list by default. They
+    // remain in the database for drafts/applications and explicit status views.
+    whereClauses.push(`j.status != 'closed'`);
   }
 
   if (filters.salaryPresent === true) {
@@ -2181,6 +2154,11 @@ export function searchJobs(
       );
       whereParams.push(filters.discoveryState);
     }
+  }
+
+  if (filters.matchStatus && filters.matchStatus !== "all") {
+    whereClauses.push(`mr.hard_filter_status = ?`);
+    whereParams.push(filters.matchStatus);
   }
 
   const joinParams: unknown[] = searchProfileId
@@ -2994,6 +2972,7 @@ export function listDuplicateCandidates(
       applyUrl: string | null;
       employerPostedAt: string | null;
       firstSeenAt: string;
+      createdAt: string;
       mergedIntoJobId: string | null;
     }
   >();
@@ -3011,6 +2990,7 @@ export function listDuplicateCandidates(
         applyUrl: jobs.applyUrl,
         employerPostedAt: jobs.employerPostedAt,
         firstSeenAt: jobs.firstSeenAt,
+        createdAt: jobs.createdAt,
         mergedIntoJobId: jobs.mergedIntoJobId,
       })
       .from(jobs)
@@ -3413,6 +3393,143 @@ export function mergeDuplicateCandidate(
   });
 
   return tx.immediate();
+}
+
+export interface AutoResolveDuplicateResult {
+  resolved: number;
+  skipped: number;
+  failed: number;
+  results: Array<{
+    id: string;
+    status: "merged" | "skipped" | "failed";
+    keepJobId: string | null;
+    error?: string;
+  }>;
+}
+
+/**
+ * Resolves every proposed duplicate pair by keeping the job with the latest
+ * `created_at`. Stale pairs whose jobs were already merged are dismissed.
+ */
+export function autoResolveDuplicateCandidates(
+  db: AppDatabase = getDb(),
+  sqliteArg?: SqliteDatabase
+): AutoResolveDuplicateResult {
+  const { db: resolvedDb, sqlite } = resolveDbAndSqlite(db, sqliteArg);
+  const candidates = resolvedDb
+    .select()
+    .from(jobDuplicateCandidates)
+    .where(eq(jobDuplicateCandidates.state, "proposed"))
+    .orderBy(asc(jobDuplicateCandidates.createdAt))
+    .all();
+
+  const result: AutoResolveDuplicateResult = {
+    resolved: 0,
+    skipped: 0,
+    failed: 0,
+    results: [],
+  };
+
+  for (const candidate of candidates) {
+    const current = resolvedDb
+      .select()
+      .from(jobDuplicateCandidates)
+      .where(eq(jobDuplicateCandidates.id, candidate.id))
+      .get();
+    if (!current || current.state !== "proposed") {
+      result.skipped++;
+      result.results.push({
+        id: candidate.id,
+        status: "skipped",
+        keepJobId: null,
+      });
+      continue;
+    }
+
+    const jobA = sqlite
+      .prepare(
+        `SELECT id, created_at, first_seen_at, merged_into_job_id
+         FROM jobs WHERE id = ?`
+      )
+      .get(current.jobAId) as
+      | {
+          id: string;
+          created_at: string;
+          first_seen_at: string;
+          merged_into_job_id: string | null;
+        }
+      | undefined;
+    const jobB = sqlite
+      .prepare(
+        `SELECT id, created_at, first_seen_at, merged_into_job_id
+         FROM jobs WHERE id = ?`
+      )
+      .get(current.jobBId) as
+      | {
+          id: string;
+          created_at: string;
+          first_seen_at: string;
+          merged_into_job_id: string | null;
+        }
+      | undefined;
+
+    if (
+      !jobA ||
+      !jobB ||
+      jobA.merged_into_job_id ||
+      jobB.merged_into_job_id
+    ) {
+      // A prior merge made this pair stale. Remove it from the review queue.
+      dismissDuplicateCandidate(current.id, resolvedDb);
+      result.skipped++;
+      result.results.push({
+        id: current.id,
+        status: "skipped",
+        keepJobId: null,
+      });
+      continue;
+    }
+
+    const aCreated = Date.parse(jobA.created_at);
+    const bCreated = Date.parse(jobB.created_at);
+    const aFirst = Date.parse(jobA.first_seen_at);
+    const bFirst = Date.parse(jobB.first_seen_at);
+    const keepJobId =
+      Number.isFinite(bCreated) && Number.isFinite(aCreated)
+        ? bCreated > aCreated
+          ? jobB.id
+          : bCreated < aCreated
+            ? jobA.id
+            : Number.isFinite(bFirst) && Number.isFinite(aFirst) && bFirst > aFirst
+              ? jobB.id
+              : jobA.id
+        : jobB.id;
+
+    try {
+      mergeDuplicateCandidate(
+        current.id,
+        { keepJobId },
+        resolvedDb,
+        sqlite
+      );
+      result.resolved++;
+      result.results.push({
+        id: current.id,
+        status: "merged",
+        keepJobId,
+      });
+    } catch (err) {
+      result.failed++;
+      result.results.push({
+        id: current.id,
+        status: "failed",
+        keepJobId,
+        error: err instanceof Error ? err.message : "Merge failed.",
+      });
+    }
+  }
+
+  return result;
 }
 
 /**

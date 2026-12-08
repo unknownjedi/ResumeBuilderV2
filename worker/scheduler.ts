@@ -22,6 +22,13 @@ const SCHEDULED_SOURCE_TYPES = new Set([
   "greenhouse",
   "lever",
   "ashby",
+  "smartrecruiters",
+  "workday",
+  "workable",
+  "bamboohr",
+  "breezy",
+  "phenom",
+  "scrape_recipe",
   "generic_career_page",
 ]);
 

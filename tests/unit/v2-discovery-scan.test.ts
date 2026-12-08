@@ -782,6 +782,54 @@ describe("V2 Active Job Discovery, Career Page Resolution, Promotion & Overview"
     expect(
       matchesDiscoveryLocation(
         {
+          locationText: "Europe",
+          countryCode: null,
+          workplaceType: "remote",
+        },
+        indiaRemote,
+        workplaces
+      )
+    ).toBe(false);
+
+    expect(
+      matchesDiscoveryLocation(
+        {
+          locationText: "Homeoffice",
+          countryCode: "DE",
+          workplaceType: "remote",
+        },
+        indiaRemote,
+        workplaces
+      )
+    ).toBe(false);
+
+    expect(
+      matchesDiscoveryLocation(
+        {
+          locationText: "Toronto",
+          countryCode: "CA",
+          workplaceType: "remote",
+        },
+        indiaRemote,
+        workplaces
+      )
+    ).toBe(false);
+
+    expect(
+      matchesDiscoveryLocation(
+        {
+          locationText: "Asia",
+          countryCode: null,
+          workplaceType: "remote",
+        },
+        indiaRemote,
+        workplaces
+      )
+    ).toBe(true);
+
+    expect(
+      matchesDiscoveryLocation(
+        {
           locationText: "Remote - USA",
           countryCode: "US",
           workplaceType: "remote",

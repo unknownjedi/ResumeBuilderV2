@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { DragDropProvider } from "@dnd-kit/react";
 import { useSortable } from "@dnd-kit/react/sortable";
 import { move } from "@dnd-kit/helpers";
@@ -60,6 +61,8 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/components/ui/toast";
 import { useSse } from "@/components/shell/sse-provider";
+import { createOrEnsureApplication } from "@/features/applications/api";
+import { RESUME_TEMPLATE_CATALOG } from "@/shared/resume-templates";
 import { getCareerProfile } from "@/features/career-profile/api";
 import type {
   CareerProfilePayload,
@@ -841,6 +844,7 @@ function SortableSectionCard({
 }
 
 export function ResumeStudio({ draftId }: { draftId: string }) {
+  const router = useRouter();
   const { toast } = useToast();
   const { subscribe } = useSse();
 
@@ -852,6 +856,10 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
   const [serverPreviewHtml, setServerPreviewHtml] = React.useState<string | null>(
     null
   );
+  const [livePreviewHeight, setLivePreviewHeight] = React.useState<
+    number | null
+  >(null);
+  const livePreviewIframeRef = React.useRef<HTMLIFrameElement | null>(null);
 
   const [loading, setLoading] = React.useState(true);
   const [loadError, setLoadError] = React.useState<string | null>(null);
@@ -868,6 +876,7 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
   const [exportingFormat, setExportingFormat] =
     React.useState<ExportFormat | null>(null);
   const [creatingVersion, setCreatingVersion] = React.useState(false);
+  const [openingApplication, setOpeningApplication] = React.useState(false);
   const [pdfMissingNotice, setPdfMissingNotice] = React.useState<string | null>(
     null
   );
@@ -1427,6 +1436,34 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
     }
   };
 
+  const handleOpenApplicationWorkspace = async () => {
+    if (!draft) return;
+    setOpeningApplication(true);
+    try {
+      await flushPendingSave();
+      const app = await createOrEnsureApplication({
+        jobId: draft.jobId,
+        searchProfileId: draft.searchProfileId ?? undefined,
+      });
+      toast({
+        title: "Application & cover letter ready",
+        description: `${draft.jobTitle} at ${draft.companyName}`,
+        tone: "accent",
+      });
+      router.push(
+        `/applications?applicationId=${encodeURIComponent(app.id)}#cover-letter`
+      );
+    } catch (err) {
+      toast({
+        title: "Could not open application workspace",
+        description: err instanceof Error ? err.message : "Request failed.",
+        tone: "danger",
+      });
+    } finally {
+      setOpeningApplication(false);
+    }
+  };
+
   const handleExport = async (format: ExportFormat) => {
     if (!structuredContent || !templateSettings) return;
     setExportingFormat(format);
@@ -1903,6 +1940,32 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
     templateSettings,
   ]);
 
+  const measureLivePreviewHeight = React.useCallback(
+    (iframe: HTMLIFrameElement | null) => {
+      if (!iframe) return;
+      try {
+        const doc = iframe.contentDocument;
+        if (!doc) return;
+        const height = Math.max(
+          doc.documentElement?.scrollHeight ?? 0,
+          doc.body?.scrollHeight ?? 0
+        );
+        if (height > 0) {
+          setLivePreviewHeight(Math.ceil(height) + 2);
+        }
+      } catch {
+        // Cross-origin preview documents keep the estimated fallback height.
+      }
+    },
+    []
+  );
+
+  React.useEffect(() => {
+    const onResize = () => measureLivePreviewHeight(livePreviewIframeRef.current);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [measureLivePreviewHeight]);
+
   const draftEstimatedPages = draft?.estimatedPages ?? null;
   const estimatedPages = React.useMemo(() => {
     if (!structuredContent || !templateSettings) return 1;
@@ -1953,9 +2016,6 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
   ].filter(
     (exp, idx, arr) => arr.findIndex((other) => other.id === exp.id) === idx
   );
-
-  const paperAspectRatio =
-    templateSettings.paperSize === "Letter" ? "8.5 / 11" : "210 / 297";
 
   return (
     <div className="space-y-4 pb-8">
@@ -2078,6 +2138,13 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-3">
           <div className="flex flex-wrap items-center gap-2 text-[12px] text-[var(--text-secondary)]">
             <span className="font-data">
+              Template:{" "}
+              {RESUME_TEMPLATE_CATALOG.find(
+                (template) => template.id === templateSettings.template
+              )?.name ?? "ATS Modern"}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="font-data">
               Paper: {templateSettings.paperSize}
             </span>
             <span aria-hidden="true">·</span>
@@ -2130,6 +2197,16 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
             >
               Export TXT
             </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={openingApplication}
+              disabled={openingApplication}
+              onClick={() => void handleOpenApplicationWorkspace()}
+            >
+              <Briefcase className="h-3.5 w-3.5" aria-hidden="true" />
+              Application &amp; cover letter
+            </Button>
           </div>
         </div>
 
@@ -2169,6 +2246,64 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
         {/* Layout & Paper Controls Panel */}
         {showLayoutControls ? (
           <div className="grid gap-4 rounded-[6px] border border-[var(--border)] bg-[var(--surface-raised)] p-3.5 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="space-y-2 sm:col-span-2 lg:col-span-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="text-[12px] font-medium text-[var(--text-secondary)]">
+                  ATS-friendly template
+                </label>
+                <span className="inline-flex items-center gap-1 rounded-[4px] border border-[#C9D8C4] bg-[#EEF5EB] px-2 py-0.5 text-[10px] font-medium text-[#2F5A31]">
+                  <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                  Single column · selectable text · no tables
+                </span>
+              </div>
+              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                {RESUME_TEMPLATE_CATALOG.map((template) => {
+                  const active = templateSettings.template === template.id;
+                  return (
+                    <button
+                      key={template.id}
+                      type="button"
+                      onClick={() =>
+                        updateSettings((prev) => ({
+                          ...prev,
+                          template: template.id,
+                        }))
+                      }
+                      aria-pressed={active}
+                      className={cn(
+                        "rounded-[6px] border p-2.5 text-left transition-colors",
+                        active
+                          ? "border-[var(--accent)] bg-[var(--surface)]"
+                          : "border-[var(--border)] bg-[var(--surface)] hover:border-[var(--text-tertiary)]"
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[12px] font-semibold text-[var(--text-primary)]">
+                          {template.name}
+                        </span>
+                        {active ? (
+                          <Check
+                            className="h-3.5 w-3.5 text-[var(--accent)]"
+                            aria-hidden="true"
+                          />
+                        ) : template.id === "ats-modern" ? (
+                          <span className="rounded-[3px] bg-[#EEF5EB] px-1.5 py-0.5 text-[9px] font-medium text-[#2F5A31]">
+                            Recommended
+                          </span>
+                        ) : null}
+                      </div>
+                      <p className="mt-1 text-[11px] leading-snug text-[var(--text-secondary)]">
+                        {template.tagline}
+                      </p>
+                      <p className="mt-1 text-[10px] leading-snug text-[var(--text-tertiary)]">
+                        {template.bestFor}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             <div className="space-y-1.5">
               <label className="text-[12px] font-medium text-[var(--text-secondary)]">
                 Paper size
@@ -2864,7 +2999,7 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
         {/* Right Preview Pane: Fast Live Draft vs Generated PDF Preview */}
         <div
           className={cn(
-            "min-[1100px]:sticky min-[1100px]:top-4",
+            "min-w-0",
             mobilePane === "edit" ? "hidden min-[1100px]:block" : "block"
           )}
         >
@@ -2956,37 +3091,33 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
                 )}
               >
                 <div className="relative mx-auto w-full max-w-[760px] overflow-hidden rounded-[4px] border border-[var(--border-strong)] bg-white shadow-[0_8px_28px_rgba(34,35,31,0.10)]">
-                  <div
+                  <iframe
+                    ref={livePreviewIframeRef}
+                    title="Live resume preview"
+                    srcDoc={previewHtml}
+                    sandbox="allow-same-origin"
+                    onLoad={(event) =>
+                      measureLivePreviewHeight(event.currentTarget)
+                    }
+                    className="block w-full border-0 bg-white"
                     style={{
-                      aspectRatio: paperAspectRatio,
-                      minHeight: estimatedPages > 1 ? "980px" : undefined,
+                      height: `${
+                        livePreviewHeight ??
+                        Math.max(1, estimatedPages) * 780
+                      }px`,
                     }}
-                    className="relative w-full bg-white"
-                  >
-                    <iframe
-                      title="Live resume preview"
-                      srcDoc={previewHtml}
-                      sandbox=""
-                      className="h-full w-full border-0 bg-white"
-                      style={{
-                        minHeight:
-                          estimatedPages > 1
-                            ? `${estimatedPages * 780}px`
-                            : "780px",
-                      }}
-                    />
-                    {estimatedPages > 1 ? (
-                      <div
-                        aria-hidden="true"
-                        className="pointer-events-none absolute right-0 left-0 border-t border-dashed border-[var(--warning)]/60"
-                        style={{ top: `${Math.round(100 / estimatedPages)}%` }}
-                      >
-                        <span className="ml-2 inline-block -translate-y-1/2 rounded-[3px] bg-[#F5EFE2] px-1.5 py-0.5 font-data text-[10px] text-[var(--warning)]">
-                          Page 1 / Page 2 guide
-                        </span>
-                      </div>
-                    ) : null}
-                  </div>
+                  />
+                  {estimatedPages > 1 ? (
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute right-0 left-0 border-t border-dashed border-[var(--warning)]/60"
+                      style={{ top: `${Math.round(100 / estimatedPages)}%` }}
+                    >
+                      <span className="ml-2 inline-block -translate-y-1/2 rounded-[3px] bg-[#F5EFE2] px-1.5 py-0.5 font-data text-[10px] text-[var(--warning)]">
+                        Page break guide
+                      </span>
+                    </div>
+                  ) : null}
                 </div>
                 {highlightKeywordsEnabled && previewGapKeywords.length > 0 ? (
                   <aside className="w-full shrink-0 rounded-[6px] border border-[#DFC99B] bg-[#F5EFE2] p-2.5 text-[11px] text-[#55584F] min-[1280px]:w-[190px]">

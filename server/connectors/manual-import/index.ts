@@ -1,5 +1,8 @@
 import type { DnsLookupFn } from "../../security/ssrf";
+import { ashbyConnector, parseAshbyBoardName } from "../ashby";
 import { genericCareersConnector } from "../generic-careers";
+import { greenhouseConnector, parseGreenhouseBoardToken } from "../greenhouse";
+import { leverConnector, parseLeverSiteIdentifier } from "../lever";
 import {
   canonicalizeJobUrl,
   ConnectorError,
@@ -187,14 +190,174 @@ function normalizeManualTextImport(input: ManualJobImportInput): NormalizedJob {
   };
 }
 
+const GREENHOUSE_JOB_HOSTS = new Set([
+  "job-boards.greenhouse.io",
+  "job-boards.eu.greenhouse.io",
+  "boards.greenhouse.io",
+  "boards-api.greenhouse.io",
+]);
+
+const LEVER_JOB_HOSTS = new Set([
+  "jobs.lever.co",
+  "jobs.eu.lever.co",
+  "api.lever.co",
+  "api.eu.lever.co",
+]);
+
+const ASHBY_JOB_HOSTS = new Set(["jobs.ashbyhq.com", "api.ashbyhq.com"]);
+
+/**
+ * Recognizes public ATS job URLs and returns a fetchable source config for the
+ * matching connector. This lets a pasted Greenhouse/Lever/Ashby link resolve
+ * title, company, location, and description without scraping the HTML page.
+ */
+function resolveAtsSourceConfig(
+  rawUrl: string,
+  input: ManualJobImportInput
+): SourceConfig | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const base = {
+    baseUrl: rawUrl,
+    companyName: nonEmptyString(input.companyName) ?? undefined,
+    fetchImpl: input.fetchImpl,
+    lookup: input.lookup,
+    timeoutMs: input.timeoutMs,
+  };
+
+  if (GREENHOUSE_JOB_HOSTS.has(host)) {
+    return {
+      ...base,
+      sourceType: "greenhouse",
+      sourceIdentifier: parseGreenhouseBoardToken(rawUrl),
+    };
+  }
+  if (LEVER_JOB_HOSTS.has(host)) {
+    return {
+      ...base,
+      sourceType: "lever",
+      sourceIdentifier: parseLeverSiteIdentifier(rawUrl),
+    };
+  }
+  if (ASHBY_JOB_HOSTS.has(host)) {
+    return {
+      ...base,
+      sourceType: "ashby",
+      sourceIdentifier: parseAshbyBoardName(rawUrl),
+    };
+  }
+  return null;
+}
+
+function applyUrlFetchOverrides(
+  baseJob: NormalizedJob,
+  input: ManualJobImportInput,
+  targetCanonical: string | null
+): NormalizedJob {
+  const overrideLocation =
+    nonEmptyString(input.locationText) ?? baseJob.locationText;
+  const overrideSalary = parseOptionalManualSalary(input);
+
+  let overridePostedAt = baseJob.employerPostedAt;
+  const rawPostedAt = nonEmptyString(input.employerPostedAt);
+  if (rawPostedAt) {
+    const parsedPosted = parseIso8601Date(rawPostedAt);
+    if (!parsedPosted) {
+      throw new ConnectorError(
+        "INVALID_CONFIG",
+        "employerPostedAt must be a valid ISO-8601 date or timestamp.",
+        { retryable: false }
+      );
+    }
+    overridePostedAt = parsedPosted;
+  }
+
+  return {
+    ...baseJob,
+    title: nonEmptyString(input.title) ?? baseJob.title,
+    companyName: nonEmptyString(input.companyName) ?? baseJob.companyName,
+    locationText: overrideLocation,
+    countryCode: inferCountryCode(overrideLocation) ?? baseJob.countryCode,
+    workplaceType: input.workplaceType
+      ? normalizeWorkplaceType(input.workplaceType, overrideLocation)
+      : baseJob.workplaceType,
+    employmentType:
+      nonEmptyString(input.employmentType) ?? baseJob.employmentType,
+    employerPostedAt: overridePostedAt,
+    salaryMin: overrideSalary.hasExplicitSalary
+      ? overrideSalary.salaryMin
+      : baseJob.salaryMin,
+    salaryMax: overrideSalary.hasExplicitSalary
+      ? overrideSalary.salaryMax
+      : baseJob.salaryMax,
+    salaryCurrency: overrideSalary.hasExplicitSalary
+      ? overrideSalary.salaryCurrency ?? baseJob.salaryCurrency
+      : baseJob.salaryCurrency,
+    salaryPeriod: overrideSalary.hasExplicitSalary
+      ? overrideSalary.salaryPeriod ?? baseJob.salaryPeriod
+      : baseJob.salaryPeriod,
+    salarySourceType: overrideSalary.hasExplicitSalary
+      ? "employer_disclosed"
+      : baseJob.salarySourceType,
+    canonicalUrl: targetCanonical ?? baseJob.canonicalUrl,
+    rawMetadata: {
+      ...baseJob.rawMetadata,
+      sourceType: "manual",
+      importMode: "url_fetch",
+      referenceUrl: targetCanonical ?? baseJob.canonicalUrl,
+    },
+  };
+}
+
+function selectAtsJob(
+  normalizedJobs: NormalizedJob[],
+  rawUrl: string
+): NormalizedJob | null {
+  if (normalizedJobs.length === 0) return null;
+  const targetCanonical = canonicalizeJobUrl(rawUrl);
+  if (targetCanonical) {
+    const exact = normalizedJobs.find(
+      (job) => canonicalizeJobUrl(job.canonicalUrl ?? "") === targetCanonical
+    );
+    if (exact) return exact;
+    const applyMatch = normalizedJobs.find(
+      (job) => canonicalizeJobUrl(job.applyUrl ?? "") === targetCanonical
+    );
+    if (applyMatch) return applyMatch;
+  }
+
+  const pathToken = new URL(rawUrl).pathname
+    .replace(/\/+$/, "")
+    .split("/")
+    .filter(Boolean)
+    .pop();
+  if (pathToken) {
+    return (
+      normalizedJobs.find((job) =>
+        `${job.canonicalUrl ?? ""} ${job.applyUrl ?? ""}`.includes(pathToken)
+      ) ?? null
+    );
+  }
+  return null;
+}
+
 /**
  * Normalizes a manually imported job from pasted JD text and/or a public job URL.
  *
  * - When `descriptionText` (or `descriptionHtml`) is provided, never fetches `url`
  *   and allows restricted URLs (such as LinkedIn or Naukri) to be saved as references.
  * - When `descriptionText` is omitted and `url` is provided, rejects restricted domains
- *   with `RESTRICTED_SOURCE` and otherwise fetches public structured JSON-LD / RSS/Atom
- *   data via `safeFetchPublicUrl`.
+ *   with `RESTRICTED_SOURCE`, resolves public Greenhouse/Lever/Ashby boards directly,
+ *   and otherwise fetches structured JSON-LD / RSS/Atom via `safeFetchPublicUrl`.
  */
 export async function parseManualJobImport(
   input: ManualJobImportInput
@@ -224,6 +387,31 @@ export async function parseManualJobImport(
     );
   }
 
+  const atsConfig = resolveAtsSourceConfig(rawUrl, input);
+  if (atsConfig) {
+    const connector =
+      atsConfig.sourceType === "greenhouse"
+        ? greenhouseConnector
+        : atsConfig.sourceType === "lever"
+          ? leverConnector
+          : ashbyConnector;
+    const batch = await connector.fetch(atsConfig);
+    const normalizedJobs = connector.normalize(batch.jobs, atsConfig);
+    const baseJob = selectAtsJob(normalizedJobs, rawUrl);
+    if (!baseJob) {
+      throw new ConnectorError(
+        "NOT_FOUND",
+        "The public ATS board did not contain that job. It may be closed, or the URL may be private. Paste the job description text instead.",
+        { retryable: false }
+      );
+    }
+    return applyUrlFetchOverrides(
+      baseJob,
+      input,
+      canonicalizeJobUrl(rawUrl)
+    );
+  }
+
   const fetchConfig: SourceConfig = {
     sourceType: "generic_career_page",
     baseUrl: rawUrl,
@@ -247,60 +435,11 @@ export async function parseManualJobImport(
 
   const targetCanonical = canonicalizeJobUrl(rawUrl);
   const baseJob =
-    normalizedJobs.find((job) => job.canonicalUrl === targetCanonical) ??
-    normalizedJobs[0];
+    normalizedJobs.find(
+      (job) => canonicalizeJobUrl(job.canonicalUrl ?? "") === targetCanonical
+    ) ?? normalizedJobs[0];
 
-  const overrideLocation = nonEmptyString(input.locationText) ?? baseJob.locationText;
-  const overrideSalary = parseOptionalManualSalary(input);
-
-  let overridePostedAt = baseJob.employerPostedAt;
-  const rawPostedAt = nonEmptyString(input.employerPostedAt);
-  if (rawPostedAt) {
-    const parsedPosted = parseIso8601Date(rawPostedAt);
-    if (!parsedPosted) {
-      throw new ConnectorError(
-        "INVALID_CONFIG",
-        "employerPostedAt must be a valid ISO-8601 date or timestamp.",
-        { retryable: false }
-      );
-    }
-    overridePostedAt = parsedPosted;
-  }
-
-  return {
-    ...baseJob,
-    title: nonEmptyString(input.title) ?? baseJob.title,
-    companyName: nonEmptyString(input.companyName) ?? baseJob.companyName,
-    locationText: overrideLocation,
-    countryCode: inferCountryCode(overrideLocation) ?? baseJob.countryCode,
-    workplaceType: input.workplaceType
-      ? normalizeWorkplaceType(input.workplaceType, overrideLocation)
-      : baseJob.workplaceType,
-    employmentType: nonEmptyString(input.employmentType) ?? baseJob.employmentType,
-    employerPostedAt: overridePostedAt,
-    salaryMin: overrideSalary.hasExplicitSalary
-      ? overrideSalary.salaryMin
-      : baseJob.salaryMin,
-    salaryMax: overrideSalary.hasExplicitSalary
-      ? overrideSalary.salaryMax
-      : baseJob.salaryMax,
-    salaryCurrency: overrideSalary.hasExplicitSalary
-      ? overrideSalary.salaryCurrency ?? baseJob.salaryCurrency
-      : baseJob.salaryCurrency,
-    salaryPeriod: overrideSalary.hasExplicitSalary
-      ? overrideSalary.salaryPeriod ?? baseJob.salaryPeriod
-      : baseJob.salaryPeriod,
-    salarySourceType: overrideSalary.hasExplicitSalary
-      ? "employer_disclosed"
-      : baseJob.salarySourceType,
-    canonicalUrl: targetCanonical ?? baseJob.canonicalUrl,
-    rawMetadata: {
-      ...baseJob.rawMetadata,
-      sourceType: "manual",
-      importMode: "url_fetch",
-      referenceUrl: targetCanonical ?? baseJob.canonicalUrl,
-    },
-  };
+  return applyUrlFetchOverrides(baseJob, input, targetCanonical);
 }
 
 function readManualInputFromConfig(config: SourceConfig): ManualJobImportInput {

@@ -16,7 +16,10 @@ import {
   Plus,
   Radar,
   RefreshCw,
+  Search,
   Trash2,
+  Upload,
+  Wrench,
   X,
   XCircle,
 } from "lucide-react";
@@ -52,12 +55,15 @@ import {
   getTaskProgress,
   listSourceRuns,
   listSources,
+  repairSource,
   runSourceScan,
+  scanAllSources,
   startDiscoveryScan,
   testSource,
   updateSource,
   updateSourceApproval,
 } from "./api";
+import { CsvImportDialog } from "./csv-import-dialog";
 import {
   SOURCE_TYPE_META,
   getMinIntervalMinutes,
@@ -162,6 +168,13 @@ function sourceToForm(source: JobSourceItem): SourceFormInput {
     source.sourceType === "greenhouse" ||
     source.sourceType === "lever" ||
     source.sourceType === "ashby" ||
+    source.sourceType === "smartrecruiters" ||
+    source.sourceType === "workday" ||
+    source.sourceType === "workable" ||
+    source.sourceType === "bamboohr" ||
+    source.sourceType === "breezy" ||
+    source.sourceType === "phenom" ||
+    source.sourceType === "scrape_recipe" ||
     source.sourceType === "generic_career_page" ||
     source.sourceType === "rss_feed" ||
     source.sourceType === "json_feed"
@@ -194,12 +207,17 @@ export function SourcesManager() {
   >("all");
   const [approvingId, setApprovingId] = React.useState<string | null>(null);
   const [scanningNow, setScanningNow] = React.useState(false);
+  const [scanningAllSources, setScanningAllSources] = React.useState(false);
   const [latestDiscoveryScan, setLatestDiscoveryScan] =
     React.useState<DiscoveryScanSummary | null>(null);
   const [discoveryProgress, setDiscoveryProgress] = React.useState<{
     stage: string | null;
     percent: number | null;
   } | null>(null);
+  const [sourceQuery, setSourceQuery] = React.useState("");
+  const [sourcePage, setSourcePage] = React.useState(0);
+  const [sourcePageSize, setSourcePageSize] = React.useState(25);
+  const [csvDialogOpen, setCsvDialogOpen] = React.useState(false);
 
   // Add/Edit dialog state
   const [dialogOpen, setDialogOpen] = React.useState(false);
@@ -217,6 +235,7 @@ export function SourcesManager() {
   const [confirmDeleteId, setConfirmDeleteId] = React.useState<string | null>(null);
   const [deletingId, setDeletingId] = React.useState<string | null>(null);
   const [queueingRunId, setQueueingRunId] = React.useState<string | null>(null);
+  const [repairingId, setRepairingId] = React.useState<string | null>(null);
 
   // Active SSE task progress keyed by sourceId
   const [activeTasks, setActiveTasks] = React.useState<
@@ -455,6 +474,7 @@ export function SourcesManager() {
 
     const requiresBaseUrl =
       form.sourceType === "generic_career_page" ||
+      form.sourceType === "scrape_recipe" ||
       form.sourceType === "rss_feed" ||
       form.sourceType === "json_feed";
 
@@ -537,6 +557,31 @@ export function SourcesManager() {
       });
     } finally {
       setTogglingId(null);
+    }
+  };
+
+  const handleRepairSource = async (source: JobSourceItem) => {
+    setRepairingId(source.id);
+    try {
+      const result = await repairSource(source.id);
+      toast({
+        title: result.repaired ? "Parser repaired" : "No repair found",
+        description: result.repaired
+          ? `${result.method ?? "recipe"} · ${result.itemCount ?? 0} item(s) found. Refresh to see the updated source.`
+          : result.message,
+        tone: result.repaired ? "accent" : "warning",
+      });
+      if (result.repaired) {
+        await refreshSources(true);
+      }
+    } catch (error) {
+      toast({
+        title: "Could not repair source",
+        description: error instanceof Error ? error.message : "Request failed.",
+        tone: "danger",
+      });
+    } finally {
+      setRepairingId(null);
     }
   };
 
@@ -655,6 +700,31 @@ export function SourcesManager() {
     }
   };
 
+  const handleScanAllSources = async () => {
+    setScanningAllSources(true);
+    try {
+      const result = await scanAllSources();
+      toast({
+        title: "Source scans queued",
+        description: `${result.enqueued} queued${
+          result.deduplicated > 0
+            ? `, ${result.deduplicated} already running`
+            : ""
+        }${result.skipped > 0 ? `, ${result.skipped} skipped` : ""}.`,
+        tone: result.failed.length > 0 ? "warning" : "accent",
+      });
+      void refreshSources(true);
+    } catch (error) {
+      toast({
+        title: "Could not queue source scans",
+        description: error instanceof Error ? error.message : "Request failed.",
+        tone: "danger",
+      });
+    } finally {
+      setScanningAllSources(false);
+    }
+  };
+
   const handleUpdateApproval = async (
     source: JobSourceItem,
     approvalStatus: JobSourceApprovalStatus
@@ -696,14 +766,40 @@ export function SourcesManager() {
     [sources]
   );
   const filteredSources = React.useMemo(() => {
+    let list = sources;
     if (sourceFilterTab === "auto_discovered") {
-      return sources.filter((s) => s.origin === "discovery_scan");
+      list = list.filter((s) => s.origin === "discovery_scan");
+    } else if (sourceFilterTab === "pending_approval") {
+      list = list.filter((s) => s.approvalStatus === "pending");
     }
-    if (sourceFilterTab === "pending_approval") {
-      return sources.filter((s) => s.approvalStatus === "pending");
+
+    const query = sourceQuery.trim().toLowerCase();
+    if (query) {
+      list = list.filter((source) =>
+        [
+          source.displayName,
+          source.sourceIdentifier ?? "",
+          source.baseUrl ?? "",
+          source.sourceType,
+          source.healthState,
+        ]
+          .join(" ")
+          .toLowerCase()
+          .includes(query)
+      );
     }
-    return sources;
-  }, [sourceFilterTab, sources]);
+    return list;
+  }, [sourceFilterTab, sourceQuery, sources]);
+
+  const sourcePageCount = Math.max(
+    1,
+    Math.ceil(filteredSources.length / sourcePageSize)
+  );
+  const boundedSourcePage = Math.min(sourcePage, sourcePageCount - 1);
+  const pagedSources = React.useMemo(() => {
+    const start = boundedSourcePage * sourcePageSize;
+    return filteredSources.slice(start, start + sourcePageSize);
+  }, [boundedSourcePage, filteredSources, sourcePageSize]);
 
   const activeFormMeta = SOURCE_TYPE_META[form.sourceType];
 
@@ -732,7 +828,24 @@ export function SourcesManager() {
             onClick={() => void handleScanNow()}
           >
             <Radar className="h-3.5 w-3.5" aria-hidden="true" />
-            Scan Now
+            Discovery scan
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            loading={scanningAllSources}
+            onClick={() => void handleScanAllSources()}
+          >
+            <Play className="h-3.5 w-3.5" aria-hidden="true" />
+            Scan all sources
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => setCsvDialogOpen(true)}
+          >
+            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+            Import CSV
           </Button>
           <Button
             variant="secondary"
@@ -839,11 +952,12 @@ export function SourcesManager() {
       {!loading && sources.length > 0 ? (
         <Tabs
           value={sourceFilterTab}
-          onValueChange={(val) =>
+          onValueChange={(val) => {
             setSourceFilterTab(
               val as "all" | "auto_discovered" | "pending_approval"
-            )
-          }
+            );
+            setSourcePage(0);
+          }}
           indicatorId="sources-origin-tabs"
         >
           <TabsList aria-label="Filter sources by origin or approval">
@@ -858,6 +972,32 @@ export function SourcesManager() {
             </TabsTrigger>
           </TabsList>
         </Tabs>
+      ) : null}
+
+      {!loading && sources.length > 0 ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="relative w-full max-w-md">
+            <Search
+              className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-[var(--text-tertiary)]"
+              aria-hidden="true"
+            />
+            <Input
+              value={sourceQuery}
+              onChange={(event) => {
+                setSourceQuery(event.target.value);
+                setSourcePage(0);
+              }}
+              placeholder="Search company, URL, type, or health..."
+              aria-label="Search job sources"
+              className="pl-9"
+            />
+          </div>
+          <span className="font-data text-[12px] text-[var(--text-secondary)]">
+            {filteredSources.length} source
+            {filteredSources.length === 1 ? "" : "s"} · page{" "}
+            {boundedSourcePage + 1} of {sourcePageCount}
+          </span>
+        </div>
       ) : null}
 
       {/* Source list */}
@@ -912,8 +1052,16 @@ export function SourcesManager() {
         </div>
       ) : (
         <div className="divide-y divide-[var(--border)] overflow-hidden rounded-[8px] border border-[var(--border)] bg-[var(--surface)]">
-          {filteredSources.map((source) => {
+          {pagedSources.map((source) => {
             const isManualSynthetic = source.sourceType === "manual";
+            const detectedPlatform =
+              typeof source.config.detectedPlatform === "string"
+                ? source.config.detectedPlatform
+                : null;
+            const verificationStatus =
+              typeof source.config.verificationStatus === "string"
+                ? source.config.verificationStatus
+                : null;
             const activeTask = activeTasks[source.id];
             const isTaskActive =
               activeTask?.status === "queued" || activeTask?.status === "running";
@@ -937,6 +1085,20 @@ export function SourcesManager() {
                       <Badge tone={healthTone(source.healthState, source.enabled)}>
                         {healthLabel(source.healthState, source.enabled)}
                       </Badge>
+                      {detectedPlatform &&
+                      detectedPlatform !== source.sourceType ? (
+                        <Badge tone="neutral">
+                          Detected: {detectedPlatform}
+                        </Badge>
+                      ) : null}
+                      {source.sourceType === "manual" ? (
+                        <Badge tone="neutral">Manual apply</Badge>
+                      ) : null}
+                      {verificationStatus ? (
+                        <span className="font-data text-[10px] text-[var(--text-tertiary)]">
+                          {verificationStatus}
+                        </span>
+                      ) : null}
                       {source.origin === "discovery_scan" ? (
                         <Badge tone="neutral">Auto-discovered</Badge>
                       ) : null}
@@ -1107,6 +1269,16 @@ export function SourcesManager() {
                         >
                           <FlaskConical className="h-3.5 w-3.5" aria-hidden="true" />
                           Test source
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          loading={repairingId === source.id}
+                          onClick={() => void handleRepairSource(source)}
+                          title="Re-run the deep probe and update this source's parser recipe"
+                        >
+                          <Wrench className="h-3.5 w-3.5" aria-hidden="true" />
+                          Repair parser
                         </Button>
                         <Button
                           variant="secondary"
@@ -1298,6 +1470,58 @@ export function SourcesManager() {
               </div>
             );
           })}
+
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-[var(--surface-muted)] px-4 py-2.5 text-[12px] text-[var(--text-secondary)]">
+            <span className="font-data">
+              {filteredSources.length === 0
+                ? "0 sources"
+                : `${boundedSourcePage * sourcePageSize + 1}–${Math.min(
+                    filteredSources.length,
+                    (boundedSourcePage + 1) * sourcePageSize
+                  )} of ${filteredSources.length}`}
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="flex items-center gap-1.5">
+                <span>Rows</span>
+                <select
+                  value={String(sourcePageSize)}
+                  onChange={(event) => {
+                    setSourcePageSize(Number(event.target.value));
+                    setSourcePage(0);
+                  }}
+                  className="h-7 rounded-[4px] border border-[var(--control-border)] bg-[var(--surface)] px-1.5 font-data text-[12px]"
+                >
+                  {[25, 50, 100].map((size) => (
+                    <option key={size} value={size}>
+                      {size}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={boundedSourcePage <= 0}
+                onClick={() =>
+                  setSourcePage((page) => Math.max(0, page - 1))
+                }
+              >
+                Previous
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={boundedSourcePage >= sourcePageCount - 1}
+                onClick={() =>
+                  setSourcePage((page) =>
+                    Math.min(sourcePageCount - 1, page + 1)
+                  )
+                }
+              >
+                Next
+              </Button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -1335,6 +1559,17 @@ export function SourcesManager() {
                   <SelectItem value="greenhouse">Greenhouse</SelectItem>
                   <SelectItem value="lever">Lever</SelectItem>
                   <SelectItem value="ashby">Ashby</SelectItem>
+                  <SelectItem value="smartrecruiters">
+                    SmartRecruiters
+                  </SelectItem>
+                  <SelectItem value="workday">Workday</SelectItem>
+                  <SelectItem value="workable">Workable</SelectItem>
+                  <SelectItem value="bamboohr">BambooHR</SelectItem>
+                  <SelectItem value="breezy">Breezy HR</SelectItem>
+                  <SelectItem value="phenom">Phenom People</SelectItem>
+                  <SelectItem value="scrape_recipe">
+                    Custom Parser (CSV recipe)
+                  </SelectItem>
                   <SelectItem value="generic_career_page">
                     Generic Career Page (JSON-LD / RSS / Atom)
                   </SelectItem>
@@ -1365,6 +1600,7 @@ export function SourcesManager() {
             </div>
 
             {form.sourceType !== "generic_career_page" &&
+            form.sourceType !== "scrape_recipe" &&
             form.sourceType !== "rss_feed" &&
             form.sourceType !== "json_feed" ? (
               <div className="space-y-1.5">
@@ -1529,6 +1765,16 @@ export function SourcesManager() {
           </form>
         </DialogContent>
       </Dialog>
+
+      <CsvImportDialog
+        open={csvDialogOpen}
+        onOpenChange={setCsvDialogOpen}
+        onImported={() => {
+          setSourcePage(0);
+          setSourceQuery("");
+          void refreshSources(true);
+        }}
+      />
     </div>
   );
 }

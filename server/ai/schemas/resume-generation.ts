@@ -1,5 +1,9 @@
 import { z } from "zod";
 import {
+  DEFAULT_RESUME_TEMPLATE_ID,
+  RESUME_TEMPLATE_IDS,
+} from "../../../shared/resume-templates";
+import {
   detectSkillsInText,
   expandSkillAliases,
   textContainsSkillAlias,
@@ -71,7 +75,11 @@ export const MARGIN_PRESETS = ["compact", "standard", "relaxed"] as const;
 export const MarginPresetSchema = z.enum(MARGIN_PRESETS);
 export type MarginPreset = z.infer<typeof MarginPresetSchema>;
 
+export const ResumeTemplateIdSchema = z.enum(RESUME_TEMPLATE_IDS);
+export type ResumeTemplateId = z.infer<typeof ResumeTemplateIdSchema>;
+
 export const ResumeTemplateSettingsSchema = z.object({
+  template: ResumeTemplateIdSchema.default(DEFAULT_RESUME_TEMPLATE_ID),
   paperSize: PaperSizeSchema.default("A4"),
   fontSizeScale: z.number().min(0.85).max(1.15).default(1),
   lineHeightScale: z.number().min(0.9).max(1.25).default(1),

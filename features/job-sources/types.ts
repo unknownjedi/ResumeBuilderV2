@@ -2,6 +2,13 @@ export type ConnectorSourceType =
   | "greenhouse"
   | "lever"
   | "ashby"
+  | "smartrecruiters"
+  | "workday"
+  | "workable"
+  | "bamboohr"
+  | "breezy"
+  | "phenom"
+  | "scrape_recipe"
   | "generic_career_page"
   | "rss_feed"
   | "json_feed";
@@ -37,6 +44,7 @@ export interface JobSourceItem {
   companyId: string | null;
   sourceIdentifier: string | null;
   baseUrl: string | null;
+  config: Record<string, unknown>;
   enabled: boolean;
   refreshIntervalMinutes: number;
   minRefreshIntervalMinutes: number;
@@ -52,6 +60,36 @@ export interface JobSourceItem {
   approvalStatus: JobSourceApprovalStatus;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface SourceCsvImportRow {
+  companyName: string;
+  careersPage: string;
+  sourceType: string;
+  sourceId: string | null;
+  status: "imported" | "updated" | "skipped" | "invalid";
+  reason: string | null;
+}
+
+export interface SourceCsvImportSummary {
+  importBatchId: string;
+  totalRows: number;
+  imported: number;
+  updated: number;
+  skipped: number;
+  invalid: number;
+  enabled: number;
+  disabled: number;
+  bySourceType: Record<string, number>;
+  errors: SourceCsvImportRow[];
+  sample: SourceCsvImportRow[];
+}
+
+export interface BulkSourceScanResult {
+  enqueued: number;
+  deduplicated: number;
+  skipped: number;
+  failed: Array<{ sourceId: string; error: string }>;
 }
 
 export interface DiscoveryScanSummary {
@@ -190,6 +228,84 @@ export const SOURCE_TYPE_META: Record<
     helperText:
       "Uses the public Ashby job postings endpoint. Provide the board name or public Ashby URL.",
   },
+  smartrecruiters: {
+    label: "SmartRecruiters",
+    shortLabel: "SmartRecruiters",
+    defaultIntervalMinutes: 360,
+    minIntervalMinutes: 60,
+    identifierLabel: "Company slug",
+    identifierPlaceholder: "e.g. armis or adyen",
+    urlPlaceholder: "https://jobs.smartrecruiters.com/company",
+    helperText:
+      "Uses the public SmartRecruiters postings API. Provide the company slug or public SmartRecruiters board URL.",
+  },
+  workday: {
+    label: "Workday",
+    shortLabel: "Workday",
+    defaultIntervalMinutes: 360,
+    minIntervalMinutes: 60,
+    identifierLabel: "Workday board reference",
+    identifierPlaceholder:
+      "e.g. tenant.wd1.myworkdayjobs.com/Site or the full board URL",
+    urlPlaceholder: "https://tenant.wd1.myworkdayjobs.com/External",
+    helperText:
+      "Uses the public Workday CXS endpoint. Provide the full public Workday board URL or tenant/site reference.",
+  },
+  workable: {
+    label: "Workable",
+    shortLabel: "Workable",
+    defaultIntervalMinutes: 360,
+    minIntervalMinutes: 60,
+    identifierLabel: "Workable account slug",
+    identifierPlaceholder: "e.g. huggingface",
+    urlPlaceholder: "https://apply.workable.com/company",
+    helperText:
+      "Uses the public Workable account/jobs API. Provide the account slug or public Workable board URL.",
+  },
+  bamboohr: {
+    label: "BambooHR",
+    shortLabel: "BambooHR",
+    defaultIntervalMinutes: 360,
+    minIntervalMinutes: 60,
+    identifierLabel: "BambooHR company slug",
+    identifierPlaceholder: "e.g. beehiiv",
+    urlPlaceholder: "https://company.bamboohr.com/careers",
+    helperText:
+      "Uses the public BambooHR careers list/detail endpoints. Provide the company subdomain slug.",
+  },
+  breezy: {
+    label: "Breezy HR",
+    shortLabel: "Breezy",
+    defaultIntervalMinutes: 360,
+    minIntervalMinutes: 60,
+    identifierLabel: "Breezy company slug",
+    identifierPlaceholder: "e.g. hotelrunner",
+    urlPlaceholder: "https://company.breezy.hr",
+    helperText:
+      "Uses the public Breezy JSON board and JobPosting JSON-LD detail pages. Provide the company subdomain slug.",
+  },
+  phenom: {
+    label: "Phenom People",
+    shortLabel: "Phenom",
+    defaultIntervalMinutes: 360,
+    minIntervalMinutes: 60,
+    identifierLabel: "Careers host",
+    identifierPlaceholder: "e.g. careers.rtx.com",
+    urlPlaceholder: "https://careers.company.com/global/en",
+    helperText:
+      "Uses the public Phenom /widgets search API. Provide the careers host or final careers URL.",
+  },
+  scrape_recipe: {
+    label: "Verified custom parser (internal API / embedded JSON / CSS)",
+    shortLabel: "Custom parser",
+    defaultIntervalMinutes: 720,
+    minIntervalMinutes: 180,
+    identifierLabel: "Optional label",
+    identifierPlaceholder: "Optional label",
+    urlPlaceholder: "https://company.com/api/jobs or https://company.com/careers",
+    helperText:
+      "Executes the verified scrape_config_json recipe from the CSV: internal_api, embedded_json, or html_selector.",
+  },
   generic_career_page: {
     label: "Generic Career Page (JSON-LD / RSS / Atom)",
     shortLabel: "Career Page",
@@ -233,6 +349,20 @@ export function getSourceTypeLabel(type: JobSourceType): string {
       return "Lever";
     case "ashby":
       return "Ashby";
+    case "smartrecruiters":
+      return "SmartRecruiters";
+    case "workday":
+      return "Workday";
+    case "workable":
+      return "Workable";
+    case "bamboohr":
+      return "BambooHR";
+    case "breezy":
+      return "Breezy HR";
+    case "phenom":
+      return "Phenom People";
+    case "scrape_recipe":
+      return "Custom Parser";
     case "generic_career_page":
       return "Generic Career Page";
     case "rss_feed":
@@ -311,6 +441,13 @@ function isSourceType(val: string | null): val is JobSourceType {
     val === "greenhouse" ||
     val === "lever" ||
     val === "ashby" ||
+    val === "smartrecruiters" ||
+    val === "workday" ||
+    val === "workable" ||
+    val === "bamboohr" ||
+    val === "breezy" ||
+    val === "phenom" ||
+    val === "scrape_recipe" ||
     val === "generic_career_page" ||
     val === "rss_feed" ||
     val === "json_feed" ||
@@ -363,6 +500,7 @@ export function normalizeJobSource(raw: unknown): JobSourceItem | null {
     companyId: pickString(rec, ["companyId", "company_id"]),
     sourceIdentifier: pickString(rec, ["sourceIdentifier", "source_identifier"]),
     baseUrl: pickString(rec, ["baseUrl", "base_url"]),
+    config: asRecord(rec.config) ?? {},
     enabled,
     refreshIntervalMinutes:
       pickNumber(rec, ["refreshIntervalMinutes", "refresh_interval_minutes"]) ??

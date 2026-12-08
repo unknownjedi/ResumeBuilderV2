@@ -32,6 +32,7 @@ import { emitTaskEvent } from "../../server/events/task-events";
 import { logger } from "../../server/logging/logger";
 import type { BackgroundTask } from "../../server/queue/task-queue";
 import { SsrfError } from "../../server/security/ssrf";
+import { repairSource } from "../../server/services/source-repair";
 import {
   ApplicationServiceError,
   exportCoverLetter,
@@ -636,6 +637,61 @@ export async function handleSourceFetch(
       resourceId: sourceId,
     });
 
+    // A selector-based source that previously returned jobs but suddenly
+    // returns zero is usually a broken parser, not a company that closed every
+    // role. Never treat that as a complete snapshot (it would mass-archive).
+    let suspiciousZero = false;
+    if (
+      normalizedJobs.length === 0 &&
+      allPagesCompleteSnapshot &&
+      (sourceRow.sourceType === "scrape_recipe" ||
+        sourceRow.sourceType === "generic_career_page")
+    ) {
+      const lastCompletedRun = ctx.sqlite
+        .prepare(
+          `SELECT fetched_count FROM source_runs
+           WHERE source_id = ? AND outcome IN ('succeeded', 'partial')
+           ORDER BY started_at DESC LIMIT 1`
+        )
+        .get(sourceId) as { fetched_count: number } | undefined;
+      const configuredCount = Number(parsedConfig.scrapeItemCount);
+      // First zero after a populated run: suspect a broken parser. A second
+      // consecutive zero is allowed through so genuinely closed boards can
+      // archive their roles normally.
+      if (
+        (lastCompletedRun && lastCompletedRun.fetched_count > 0) ||
+        (!lastCompletedRun &&
+          Number.isFinite(configuredCount) &&
+          configuredCount > 0)
+      ) {
+        suspiciousZero = true;
+        allPagesCompleteSnapshot = false;
+      }
+    }
+
+    let repairResult: Awaited<ReturnType<typeof repairSource>> | null = null;
+    if (suspiciousZero) {
+      try {
+        repairResult = await repairSource(sourceId, {
+          db,
+          sqlite: ctx.sqlite,
+        });
+      } catch (repairErr) {
+        logger.warn(
+          "source.fetch.zero_repair_failed",
+          "Zero-item source repair attempt failed.",
+          {
+            taskId: ctx.task.id,
+            sourceId,
+            meta: {
+              error:
+                repairErr instanceof Error ? repairErr.message : "unknown_error",
+            },
+          }
+        );
+      }
+    }
+
     const ingestResult = ingestSourceBatch({
       db,
       sqlite: ctx.sqlite,
@@ -793,6 +849,13 @@ export async function handleSourceFetch(
         updatedCount: ingestResult.updatedCount,
         closedCount: ingestResult.closedCount,
         baselineMatchedJobs,
+        repair: repairResult
+          ? {
+              repaired: repairResult.repaired,
+              method: repairResult.method,
+              sourceType: repairResult.sourceType,
+            }
+          : null,
       },
     });
 
@@ -805,6 +868,13 @@ export async function handleSourceFetch(
         outcome: runOutcome,
         baselineMatchedJobs,
         ...ingestResult,
+        repair: repairResult
+          ? {
+              repaired: repairResult.repaired,
+              method: repairResult.method,
+              sourceType: repairResult.sourceType,
+            }
+          : null,
       },
     };
   } catch (err) {
@@ -896,6 +966,38 @@ export async function handleSourceFetch(
       })
       .immediate();
 
+    let repairResult: Awaited<ReturnType<typeof repairSource>> | null = null;
+    if (!classified.retryable) {
+      try {
+        repairResult = await repairSource(sourceId, {
+          db,
+          sqlite: ctx.sqlite,
+        });
+        if (repairResult.repaired) {
+          emitResourceUpdatedSync(
+            ctx.sqlite,
+            ctx.task,
+            "source",
+            sourceId,
+            new Date().toISOString()
+          );
+        }
+      } catch (repairErr) {
+        logger.warn(
+          "source.fetch.repair_failed",
+          "Automatic source repair attempt failed.",
+          {
+            taskId: ctx.task.id,
+            sourceId,
+            meta: {
+              error:
+                repairErr instanceof Error ? repairErr.message : "unknown_error",
+            },
+          }
+        );
+      }
+    }
+
     logger.warn("source.fetch.failed", "Source fetch failed.", {
       taskId: ctx.task.id,
       sourceId,
@@ -904,6 +1006,13 @@ export async function handleSourceFetch(
         runId,
         retryable: classified.retryable,
         consecutiveFailures: nextFailures,
+        repair: repairResult
+          ? {
+              repaired: repairResult.repaired,
+              method: repairResult.method,
+              sourceType: repairResult.sourceType,
+            }
+          : null,
       },
     });
 

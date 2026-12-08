@@ -6,7 +6,11 @@ import {
   USER_JOB_DISCOVERY_STATES,
   WORKPLACE_TYPES,
 } from "@/server/db/schema/jobs";
-import { JOB_SORT_OPTIONS, searchJobs } from "@/server/services/jobs";
+import {
+  JOB_MATCH_STATUS_FILTERS,
+  JOB_SORT_OPTIONS,
+  searchJobs,
+} from "@/server/services/jobs";
 import { checkLocalGet, handleJobError } from "./_helpers";
 
 export const runtime = "nodejs";
@@ -29,6 +33,7 @@ const SearchJobsQuerySchema = z.object({
   discoveryState: z
     .enum([...USER_JOB_DISCOVERY_STATES, "unreviewed", "active", "all"])
     .optional(),
+  matchStatus: z.enum(JOB_MATCH_STATUS_FILTERS).optional(),
   sort: z.enum(JOB_SORT_OPTIONS).optional(),
   limit: z.coerce.number().int().min(1).max(200).optional(),
   offset: z.coerce.number().int().min(0).max(50_000).optional(),
@@ -66,6 +71,7 @@ export async function GET(req: Request): Promise<NextResponse> {
       postedSince: sp.get("postedSince") ?? undefined,
       firstSeenSince: sp.get("firstSeenSince") ?? undefined,
       discoveryState: sp.get("discoveryState") ?? undefined,
+      matchStatus: sp.get("matchStatus") ?? undefined,
       sort: sp.get("sort") ?? undefined,
       limit: sp.get("limit") ?? undefined,
       offset: sp.get("offset") ?? undefined,
@@ -125,6 +131,7 @@ export async function GET(req: Request): Promise<NextResponse> {
         postedSince: parsed.postedSince,
         firstSeenSince: parsed.firstSeenSince,
         discoveryState: parsed.discoveryState,
+        matchStatus: parsed.matchStatus,
         sort: parsed.sort,
         limit: parsed.limit,
         offset: parsed.offset,
