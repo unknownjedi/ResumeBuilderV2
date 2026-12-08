@@ -931,6 +931,16 @@ CREATE TABLE IF NOT EXISTS notifications (
   created_at TEXT NOT NULL
 );
 
+-- Durable read/dismiss state per dedupe key. Retention prunes old read
+-- notification rows, but the pipeline refresh job re-creates every still
+-- applicable alert; without this side table those alerts reappear as unread.
+CREATE TABLE IF NOT EXISTS notification_receipts (
+  dedupe_key TEXT PRIMARY KEY,
+  read_at TEXT,
+  dismissed_at TEXT,
+  updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS integration_credentials (
   id TEXT PRIMARY KEY,
   config_json TEXT NOT NULL DEFAULT '{}',
@@ -1182,6 +1192,7 @@ CREATE INDEX IF NOT EXISTS company_watchlist_status_idx ON company_watchlist (st
 CREATE UNIQUE INDEX IF NOT EXISTS notifications_dedupe_uidx ON notifications (dedupe_key);
 CREATE INDEX IF NOT EXISTS notifications_read_idx ON notifications (read_at);
 CREATE INDEX IF NOT EXISTS notifications_created_idx ON notifications (created_at);
+CREATE INDEX IF NOT EXISTS notification_receipts_updated_idx ON notification_receipts (updated_at);
 `;
 
 function getTableColumns(sqlite: SqliteDatabase, table: string): Set<string> {

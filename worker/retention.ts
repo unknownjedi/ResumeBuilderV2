@@ -162,6 +162,23 @@ export function pruneOperationalHistory(
   );
 
   const notificationCutoff = cutoffIso(now, READ_NOTIFICATION_RETENTION_DAYS);
+  // Preserve read/dismiss state before pruning rows: the notification refresh
+  // job re-creates every still-applicable alert from live data, and without a
+  // receipt it would resurface as unread (BUG-177).
+  runDelete(
+    sqlite,
+    `INSERT INTO notification_receipts (dedupe_key, read_at, dismissed_at, updated_at)
+     SELECT dedupe_key, read_at, dismissed_at, ?
+     FROM notifications
+     WHERE created_at < ?
+       AND (read_at IS NOT NULL OR dismissed_at IS NOT NULL)
+     ON CONFLICT(dedupe_key) DO UPDATE SET
+       read_at = COALESCE(notification_receipts.read_at, excluded.read_at),
+       dismissed_at = COALESCE(notification_receipts.dismissed_at, excluded.dismissed_at),
+       updated_at = excluded.updated_at`,
+    now.toISOString(),
+    notificationCutoff
+  );
   const notificationsDeleted = runDelete(
     sqlite,
     `DELETE FROM notifications

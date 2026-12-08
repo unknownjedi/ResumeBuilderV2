@@ -17,7 +17,7 @@ Severity scale:
 
 Status values: `open` (confirmed by main agent), `disputed` (agent claims it, main agent disagrees), `duplicate`, `fixed` (only after a fix cycle; not used during review-only rounds).
 
-Counts: P0 0 - P1 13 - P2 60 - P3 101 (174 fixed)
+Counts: 177 of 177 entries fixed (174 review findings + 3 regressions found during verification). All reopened items and regressions were closed in the 2026-12-08 follow-up cycle.
 
 ## Fix cycle - 2026-12-08
 
@@ -39,6 +39,36 @@ Integration notes:
 - BUG-171: unsupported `emphasizeFactIds` now returns an explicit `400 EMPHASIZE_FACTS_UNSUPPORTED` instead of silently ignoring the request; the client type no longer advertises it.
 - BUG-152: the delete dialog copy and disabled state now match the server's actual refusal for versioned drafts.
 - BUG-103: the misleading worker health came from heartbeat age during long tasks; an independent heartbeat timer now keeps it fresh while a handler runs.
+
+## Follow-up cycle - 2026-12-08 (reopened items + regressions)
+
+Six findings whose primary location had been fixed still reproduced at a secondary
+call site, and the first fix commit introduced three regressions. All nine are now
+fixed and covered by `tests/unit/fix-reopened.test.ts` and
+`tests/unit/fix-reopened-races.test.ts`.
+
+- BUG-037: the resumes list matched every `resource.updated` event; it now uses
+  `isResumeListRefreshEvent` (resume resource, `resume.*` task, or `document.export`).
+- BUG-041: `server/security/bounded-process.ts` provides bounded execution with
+  SIGTERM -> SIGKILL -> forced settlement; the hiring-agent run route and the
+  hiring-agent probe route both use it instead of `execFile({ timeout })`.
+- BUG-084: `loadDraft` captures edit/save epochs and discards a response that a
+  local edit or newer save overtook (`isReloadPayloadStale`); it still refreshes
+  server-rendered preview HTML without touching the unsaved buffer.
+- BUG-097: `OpenAiCompatibleProvider` no longer forwards its default `fetch` to
+  `safeFetchPublicUrl`, so the production path uses the address-pinned transport.
+- BUG-125: cover-letter creation and answer-bank saves re-check inside a
+  `BEGIN IMMEDIATE` transaction; a concurrently inserted letter is updated (or
+  its user edit preserved) instead of duplicated.
+- BUG-150: the `pjc://jobs/{id}` MCP resource resolves the effective search
+  profile before hydrating the job detail.
+- BUG-175: `scripts/mcp-server.mjs` imports `node:path`; `npm run mcp` completes
+  an initialize + tools/list handshake (22 tools).
+- BUG-176: balanced-JSON collection is a single stack pass; a 120 KB truncated
+  transcript that previously took ~2.2 s now completes in milliseconds.
+- BUG-177: read/dismiss state is persisted to `notification_receipts` (before
+  retention prunes the row) and re-applied when refresh recreates a still
+  applicable alert; receipts are dropped when the condition is retracted.
 
 
 ---
@@ -221,6 +251,9 @@ Integration notes:
 | BUG-172 | P3 | server/mcp | server/mcp/server.ts:241-273, 745-777 | Audit-write failure turns a successful MCP tool call into an error | fixed |
 | BUG-173 | P3 | services/jobs | server/services/jobs.ts:2534-2755; features/job-discovery/types.ts:1414-1510 | Job detail never returns match evidence; panel always empty | fixed |
 | BUG-174 | P3 | app/api | app/api/sources/[id]/test/route.ts:15-21; features/job-sources/api.ts:320-378 | Source test response drops diagnostics the client renders | fixed |
+| BUG-175 | P1 | scripts/mcp | scripts/mcp-server.mjs:55 | `path` used without import; `npm run mcp` crashes | fixed |
+| BUG-176 | P3 | server/ai | server/ai/providers/json-extract.ts:69 | collectBalancedJsonCandidates is O(n^2) on truncated output | fixed |
+| BUG-177 | P3 | worker/retention | worker/retention.ts:21, 165-169; notifications refresh | Read notifications deleted then re-inserted as unread | fixed |
 
 ## Entries
 
@@ -515,7 +548,7 @@ Integration notes:
 - Area: features/applications
 - Location: features/applications/applications-workbench.tsx:190-204, 133-156, 357-371
 - Found by: round-1 / features-discovery-apps
-- Status: fixed (fix cycle 2026-12-08)
+- Status: fixed (reopened item closed 2026-12-08: resumes list now filters by resume resource/task via `isResumeListRefreshEvent`)
 - Details: condition `resourceType === "application" || eventType === "resource.updated"` matches every resource type, and each call reloads the list and the selected detail without an in-flight guard.
 - Impact: request storm and UI churn during source scans; stale responses can overwrite newer state.
 
@@ -547,7 +580,7 @@ Integration notes:
 - Area: server/ai
 - Location: server/ai/providers/cli-provider.ts:551-560, 562-576, 615-626
 - Found by: round-1 / server-ai
-- Status: fixed (fix cycle 2026-12-08)
+- Status: fixed (reopened item closed 2026-12-08: `runBoundedProcess` (SIGTERM -> SIGKILL -> force settle) now backs both the hiring-agent run and test routes)
 - Details: child.killed is true immediately after a successful SIGTERM (it means "kill signal was sent", not "process exited"), so the grace timer's `if (!child.killed)` never sends SIGKILL. runSubprocess resolves only on close, so a CLI ignoring SIGTERM never settles; timeoutMs provides no bound; cleanup and temp-dir removal never run. Same flaw for abort-signal cancellation.
 - Impact: stuck provider process hangs the worker task/HTTP request indefinitely, orphaned process, leaked temp dir.
 
@@ -893,7 +926,7 @@ Integration notes:
 - Area: features/resume-builder
 - Location: features/resume-builder/resume-studio.tsx:1052-1067, 1120-1123
 - Found by: round-1 / features-career-resume
-- Status: fixed (fix cycle 2026-12-08)
+- Status: fixed (reopened item closed 2026-12-08: reload now compares edit/save epochs via `isReloadPayloadStale` and only refreshes preview data when stale)
 - Details: persistSnapshot applies every response, and the timer starts a new save without tracking the in-flight one.
 - Impact: an older response can overwrite newer local state.
 
@@ -997,7 +1030,7 @@ Integration notes:
 - Area: server/security
 - Location: server/security/ssrf.ts:428, 439-445 (same for redirect hops)
 - Found by: round-1 / server-platform
-- Status: fixed (fix cycle 2026-12-08)
+- Status: fixed (reopened item closed 2026-12-08: the provider only forwards an explicitly injected fetch; the production path uses the pinned-DNS transport)
 - Details: the validated resolved addresses are discarded and fetch resolves the hostname again, so an attacker-controlled host can resolve to a public IP during validation and to loopback/private/metadata afterward (TOCTOU).
 - Impact: SSRF to internal services via DNS rebinding. Note: Chromium path is separately covered by BUG-051.
 
@@ -1223,7 +1256,7 @@ Integration notes:
 - Area: services/resumes
 - Location: server/services/resumes.ts:1828-1847, 1920-1968; server/db/schema/applications.ts:104-107
 - Found by: round-1 / services-resumes-profile
-- Status: fixed (fix cycle 2026-12-08)
+- Status: fixed (reopened item closed 2026-12-08: both now re-check inside a `BEGIN IMMEDIATE` transaction and update the concurrently created row)
 - Details: check-then-insert with no unique index on job+profile and no transaction spanning both.
 - Impact: two drafts for the same job/profile under concurrent requests.
 
@@ -1423,7 +1456,7 @@ Integration notes:
 - Area: services/jobs
 - Location: server/services/jobs.ts:1913-1914 vs 2618-2634
 - Found by: round-2 / full-app-a
-- Status: fixed (fix cycle 2026-12-08)
+- Status: fixed (reopened item closed 2026-12-08: the resource resolves the effective search profile before hydrating the detail)
 - Details: ingestManualJob resolves the profile for exclusions but calls getJobDetail without options; with no searchProfileId, userJobState/application default to the first row of any profile.
 - Impact: the drawer right after import shows another profile's Saved/Dismissed badge or application.
 
@@ -1684,3 +1717,28 @@ Intentional behavior changes worth noting:
 - BUG-143: deleting/merging a fact now detaches or re-points evidence references in claims, drafts, cover letters, answers, persona items, bullet variants and match evidence; historical immutable versions remain exportable.
 
 Known narrow residual risks are documented in each fix agent's final report (e.g. PID-reuse in maintenance recovery, keepalive flush for very large resumes, and deferred detail-enrichment rotation being day-based).
+
+## BUG-175 - [P1] `path` is used without being imported in scripts/mcp-server.mjs, so `npm run mcp` crashes
+- Area: scripts/mcp
+- Location: scripts/mcp-server.mjs:55 (`path.resolve(process.argv[1])`); imports at 1-8 have no `node:path`
+- Found by: round-5 / fix-verify-b (reproduced)
+- Status: fixed (regression fixed 2026-12-08: added `import path from "node:path"`; `npm run mcp` now completes an MCP initialize/tools-list handshake)
+- Details: the module-level `const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : ""` evaluates on load. Under `tsx`/node with an argv[1], `path` is undefined and throws `ReferenceError: path is not defined` before the MCP server starts.
+- Impact: the local stdio MCP server (`npm run mcp`) is completely broken. Not covered by the new fix tests.
+- Suggested check: `npm run mcp` (or import the module with argv[1] set) and observe the ReferenceError; add the missing import.
+
+## BUG-176 - [P3] collectBalancedJsonCandidates is O(n^2) on truncated model output
+- Area: server/ai
+- Location: server/ai/providers/json-extract.ts:69 (used by parseAndValidateStructuredOutput)
+- Found by: round-5 / fix-verify-b (measured on the real function)
+- Status: fixed (regression fixed 2026-12-08: single-pass stack scan keeps extraction linear; 120 KB truncated input now parses in a few ms)
+- Details: for each starting bracket the balanced scanner walks the remaining text, so a large truncated output with many opening brackets costs quadratic work. ~1 MB would take minutes.
+- Impact: a verbose/truncated CLI response can stall the worker or AI request for minutes. (Correctness improved vs before; this is the performance cost.)
+
+## BUG-177 - [P3] Notification retention deletes read notifications, which the next refresh re-inserts as unread
+- Area: worker/retention
+- Location: worker/retention.ts:21 (READ_NOTIFICATION_RETENTION_DAYS = 30), 165-169 (DELETE where read_at/dismissed_at older than 30d); server/services/notifications.ts refresh (dedupe-key upsert/insert)
+- Found by: round-5 / fix-verify-b
+- Status: fixed (regression fixed 2026-12-08: read/dismiss state is mirrored into `notification_receipts` and re-applied when a still-applicable alert is recreated)
+- Details: retention removes read/dismissed rows after 30 days, but refreshNotifications re-creates any still-applicable notification under its dedupe key with no read state.
+- Impact: long-lived conditions (e.g. an old offer deadline, stale application) reappear as unread forever; users see "new" alerts they already read.

@@ -474,8 +474,9 @@ function emptyUnreadCounts(): NotificationUnreadCounts {
 
 /**
  * Upserts all currently-actionable notifications by stable per-entity dedupe
- * key, updates existing rows in place, preserves read/dismissed state, and
- * retracts rows that no longer apply to live data.
+ * key, updates existing rows in place, preserves read/dismissed state (also
+ * across retention pruning via `notification_receipts`), and retracts rows that
+ * no longer apply to live data.
  */
 export function refreshNotifications(options?: {
   db?: AppDatabase;
@@ -495,10 +496,30 @@ export function refreshNotifications(options?: {
       }>
     ).map((row) => row.dedupe_key)
   );
+  // Retention prunes old read rows, so read/dismiss state is also stored
+  // separately and re-applied here instead of letting the alert resurface as
+  // unread (BUG-177).
+  const receiptState = new Map(
+    (
+      sqlite
+        .prepare(
+          `SELECT dedupe_key, read_at, dismissed_at FROM notification_receipts`
+        )
+        .all() as Array<{
+        dedupe_key: string;
+        read_at: string | null;
+        dismissed_at: string | null;
+      }>
+    ).map((row) => [
+      row.dedupe_key,
+      { readAt: row.read_at, dismissedAt: row.dismissed_at },
+    ])
+  );
 
   let inserted = 0;
   let updated = 0;
   for (const candidate of candidates) {
+    const receipt = receiptState.get(candidate.dedupeKey);
     db.insert(notifications)
       .values({
         id: crypto.randomUUID(),
@@ -509,6 +530,8 @@ export function refreshNotifications(options?: {
         resourceType: candidate.resourceType,
         resourceId: candidate.resourceId,
         dedupeKey: candidate.dedupeKey,
+        readAt: receipt?.readAt ?? null,
+        dismissedAt: receipt?.dismissedAt ?? null,
         createdAt: nowIso,
       })
       .onConflictDoUpdate({
@@ -519,6 +542,9 @@ export function refreshNotifications(options?: {
           severity: candidate.severity,
           resourceType: candidate.resourceType,
           resourceId: candidate.resourceId,
+          ...(receipt
+            ? { readAt: receipt.readAt, dismissedAt: receipt.dismissedAt }
+            : {}),
         },
       })
       .run();
@@ -528,6 +554,21 @@ export function refreshNotifications(options?: {
     } else {
       inserted += 1;
     }
+  }
+
+  // Keep receipts for rows that were pruned by retention and are still
+  // applicable; forget receipts whose condition no longer applies so a later
+  // recurrence is genuinely new.
+  const staleReceiptKeys = Array.from(receiptState.keys()).filter(
+    (key) => !candidateKeys.has(key)
+  );
+  if (staleReceiptKeys.length > 0) {
+    const placeholders = staleReceiptKeys.map(() => "?").join(", ");
+    sqlite
+      .prepare(
+        `DELETE FROM notification_receipts WHERE dedupe_key IN (${placeholders})`
+      )
+      .run(...staleReceiptKeys);
   }
 
   // Retract (delete) pipeline notifications that stopped applying, e.g. a
@@ -579,6 +620,31 @@ function getUnreadCounts(sqlite: SqliteDatabase): {
     total += row.cnt;
   }
   return { counts, total };
+}
+
+/**
+ * Persists the read/dismiss state of a dedupe key so retention pruning of the
+ * notification row cannot resurrect the alert as unread (BUG-177).
+ */
+function upsertNotificationReceipt(
+  sqlite: SqliteDatabase,
+  input: {
+    dedupeKey: string;
+    readAt: string | null;
+    dismissedAt: string | null;
+  },
+  nowIso: string
+): void {
+  sqlite
+    .prepare(
+      `INSERT INTO notification_receipts (dedupe_key, read_at, dismissed_at, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(dedupe_key) DO UPDATE SET
+         read_at = COALESCE(excluded.read_at, notification_receipts.read_at),
+         dismissed_at = COALESCE(excluded.dismissed_at, notification_receipts.dismissed_at),
+         updated_at = excluded.updated_at`
+    )
+    .run(input.dedupeKey, input.readAt, input.dismissedAt, nowIso);
 }
 
 export function getUnreadNotificationCounts(options?: {
@@ -633,6 +699,16 @@ export function markAllNotificationsRead(options?: {
        WHERE read_at IS NULL AND dismissed_at IS NULL`
     )
     .run(nowIso);
+  sqlite
+    .prepare(
+      `INSERT INTO notification_receipts (dedupe_key, read_at, dismissed_at, updated_at)
+       SELECT dedupe_key, ?, dismissed_at, ? FROM notifications
+       WHERE read_at IS NOT NULL
+       ON CONFLICT(dedupe_key) DO UPDATE SET
+         read_at = COALESCE(notification_receipts.read_at, excluded.read_at),
+         updated_at = excluded.updated_at`
+    )
+    .run(nowIso, nowIso);
   const { counts, total } = getUnreadCounts(sqlite);
   return {
     updated: result.changes,
@@ -649,20 +725,26 @@ export function markNotificationRead(
     now?: Date;
   }
 ): NotificationItem | null {
-  const { db } = resolveDbPair(options?.db, options?.sqlite);
+  const { db, sqlite } = resolveDbPair(options?.db, options?.sqlite);
   const existing = db
     .select()
     .from(notifications)
     .where(eq(notifications.id, id))
     .get();
   if (!existing) return null;
-  if (!existing.readAt) {
-    const nowIso = (options?.now ?? new Date()).toISOString();
+  let readAt = existing.readAt;
+  if (!readAt) {
+    readAt = (options?.now ?? new Date()).toISOString();
     db.update(notifications)
-      .set({ readAt: nowIso })
+      .set({ readAt })
       .where(eq(notifications.id, id))
       .run();
   }
+  upsertNotificationReceipt(
+    sqlite,
+    { dedupeKey: existing.dedupeKey, readAt, dismissedAt: existing.dismissedAt },
+    readAt
+  );
   const updated = db
     .select()
     .from(notifications)
@@ -679,7 +761,7 @@ export function dismissNotification(
     now?: Date;
   }
 ): NotificationItem | null {
-  const { db } = resolveDbPair(options?.db, options?.sqlite);
+  const { db, sqlite } = resolveDbPair(options?.db, options?.sqlite);
   const existing = db
     .select()
     .from(notifications)
@@ -694,6 +776,15 @@ export function dismissNotification(
     })
     .where(eq(notifications.id, id))
     .run();
+  upsertNotificationReceipt(
+    sqlite,
+    {
+      dedupeKey: existing.dedupeKey,
+      readAt: existing.readAt ?? nowIso,
+      dismissedAt: nowIso,
+    },
+    nowIso
+  );
   const updated = db
     .select()
     .from(notifications)

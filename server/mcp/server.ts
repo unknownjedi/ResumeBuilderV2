@@ -1766,7 +1766,12 @@ export function createMcpServer(options: PjcMcpContextOptions = {}): McpServer {
     },
     async (uri, variables) => {
       const id = String(variables.id ?? "");
-      const detail = getJobDetail(id, resolveDb());
+      // Hydrate with the effective search profile so the drawer/badges reflect
+      // the caller's profile instead of the first row of any profile.
+      const searchProfile = resolveEffectiveSearchProfile(resolveDb());
+      const detail = getJobDetail(id, resolveDb(), {
+        searchProfileId: searchProfile.id,
+      });
       return {
         contents: [
           {

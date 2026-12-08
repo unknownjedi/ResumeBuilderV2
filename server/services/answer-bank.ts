@@ -215,51 +215,66 @@ export function saveAnswerToBank(
     );
   }
   const nowIso = now().toISOString();
-  const existing = db
-    .select()
-    .from(answerBankEntries)
-    .where(eq(answerBankEntries.normalizedQuestion, normalizedQuestion))
-    .get();
 
-  if (existing) {
-    const tags =
-      input.tags !== undefined
-        ? dedupeTags(input.tags)
-        : parseTags(existing.tagsJson);
-    const updates = {
-      question: input.question.trim(),
-      answerText: input.answerText,
-      tagsJson: JSON.stringify(tags),
-      sourceApplicationId:
-        input.sourceApplicationId !== undefined
-          ? input.sourceApplicationId
-          : existing.sourceApplicationId,
-      updatedAt: nowIso,
-    };
-    db.update(answerBankEntries)
-      .set(updates)
-      .where(eq(answerBankEntries.id, existing.id))
-      .run();
-    return {
-      entry: hydrateAnswerBankRow({ ...existing, ...updates }),
-      created: false,
-    };
-  }
+  // The check-then-insert below must be atomic: two concurrent saves for the
+  // same normalized question would otherwise both miss the existing row and
+  // insert duplicates. `BEGIN IMMEDIATE` takes the write lock up front, so the
+  // re-check inside the transaction sees the other writer's committed row.
+  return db.transaction(
+    (tx) => {
+      const existing = tx
+        .select()
+        .from(answerBankEntries)
+        .where(eq(answerBankEntries.normalizedQuestion, normalizedQuestion))
+        .get();
 
-  const row: typeof answerBankEntries.$inferInsert = {
-    id: crypto.randomUUID(),
-    question: input.question.trim(),
-    normalizedQuestion,
-    answerText: input.answerText,
-    tagsJson: JSON.stringify(dedupeTags(input.tags)),
-    sourceApplicationId: input.sourceApplicationId ?? null,
-    timesUsed: 0,
-    lastUsedAt: null,
-    createdAt: nowIso,
-    updatedAt: nowIso,
-  };
-  db.insert(answerBankEntries).values(row).run();
-  return { entry: hydrateAnswerBankRow(row as typeof answerBankEntries.$inferSelect), created: true };
+      if (existing) {
+        const tags =
+          input.tags !== undefined
+            ? dedupeTags(input.tags)
+            : parseTags(existing.tagsJson);
+        const updates = {
+          question: input.question.trim(),
+          answerText: input.answerText,
+          tagsJson: JSON.stringify(tags),
+          sourceApplicationId:
+            input.sourceApplicationId !== undefined
+              ? input.sourceApplicationId
+              : existing.sourceApplicationId,
+          updatedAt: nowIso,
+        };
+        tx.update(answerBankEntries)
+          .set(updates)
+          .where(eq(answerBankEntries.id, existing.id))
+          .run();
+        return {
+          entry: hydrateAnswerBankRow({ ...existing, ...updates }),
+          created: false,
+        };
+      }
+
+      const row: typeof answerBankEntries.$inferInsert = {
+        id: crypto.randomUUID(),
+        question: input.question.trim(),
+        normalizedQuestion,
+        answerText: input.answerText,
+        tagsJson: JSON.stringify(dedupeTags(input.tags)),
+        sourceApplicationId: input.sourceApplicationId ?? null,
+        timesUsed: 0,
+        lastUsedAt: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      tx.insert(answerBankEntries).values(row).run();
+      return {
+        entry: hydrateAnswerBankRow(
+          row as typeof answerBankEntries.$inferSelect
+        ),
+        created: true,
+      };
+    },
+    { behavior: "immediate" }
+  );
 }
 
 export function createAnswerBankEntry(

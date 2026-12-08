@@ -2002,51 +2002,45 @@ export async function generateAndSaveCoverLetter(
           .get()?.id ?? null;
 
   const nowIso = (input.now ? input.now() : new Date()).toISOString();
-  const coverLetterId = existing?.id ?? crypto.randomUUID();
+  let coverLetterId = existing?.id ?? crypto.randomUUID();
   const structuredContentJson = JSON.stringify(finalContent);
   const evidenceRefsJson = JSON.stringify(finalEvidenceRefs);
 
   db.transaction(
     (tx) => {
-      if (existing) {
-        const current =
-          tx
-            .select()
-            .from(coverLetters)
-            .where(eq(coverLetters.id, existing.id))
-            .get() ?? null;
-        if (!current) {
+      // Re-resolve inside the write transaction: two concurrent generations for
+      // the same (job, profile) can both observe "no letter" before either
+      // commits. Whichever commits second updates the row the first created
+      // instead of inserting a duplicate.
+      const current =
+        (existing
+          ? tx
+              .select()
+              .from(coverLetters)
+              .where(eq(coverLetters.id, existing.id))
+              .get()
+          : tx
+              .select()
+              .from(coverLetters)
+              .where(
+                and(
+                  eq(coverLetters.jobId, canonicalJob.id),
+                  eq(coverLetters.searchProfileId, searchProfile.id)
+                )
+              )
+              .orderBy(desc(coverLetters.updatedAt))
+              .get()) ?? null;
+
+      if (!current) {
+        if (existing) {
           // Deleted while generating: do not resurrect it behind the user's back.
           return;
         }
-        if (
-          !preGeneration ||
-          current.updatedAt !== preGeneration.updatedAt ||
-          current.contentHash !== preGeneration.contentHash ||
-          current.userEditedState !== preGeneration.userEditedState
-        ) {
-          // The user edited the letter while generation was running; keep their
-          // content and edited state instead of clobbering it.
-          return;
-        }
-        tx.update(coverLetters)
-          .set({
-            applicationId: linkedApp ?? existing.applicationId,
-            structuredContentJson,
-            evidenceRefsJson,
-            modelProvider: finalModelProvider,
-            modelName: finalModelName,
-            promptVersion: generated.promptVersion,
-            userEditedState: "generated",
-            contentHash: finalContentHash,
-            updatedAt: nowIso,
-          })
-          .where(eq(coverLetters.id, existing.id))
-          .run();
-      } else {
+        const newId = crypto.randomUUID();
+        coverLetterId = newId;
         tx.insert(coverLetters)
           .values({
-            id: coverLetterId,
+            id: newId,
             jobId: canonicalJob.id,
             searchProfileId: searchProfile.id,
             applicationId: linkedApp,
@@ -2061,7 +2055,40 @@ export async function generateAndSaveCoverLetter(
             updatedAt: nowIso,
           })
           .run();
+        return;
       }
+
+      coverLetterId = current.id;
+      if (
+        (preGeneration &&
+          (current.updatedAt !== preGeneration.updatedAt ||
+            current.contentHash !== preGeneration.contentHash ||
+            current.userEditedState !== preGeneration.userEditedState)) ||
+        // A concurrent insert the user never saw was stored by another
+        // generation; that content is equivalent, so updating is safe. Any
+        // human edit is user_edited/user_verified and must be preserved.
+        (!preGeneration &&
+          (current.userEditedState === "user_edited" ||
+            current.userEditedState === "user_verified"))
+      ) {
+        // The user edited the letter while generation was running; keep their
+        // content and edited state instead of clobbering it.
+        return;
+      }
+      tx.update(coverLetters)
+        .set({
+          applicationId: linkedApp ?? current.applicationId,
+          structuredContentJson,
+          evidenceRefsJson,
+          modelProvider: finalModelProvider,
+          modelName: finalModelName,
+          promptVersion: generated.promptVersion,
+          userEditedState: "generated",
+          contentHash: finalContentHash,
+          updatedAt: nowIso,
+        })
+        .where(eq(coverLetters.id, current.id))
+        .run();
     },
     { behavior: "immediate" }
   );

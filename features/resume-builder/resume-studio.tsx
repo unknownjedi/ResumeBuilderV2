@@ -89,7 +89,11 @@ import {
 } from "./api";
 import { AtsMeterBar } from "./ats-meter-bar";
 import { MasterBulletPickerDrawer } from "./master-bullet-picker-drawer";
-import { canUseKeepalive, deriveClaimUserEditedState } from "./save-utils";
+import {
+  canUseKeepalive,
+  deriveClaimUserEditedState,
+  isReloadPayloadStale,
+} from "./save-utils";
 import {
   buildClientResumePreviewHtml,
   estimateResumePages,
@@ -944,6 +948,10 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
   );
   const saveSequenceRef = React.useRef(0);
   const saveChainRef = React.useRef<Promise<void>>(Promise.resolve());
+  // Increments on every local edit. A reload started before an edit must not
+  // apply its (older) payload over the user's unsaved content (BUG-084).
+  const localEditEpochRef = React.useRef(0);
+  const reloadEpochRef = React.useRef(0);
   const persistSnapshotRef = React.useRef<
     (snapshot: StudioSnapshot) => Promise<boolean>
   >(async () => false);
@@ -970,19 +978,46 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
     setSaveStatus("saved");
   }, []);
 
-  const loadDraft = React.useCallback(async () => {
-    try {
-      const loaded = await getResumeDraft(draftId);
-      setLoadError(null);
-      applyDraftPayload(loaded);
-    } catch (err) {
-      setLoadError(
-        err instanceof Error ? err.message : "Could not load resume draft."
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, [applyDraftPayload, draftId]);
+  const loadDraft = React.useCallback(
+    async (options?: { allowWhileDirty?: boolean }) => {
+      // Capture request identity before awaiting: an edit or a save that starts
+      // while this reload is in flight makes its payload stale (BUG-084).
+      const editEpoch = localEditEpochRef.current;
+      const sequence = saveSequenceRef.current;
+      const reloadEpoch = ++reloadEpochRef.current;
+      try {
+        const loaded = await getResumeDraft(draftId);
+        if (reloadEpoch !== reloadEpochRef.current) return;
+        const stale = isReloadPayloadStale({
+          startedEditEpoch: editEpoch,
+          currentEditEpoch: localEditEpochRef.current,
+          startedSaveSequence: sequence,
+          currentSaveSequence: saveSequenceRef.current,
+          isDirty: isDirtyRef.current,
+          allowWhileDirty: options?.allowWhileDirty === true,
+        });
+        if (stale) {
+          // Keep the user's unsaved buffer; only refresh server-derived preview
+          // data that cannot clobber local content.
+          setServerPreviewHtml(loaded.renderedPreviewHtml);
+          setDraft((prev) =>
+            prev ? { ...prev, renderedPreviewHtml: loaded.renderedPreviewHtml } : prev
+          );
+          return;
+        }
+        setLoadError(null);
+        applyDraftPayload(loaded);
+      } catch (err) {
+        if (reloadEpoch !== reloadEpochRef.current) return;
+        setLoadError(
+          err instanceof Error ? err.message : "Could not load resume draft."
+        );
+      } finally {
+        setLoading(false);
+      }
+    },
+    [applyDraftPayload, draftId]
+  );
 
   React.useEffect(() => {
     let active = true;
@@ -1158,6 +1193,8 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
       }
       latestSnapshotRef.current = nextSnapshot;
       isDirtyRef.current = true;
+      // Mark local state as newer than any reload already in flight.
+      localEditEpochRef.current += 1;
       setSaveStatus("dirty");
 
       if (autosaveTimerRef.current) {
@@ -2039,7 +2076,11 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
           {loadError ?? "Resume draft was not found."}
         </p>
         <div className="mt-4 flex gap-2">
-          <Button variant="secondary" size="sm" onClick={() => void loadDraft()}>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void loadDraft({ allowWhileDirty: true })}
+          >
             Retry
           </Button>
           <Link

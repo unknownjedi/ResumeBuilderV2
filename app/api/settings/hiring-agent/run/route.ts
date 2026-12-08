@@ -1,5 +1,4 @@
 import crypto from "node:crypto";
-import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { NextResponse } from "next/server";
@@ -19,6 +18,7 @@ import {
 } from "@/server/documents/resume-renderer";
 import { ensureAppDirectories, writeSecureFile } from "@/server/files/paths";
 import { guardMutation } from "@/server/security/host-origin";
+import { runBoundedProcess } from "@/server/security/bounded-process";
 import { getResumeDraftDetail } from "@/server/services/resumes";
 import { getSettings } from "@/server/services/settings";
 
@@ -51,43 +51,27 @@ function truncate(value: string, limit = OUTPUT_LIMIT): string {
     : value;
 }
 
-function runCommand(
+async function runCommand(
   executable: string,
   args: string[],
   cwd: string,
   env: NodeJS.ProcessEnv
 ): Promise<RunResult> {
-  return new Promise((resolve) => {
-    execFile(
-      executable,
-      args,
-      {
-        timeout: RUN_TIMEOUT_MS,
-        maxBuffer: 8 * 1024 * 1024,
-        cwd,
-        env,
-        windowsHide: true,
-      },
-      (error, stdout, stderr) => {
-        const meta = error as
-          | (NodeJS.ErrnoException & { killed?: boolean; signal?: string })
-          | null;
-        resolve({
-          exitCode:
-            typeof meta?.code === "number"
-              ? meta.code
-              : error
-                ? null
-                : 0,
-          signal: meta?.signal ?? null,
-          timedOut: Boolean(meta?.killed),
-          stdout: truncate(stdout ?? ""),
-          stderr: truncate(stderr ?? ""),
-          errorCode: error ? meta?.code?.toString() ?? error.name : null,
-        });
-      }
-    );
+  const result = await runBoundedProcess({
+    executable,
+    args,
+    cwd,
+    env,
+    timeoutMs: RUN_TIMEOUT_MS,
   });
+  return {
+    exitCode: result.exitCode,
+    signal: result.signal,
+    timedOut: result.timedOut,
+    stdout: truncate(result.stdout),
+    stderr: truncate(result.stderr),
+    errorCode: result.errorCode,
+  };
 }
 
 export async function POST(req: Request): Promise<NextResponse> {

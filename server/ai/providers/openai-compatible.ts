@@ -97,9 +97,16 @@ export class OpenAiCompatibleProvider implements LlmProvider {
   readonly id = "openai-compatible" as const;
   private readonly config: AiConfig;
   private readonly fetchImpl: typeof fetch;
+  /**
+   * Set only when a caller injects a custom fetch implementation (tests, DI).
+   * A non-injected provider must fall through to the SSRF helper's own
+   * address-pinned fetch, otherwise DNS rebinding (BUG-097) is unmitigated.
+   */
+  private readonly injectedFetchImpl: typeof fetch | undefined;
 
   constructor(config: AiConfig, options?: { fetchImpl?: typeof fetch }) {
     this.config = config;
+    this.injectedFetchImpl = options?.fetchImpl;
     this.fetchImpl = options?.fetchImpl ?? fetch;
   }
 
@@ -259,7 +266,12 @@ export class OpenAiCompatibleProvider implements LlmProvider {
             timeoutMs,
             maxBytes: 32 * 1024 * 1024,
             signal,
-            fetchImpl: this.fetchImpl,
+            // Only a caller-supplied fetch bypasses the pinned-DNS transport.
+            // Leaving it undefined here keeps the validated addresses bound to
+            // the socket so a second DNS lookup cannot rebind to a private IP.
+            ...(this.injectedFetchImpl
+              ? { fetchImpl: this.injectedFetchImpl }
+              : {}),
           });
         } catch (err) {
           throw classifyAbortOrNetworkError(err, "connect");

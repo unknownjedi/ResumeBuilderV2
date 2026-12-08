@@ -35,3 +35,35 @@ export function deriveClaimUserEditedState(
   }
   return currentState;
 }
+
+/**
+ * A server event only concerns the resume list when it names a resume resource
+ * or a resume-related task. Matching every `resource.updated` refetched the
+ * whole list on unrelated source/job/backup events (BUG-037).
+ */
+export function isResumeListRefreshEvent(event: {
+  resourceType?: string;
+  taskType?: string;
+}): boolean {
+  if (event.resourceType === "resume") return true;
+  const taskType = event.taskType ?? "";
+  return taskType.startsWith("resume.") || taskType === "document.export";
+}
+
+/**
+ * True when a reload response must not be applied because local state changed
+ * while it was in flight: either the user edited the draft, a newer save was
+ * queued, or the buffer is dirty and the reload was not explicitly requested.
+ */
+export function isReloadPayloadStale(input: {
+  startedEditEpoch: number;
+  currentEditEpoch: number;
+  startedSaveSequence: number;
+  currentSaveSequence: number;
+  isDirty: boolean;
+  allowWhileDirty: boolean;
+}): boolean {
+  if (input.startedEditEpoch !== input.currentEditEpoch) return true;
+  if (input.startedSaveSequence !== input.currentSaveSequence) return true;
+  return input.isDirty && !input.allowWhileDirty;
+}

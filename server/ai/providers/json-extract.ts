@@ -24,16 +24,23 @@ function tryParseExactJson(raw: string): unknown | undefined {
 // untrusted CLI transcript cannot turn extraction into unbounded work.
 const MAX_JSON_CANDIDATES = 32;
 
-function findBalancedJsonFrom(text: string, start: number): string | null {
-  const openChar = text[start];
-  if (openChar !== "{" && openChar !== "[") return null;
-  const closeChar = openChar === "{" ? "}" : "]";
+interface BalancedPair {
+  start: number;
+  end: number;
+}
 
-  let depth = 0;
+/**
+ * Scans `text` once and records every balanced `{...}` / `[...]` span. A single
+ * stack pass keeps this linear in the input size: a truncated multi-megabyte
+ * CLI transcript must never turn extraction into quadratic work.
+ */
+function collectBalancedSpans(text: string): BalancedPair[] {
+  const spans: BalancedPair[] = [];
+  const openStack: Array<{ index: number; char: string }> = [];
   let inString = false;
   let escaped = false;
 
-  for (let i = start; i < text.length; i++) {
+  for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     if (inString) {
       if (escaped) {
@@ -48,39 +55,60 @@ function findBalancedJsonFrom(text: string, start: number): string | null {
 
     if (ch === '"') {
       inString = true;
-    } else if (ch === openChar) {
-      depth++;
-    } else if (ch === closeChar) {
-      depth--;
-      if (depth === 0) {
-        return text.slice(start, i + 1);
+      continue;
+    }
+
+    if (ch === "{" || ch === "[") {
+      openStack.push({ index: i, char: ch });
+      continue;
+    }
+
+    if (ch === "}" || ch === "]") {
+      const top = openStack[openStack.length - 1];
+      if (!top) continue;
+      const expected = top.char === "{" ? "}" : "]";
+      if (ch !== expected) {
+        // Mismatched closer: mirror the previous per-bracket scan, which only
+        // tracked a single bracket type and ignored the other kind.
+        continue;
       }
+      openStack.pop();
+      spans.push({ start: top.index, end: i });
     }
   }
 
-  return null;
+  return spans;
 }
 
 /**
- * Returns every balanced `{...}` / `[...]` substring in document order. CLI
- * output frequently includes preamble or log lines before the real payload, so
- * callers must be able to skip an invalid first bracket and try later ones.
+ * Returns balanced `{...}` / `[...]` substrings in document order. CLI output
+ * frequently includes preamble or log lines before the real payload, so callers
+ * must be able to skip an invalid first bracket and try later ones.
  */
 function collectBalancedJsonCandidates(text: string): string[] {
+  const spans = collectBalancedSpans(text);
+  if (spans.length === 0) return [];
+
+  // For each start offset keep only the outermost span so a full payload is
+  // tried before its nested fragments, then emit them in document order.
+  const endByStart = new Map<number, number>();
+  for (const span of spans) {
+    const known = endByStart.get(span.start);
+    if (known === undefined || span.end > known) {
+      endByStart.set(span.start, span.end);
+    }
+  }
+
   const candidates: string[] = [];
   const seen = new Set<string>();
-  for (
-    let i = 0;
-    i < text.length && candidates.length < MAX_JSON_CANDIDATES;
-    i++
-  ) {
-    const ch = text[i];
-    if (ch !== "{" && ch !== "[") continue;
-    const balanced = findBalancedJsonFrom(text, i);
-    if (balanced && !seen.has(balanced)) {
-      seen.add(balanced);
-      candidates.push(balanced);
-    }
+  for (let i = 0; i < text.length; i++) {
+    if (candidates.length >= MAX_JSON_CANDIDATES) break;
+    const end = endByStart.get(i);
+    if (end === undefined) continue;
+    const balanced = text.slice(i, end + 1);
+    if (seen.has(balanced)) continue;
+    seen.add(balanced);
+    candidates.push(balanced);
   }
   return candidates;
 }

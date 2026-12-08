@@ -250,6 +250,23 @@ export const notifications = sqliteTable(
   ]
 );
 
+/**
+ * Read/dismiss state that must survive pruning of the notification row itself.
+ * Retention deletes old read notifications; the refresh job re-creates still
+ * applicable alerts from live data, so without this side table they would come
+ * back as unread (BUG-177). Rows are removed when the condition is retracted.
+ */
+export const notificationReceipts = sqliteTable(
+  "notification_receipts",
+  {
+    dedupeKey: text("dedupe_key").primaryKey(),
+    readAt: text("read_at"),
+    dismissedAt: text("dismissed_at"),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (t) => [index("notification_receipts_updated_idx").on(t.updatedAt)]
+);
+
 // ---------------------------------------------------------------------------
 // Local integration credentials (e.g. Adzuna app id/key)
 // ---------------------------------------------------------------------------

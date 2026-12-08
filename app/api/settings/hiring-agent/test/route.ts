@@ -1,10 +1,10 @@
-import { execFile } from "node:child_process";
 import { NextResponse } from "next/server";
 import { ZodError, z } from "zod";
 import {
   tokenizeArgsTemplate,
   validateExecutableCommand,
 } from "@/server/ai/providers/cli-provider";
+import { runBoundedProcess } from "@/server/security/bounded-process";
 import { guardMutation } from "@/server/security/host-origin";
 import { getSettings } from "@/server/services/settings";
 
@@ -38,46 +38,29 @@ function preview(text: string): string {
     : value;
 }
 
-function runProbe(
+async function runProbe(
   executable: string,
   args: string[],
   flag: ProbeResult["flag"]
 ): Promise<ProbeResult> {
-  return new Promise((resolve) => {
-    execFile(
-      executable,
-      args,
-      {
-        timeout: PROBE_TIMEOUT_MS,
-        maxBuffer: 256 * 1024,
-        windowsHide: true,
-      },
-      (error, stdout, stderr) => {
-        const errWithMeta = error as
-          | (NodeJS.ErrnoException & { killed?: boolean; signal?: string })
-          | null;
-        const timedOut = Boolean(errWithMeta?.killed);
-        const exitCode =
-          errWithMeta && typeof errWithMeta.code === "number"
-            ? errWithMeta.code
-            : error
-              ? null
-              : 0;
-
-        resolve({
-          flag,
-          ok: !error && !timedOut,
-          exitCode,
-          signal: errWithMeta?.signal ?? null,
-          errorCode:
-            typeof errWithMeta?.code === "string" ? errWithMeta.code : null,
-          timedOut,
-          stdoutPreview: preview(stdout ?? ""),
-          stderrPreview: preview(stderr ?? ""),
-        });
-      }
-    );
+  // A probe must never hang the settings page: escalate to SIGKILL after the
+  // timeout instead of relying on a single SIGTERM.
+  const result = await runBoundedProcess({
+    executable,
+    args,
+    timeoutMs: PROBE_TIMEOUT_MS,
+    maxBufferBytes: 256 * 1024,
   });
+  return {
+    flag,
+    ok: result.exitCode === 0 && !result.timedOut && !result.errorCode,
+    exitCode: result.exitCode,
+    signal: result.signal,
+    errorCode: result.errorCode,
+    timedOut: result.timedOut,
+    stdoutPreview: preview(result.stdout),
+    stderrPreview: preview(result.stderr),
+  };
 }
 
 function jsonError(

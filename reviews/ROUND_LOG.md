@@ -51,3 +51,39 @@ Verification:
 - Added regression tests under `tests/unit/fix-*.test.ts` for every area; updated legacy tests whose expectations intentionally changed (closure two-stage rule, live ATS board validation, skill verification filter, eval timeouts).
 
 See `reviews/FIX_PLAN.md` for ownership/wave plan and `reviews/BUG_LIST.md` for per-bug status.
+
+## Round 5 - fix verification (in progress)
+Trigger: fix cycle completed in commit b2a6714 (all 174 entries marked fixed in BUG_LIST.md; FIX_PLAN.md completion record says typecheck/test/lint/build PASS).
+Main agent gates on the fixed tree: typecheck PASS; full vitest 70 files / 473 tests PASS.
+Main agent P1 audit: all 13 P1 fixes (BUG-001, 002, 015, 016, 040, 051, 069, 070, 081, 096, 105, 106, 128) read against the current code - each addresses the root cause (e2e temp data dir; connector-reported completeness; exact-only auto-merge; two-snapshot closure; envelope unwrap + no-change fallback; DNS pre-resolution; explicit-vs-unspecified materials; immutable snapshot; flushPendingSave aborting on failure; per-target restore rollback; date-range parse meta; locked-bullet preservation; heading-only section retention).
+Subagents: fix-verify-a (ascending verdicts + regression hunt) and fix-verify-b (descending verdicts + outside-in regression hunt) independently re-check all 174 entries and the b2a6714 diff. Their VERIFIED/REOPENED verdicts will be merged here and into BUG_LIST.md.
+
+Round 5 result (fix verification):
+- fix-verify-a: 168 VERIFIED-FIXED, 6 REOPENED, 0 UNCERTAIN.
+- fix-verify-b: 169 VERIFIED-FIXED, 5 REOPENED, 0 UNCERTAIN.
+- Reconciled union: 6 reopened - BUG-037, BUG-041, BUG-084 (A only; main agent confirmed the SSE reload clobbers unsaved edits), BUG-097, BUG-125, BUG-150. Every reopen is a case where the primary location was fixed but a previously recorded extension/sibling site was not.
+- No entry was found to be a false positive (0 disputes of the original findings).
+- New regressions from the fix commit: BUG-175 [P1] (scripts/mcp-server.mjs uses path without importing it - reproduced by both verifiers and confirmed by the main agent), BUG-176 [P3] (collectBalancedJsonCandidates O(n^2)), BUG-177 [P3] (notification retention re-inserts read notifications as unread).
+- Fix-suite evidence: 44 files / 303 tests pass, but they were written by the fixers; they do not cover BUG-175.
+- Verdict: the fix cycle is NOT fully clean. 168/174 genuinely fixed; 6 need a follow-up fix; 3 regressions introduced. Review-only rule respected: no source was modified.
+
+## Round 6 - reopened + regression fixes (COMPLETE)
+Trigger: round-5 verification reopened 6 entries and found 3 regressions (BUG-037, 041, 084, 097, 125, 150, 175, 176, 177).
+
+Fixes:
+- BUG-037 `isResumeListRefreshEvent` (resume resource / `resume.*` task / `document.export`) replaces the blanket `resource.updated` match in the resumes list.
+- BUG-041 new `server/security/bounded-process.ts` (SIGTERM -> SIGKILL -> forced settle, bounded output); hiring-agent run + probe routes use it.
+- BUG-084 `loadDraft` captures edit/save epochs and drops stale responses (`isReloadPayloadStale`), refreshing only server-rendered preview HTML.
+- BUG-097 `OpenAiCompatibleProvider` only forwards an explicitly injected fetch, so the production path keeps the pinned-DNS transport.
+- BUG-125 cover-letter create + answer-bank save re-check inside `BEGIN IMMEDIATE`; concurrent rows are updated, user edits preserved.
+- BUG-150 `pjc://jobs/{id}` resolves the effective search profile before hydrating.
+- BUG-175 `scripts/mcp-server.mjs` imports `node:path` (verified with a real initialize + tools/list handshake: 22 tools).
+- BUG-176 single-pass balanced-JSON stack scan (linear instead of O(n^2)).
+- BUG-177 new `notification_receipts` table keeps read/dismiss state across retention pruning; receipts are cleared when the condition is retracted.
+
+Verification:
+- `npm run typecheck` (app + worker): PASS
+- `npm test`: 72 files / 494 tests PASS
+- `npm run lint`: PASS (0 errors, 0 warnings)
+- `npm run mcp`: MCP stdio handshake succeeds
+- New tests: `tests/unit/fix-reopened.test.ts` (16), `tests/unit/fix-reopened-races.test.ts` (5).

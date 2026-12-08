@@ -26,6 +26,7 @@ import { useToast } from "@/components/ui/toast";
 import { useSse } from "@/components/shell/sse-provider";
 import { formatShortDate } from "@/features/job-discovery/types";
 import { deleteResumeDraft, listResumes } from "./api";
+import { isResumeListRefreshEvent } from "./save-utils";
 import type { ResumeDraftState, ResumeDraftSummary } from "./types";
 
 function draftStateMeta(state: ResumeDraftState): {
@@ -99,11 +100,11 @@ export function ResumesListView() {
         void loadDrafts();
         return;
       }
-      if (
-        msg.kind === "event" &&
-        (msg.event.resourceType === "resume" ||
-          msg.event.eventType === "resource.updated")
-      ) {
+      if (msg.kind !== "event") return;
+      // `resource.updated` is emitted for every resource (sources, jobs,
+      // applications, backups), so match on the resume resource or a resume
+      // task explicitly instead of refetching the list on every event.
+      if (isResumeListRefreshEvent(msg.event)) {
         void loadDrafts();
       }
     });
