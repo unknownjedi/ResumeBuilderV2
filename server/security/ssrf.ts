@@ -1,5 +1,6 @@
 import dns from "node:dns/promises";
 import net from "node:net";
+import { Agent, fetch as undiciFetch } from "undici";
 
 export type SsrfErrorCode =
   | "INVALID_URL"
@@ -173,10 +174,32 @@ function isBlockedIpv6(ip: string): boolean {
   // ::1/128 loopback
   if (isAllZeroPrefix(15) && bytes[15] === 1) return true;
 
-  // ::ffff:0:0/96 IPv4-mapped IPv6
+  // ::ffff:0:a.b.c.d IPv4-translated form (bytes 8..9 = 0xffff, then the
+  // embedded IPv4 in the last 32 bits). The same check covers the
+  // ::ffff:0:0/96 prefix advertised by RFC 2765.
+  if (
+    isAllZeroPrefix(8) &&
+    bytes[8] === 0xff &&
+    bytes[9] === 0xff &&
+    bytes[10] === 0x00 &&
+    bytes[11] === 0x00
+  ) {
+    const embeddedV4 = `${bytes[12]}.${bytes[13]}.${bytes[14]}.${bytes[15]}`;
+    return isBlockedIpv4(embeddedV4);
+  }
+
+  // ::ffff:0:0/96 IPv4-mapped IPv6 (the same 96-bit prefix is used by the
+  // IPv4-translated form). The embedded IPv4 lives in the last 32 bits.
   if (isAllZeroPrefix(10) && bytes[10] === 0xff && bytes[11] === 0xff) {
     const embeddedV4 = `${bytes[12]}.${bytes[13]}.${bytes[14]}.${bytes[15]}`;
     return isBlockedIpv4(embeddedV4);
+  }
+
+  // 2002::/16 6to4 (deprecated by RFC 7526) embeds an IPv4 address in bytes
+  // 2..5. Block the whole range so a private/metadata IPv4 cannot be smuggled
+  // through a 6to4 representation.
+  if (bytes[0] === 0x20 && bytes[1] === 0x02) {
+    return true;
   }
 
   // ::/96 deprecated IPv4-compatible IPv6
@@ -263,6 +286,117 @@ async function defaultDnsLookup(hostname: string): Promise<LookupAddress[]> {
     address: entry.address,
     family: entry.family,
   }));
+}
+
+/**
+ * Builds a `net`-style DNS lookup that only ever returns the already-validated
+ * addresses. It is wired into the connection pool so that fetch cannot
+ * re-resolve the hostname to a different (attacker-controlled) IP after
+ * validation — the DNS-rebinding TOCTOU window is removed.
+ */
+export function createPinnedLookup(
+  addresses: LookupAddress[]
+): (
+  hostname: string,
+  options: unknown,
+  callback: (
+    error: NodeJS.ErrnoException | null,
+    address?: string | Array<{ address: string; family: number }>,
+    family?: number
+  ) => void
+) => void {
+  const entries = addresses.map((entry) => ({
+    address: entry.address,
+    family: entry.family,
+  }));
+
+  return (_hostname, options, callback) => {
+    if (entries.length === 0) {
+      callback(new Error("No validated address is available for the pinned connection."));
+      return;
+    }
+
+    const wantsAll =
+      typeof options === "object" &&
+      options !== null &&
+      (options as { all?: boolean }).all === true;
+
+    if (wantsAll) {
+      callback(null, entries);
+      return;
+    }
+
+    callback(null, entries[0].address, entries[0].family);
+  };
+}
+
+/**
+ * Headers that must never be forwarded to a different origin on redirect.
+ * Compared case-insensitively.
+ */
+const SENSITIVE_REDIRECT_HEADERS = new Set([
+  "authorization",
+  "cookie",
+  "cookie2",
+  "proxy-authorization",
+  "x-api-key",
+  "api-key",
+  "x-auth-token",
+  "x-csrf-token",
+]);
+
+export function stripSensitiveRedirectHeaders(
+  headers: Record<string, string>
+): Record<string, string> {
+  const stripped: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    if (SENSITIVE_REDIRECT_HEADERS.has(key.trim().toLowerCase())) continue;
+    stripped[key] = value;
+  }
+  return stripped;
+}
+
+interface PinnedFetchInit {
+  method: string;
+  headers?: Record<string, string>;
+  body?: BodyInit;
+  signal: AbortSignal;
+}
+
+/**
+ * Runs a single fetch hop through an undici Agent whose DNS lookup is pinned to
+ * the addresses validated for this hop. The returned `release` callback must be
+ * awaited after the response body is consumed (or cancelled).
+ */
+async function fetchWithPinnedAddresses(
+  url: URL,
+  addresses: LookupAddress[],
+  init: PinnedFetchInit
+): Promise<{ response: Response; release: () => Promise<void> }> {
+  const agent = new Agent({
+    connect: {
+      lookup: createPinnedLookup(addresses) as never,
+    },
+  });
+
+  try {
+    const response = await undiciFetch(url.toString(), {
+      method: init.method,
+      headers: init.headers,
+      body: init.body,
+      redirect: "manual",
+      signal: init.signal,
+      dispatcher: agent,
+    } as never);
+
+    return {
+      response: response as unknown as Response,
+      release: () => agent.close().catch(() => undefined),
+    };
+  } catch (err) {
+    await agent.close().catch(() => undefined);
+    throw err;
+  }
 }
 
 /**
@@ -415,19 +549,23 @@ export async function safeFetchPublicUrl(
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
   const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
-  const fetchImpl = options.fetchImpl ?? fetch;
 
   let currentUrl = urlString;
   let currentMethod = (options.method ?? "GET").toUpperCase();
   let currentBody = options.body;
+  let currentHeaders = options.headers;
 
   const { signal, cleanup, didTimeout } = combineSignals(timeoutMs, options.signal);
 
   try {
     for (let hop = 0; hop <= maxRedirects; hop++) {
-      const { url } = await validatePublicHttpUrl(currentUrl, { lookup: options.lookup });
+      const validated = await validatePublicHttpUrl(currentUrl, {
+        lookup: options.lookup,
+      });
+      const url = validated.url;
 
       let response: Response;
+      let release: () => Promise<void> = async () => undefined;
       try {
         const requestBody: BodyInit | undefined =
           currentMethod === "GET" || currentMethod === "HEAD" || currentBody === undefined
@@ -436,14 +574,26 @@ export async function safeFetchPublicUrl(
               ? currentBody
               : new Uint8Array(currentBody);
 
-        response = await fetchImpl(url.toString(), {
-          method: currentMethod,
-          headers: options.headers,
-          body: requestBody,
-          redirect: "manual",
-          signal,
-        });
+        if (options.fetchImpl) {
+          response = await options.fetchImpl(url.toString(), {
+            method: currentMethod,
+            headers: currentHeaders,
+            body: requestBody,
+            redirect: "manual",
+            signal,
+          });
+        } else {
+          const pinned = await fetchWithPinnedAddresses(url, validated.addresses, {
+            method: currentMethod,
+            headers: currentHeaders,
+            body: requestBody,
+            signal,
+          });
+          response = pinned.response;
+          release = pinned.release;
+        }
       } catch (err) {
+        await release();
         if (err instanceof SsrfError) throw err;
         if (didTimeout()) {
           throw new SsrfError("REQUEST_TIMEOUT", `Request timed out after ${timeoutMs}ms.`, { cause: err });
@@ -451,32 +601,57 @@ export async function safeFetchPublicUrl(
         throw new SsrfError("FETCH_FAILED", "Network request failed.", { cause: err });
       }
 
-      if (isRedirectStatus(response.status)) {
-        await response.body?.cancel().catch(() => undefined);
-        const location = response.headers.get("location");
-        if (!location) {
-          throw new SsrfError("FETCH_FAILED", `Redirect status ${response.status} missing Location header.`);
-        }
-        if (hop === maxRedirects) {
-          throw new SsrfError("TOO_MANY_REDIRECTS", `Exceeded maximum of ${maxRedirects} redirects.`);
-        }
-        currentUrl = new URL(location, url).toString();
-        if (response.status === 301 || response.status === 302 || response.status === 303) {
-          currentMethod = "GET";
-          currentBody = undefined;
-        }
-        continue;
-      }
+      try {
+        if (isRedirectStatus(response.status)) {
+          await response.body?.cancel().catch(() => undefined);
+          const location = response.headers.get("location");
+          if (!location) {
+            throw new SsrfError("FETCH_FAILED", `Redirect status ${response.status} missing Location header.`);
+          }
+          if (hop === maxRedirects) {
+            throw new SsrfError("TOO_MANY_REDIRECTS", `Exceeded maximum of ${maxRedirects} redirects.`);
+          }
 
-      const body = await readBoundedBody(response, maxBytes);
-      return {
-        status: response.status,
-        statusText: response.statusText,
-        headers: response.headers,
-        url: url.toString(),
-        body,
-        text: () => body.toString("utf8"),
-      };
+          const nextUrl = new URL(location, url);
+          if (response.status === 301 || response.status === 302 || response.status === 303) {
+            currentMethod = "GET";
+            currentBody = undefined;
+          }
+
+          if (nextUrl.origin !== url.origin) {
+            // Never leak credentials to an unrelated origin, and never replay a
+            // request body to a different origin for 307/308 redirects.
+            if (currentHeaders) {
+              currentHeaders = stripSensitiveRedirectHeaders(currentHeaders);
+            }
+            if (
+              currentMethod !== "GET" &&
+              currentMethod !== "HEAD" &&
+              currentMethod !== "OPTIONS"
+            ) {
+              throw new SsrfError(
+                "BLOCKED_HOST",
+                "Refused a cross-origin redirect for a non-idempotent request."
+              );
+            }
+          }
+
+          currentUrl = nextUrl.toString();
+          continue;
+        }
+
+        const body = await readBoundedBody(response, maxBytes);
+        return {
+          status: response.status,
+          statusText: response.statusText,
+          headers: response.headers,
+          url: url.toString(),
+          body,
+          text: () => body.toString("utf8"),
+        };
+      } finally {
+        await release();
+      }
     }
 
     throw new SsrfError("TOO_MANY_REDIRECTS", `Exceeded maximum of ${maxRedirects} redirects.`);

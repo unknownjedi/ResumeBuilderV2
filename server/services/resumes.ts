@@ -51,6 +51,7 @@ import {
   type UserEditedState,
 } from "../db/schema/applications";
 import {
+  VERIFICATION_STATUSES,
   bulletVariants,
   careerPersonaItems,
   careerPersonas,
@@ -118,6 +119,7 @@ export const ResumeClaimUpdateSchema = z
   .object({
     text: z.string().trim().min(1).max(2000).optional(),
     userEditedState: ClaimUserEditedStateSchema.optional(),
+    verificationStatus: z.enum(VERIFICATION_STATUSES).optional(),
     evidenceRefs: z.array(ClaimEvidenceRefSchema).max(50).optional(),
   })
   .strict();
@@ -757,6 +759,85 @@ function normalizeIncomingStructuredDocument(
   });
 }
 
+function assertUniqueDocumentClaimIds(doc: StructuredResumeDocument): void {
+  const seen = new Map<string, string>();
+  const register = (claimId: string, location: string): void => {
+    const existing = seen.get(claimId);
+    if (existing) {
+      throw new ResumeServiceError(
+        "DUPLICATE_CLAIM_ID",
+        400,
+        `Claim id "${claimId}" is used by both ${existing} and ${location}; claim ids must be unique across the resume.`
+      );
+    }
+    seen.set(claimId, location);
+  };
+
+  for (const section of doc.sections) {
+    if (section.summaryText && section.summaryText.trim()) {
+      const summaryClaimId = section.summaryClaimId?.trim();
+      if (summaryClaimId) {
+        register(summaryClaimId, `the summary in section "${section.id}"`);
+      }
+    }
+    for (const entry of section.entries) {
+      for (const bullet of entry.bullets) {
+        register(bullet.id, `bullet "${bullet.id}" in entry "${entry.id}"`);
+      }
+    }
+  }
+}
+
+function validateClaimEntryAttribution(params: {
+  stableClaimId: string;
+  sectionType: string;
+  stableEntryId: string;
+  evidenceRefs: ClaimEvidenceRef[];
+  catalog: VerifiedFactCatalog;
+}): string[] {
+  const { stableClaimId, sectionType, stableEntryId, evidenceRefs, catalog } =
+    params;
+  const violations: string[] = [];
+  if (sectionType !== "experience" && sectionType !== "projects") {
+    return violations;
+  }
+
+  const expectedPrefix =
+    sectionType === "experience" ? "entry-exp-" : "entry-proj-";
+  if (!stableEntryId.startsWith(expectedPrefix)) {
+    return violations;
+  }
+
+  const expectedFactId = stableEntryId.slice(expectedPrefix.length);
+  const expectedFactType =
+    sectionType === "experience" ? "experience" : "project";
+
+  for (const ref of evidenceRefs) {
+    if (ref.factType === expectedFactType && ref.factId !== expectedFactId) {
+      violations.push(
+        `Claim "${stableClaimId}" in entry "${stableEntryId}" cites ${ref.factType} "${ref.factId}" but must cite "${expectedFactId}" for this entry.`
+      );
+      continue;
+    }
+
+    if (ref.factType === "achievement") {
+      const fact = catalog.byKey[makeFactCatalogKey("achievement", ref.factId)];
+      if (!fact) continue;
+      const parentForEntry =
+        sectionType === "experience"
+          ? fact.parentExperienceId
+          : fact.parentProjectId;
+      if (parentForEntry && parentForEntry !== expectedFactId) {
+        violations.push(
+          `Claim "${stableClaimId}" in entry "${stableEntryId}" cites achievement "${ref.factId}" belonging to a different entry.`
+        );
+      }
+    }
+  }
+
+  return violations;
+}
+
 function validateAndNormalizeDocumentClaims(params: {
   doc: StructuredResumeDocument;
   existingClaimsByStableId: Map<string, typeof resumeClaims.$inferSelect>;
@@ -875,6 +956,8 @@ function validateAndNormalizeDocumentClaims(params: {
     sections: normalizedSections,
   };
 
+  assertUniqueDocumentClaimIds(normalizedDoc);
+
   // Validate all cited evidenceRefs exist and are verified in catalog,
   // and validate strict factuality for any "generated" claims.
   const factuality = validateStructuredResumeFactuality(normalizedDoc, catalog);
@@ -918,6 +1001,13 @@ function syncDraftClaimsTx(
   const seenStableIds = new Set<string>();
 
   for (const claim of claims) {
+    if (seenStableIds.has(claim.stableClaimId)) {
+      throw new ResumeServiceError(
+        "DUPLICATE_CLAIM_ID",
+        400,
+        `Claim id "${claim.stableClaimId}" appears more than once; claim ids must be unique across the resume.`
+      );
+    }
     seenStableIds.add(claim.stableClaimId);
     const existing = existingByStableId.get(claim.stableClaimId);
     let claimRowId: string;
@@ -1917,11 +2007,29 @@ export async function createOrTailorResumeDraft(
   const structuredContentJson = JSON.stringify(finalDocument);
   const templateSettingsJson = JSON.stringify(finalTemplateSettings);
 
-  const draftId = existing?.id ?? crypto.randomUUID();
+  let draftId = existing?.id ?? crypto.randomUUID();
 
   db.transaction(
     (tx) => {
-      if (existing) {
+      // Re-check inside the write transaction: two concurrent tailoring calls
+      // can both observe "no draft" before either commits. Whichever commits
+      // second updates the already-created row instead of inserting a duplicate.
+      const currentDraft =
+        tx
+          .select({ id: resumeDrafts.id })
+          .from(resumeDrafts)
+          .where(
+            and(
+              eq(resumeDrafts.jobId, canonicalJob.id),
+              eq(resumeDrafts.searchProfileId, searchProfile.id),
+              ne(resumeDrafts.state, "archived")
+            )
+          )
+          .orderBy(desc(resumeDrafts.updatedAt))
+          .get() ?? null;
+
+      if (currentDraft) {
+        draftId = currentDraft.id;
         tx.update(resumeDrafts)
           .set({
             personaId: effectivePersonaId,
@@ -1937,9 +2045,13 @@ export async function createOrTailorResumeDraft(
             state: "draft",
             updatedAt: nowIso,
           })
-          .where(eq(resumeDrafts.id, existing.id))
+          .where(eq(resumeDrafts.id, currentDraft.id))
           .run();
       } else {
+        // A draft may have been archived between the pre-check and this
+        // transaction; always insert with a fresh id rather than reusing an
+        // id that might now belong to an archived row.
+        draftId = crypto.randomUUID();
         tx.insert(resumeDrafts)
           .values({
             id: draftId,
@@ -2243,6 +2355,7 @@ export interface UpdateResumeClaimInput {
   claimId: string;
   text?: string;
   userEditedState?: ClaimUserEditedState;
+  verificationStatus?: VerificationStatus;
   evidenceRefs?: ClaimEvidenceRef[];
 }
 
@@ -2259,6 +2372,7 @@ export function updateResumeClaim(
   const parsed = ResumeClaimUpdateSchema.parse({
     text: input.text,
     userEditedState: input.userEditedState,
+    verificationStatus: input.verificationStatus,
     evidenceRefs: input.evidenceRefs,
   });
 
@@ -2321,6 +2435,21 @@ export function updateResumeClaim(
     }
   }
 
+  const attributionViolations = validateClaimEntryAttribution({
+    stableClaimId: targetClaim.stableClaimId,
+    sectionType: targetClaim.sectionType,
+    stableEntryId: targetClaim.stableEntryId,
+    evidenceRefs: nextEvidenceRefs,
+    catalog,
+  });
+  if (attributionViolations.length > 0) {
+    throw new ResumeServiceError(
+      "EVIDENCE_ATTRIBUTION_MISMATCH",
+      400,
+      attributionViolations[0]
+    );
+  }
+
   const nextText = parsed.text !== undefined ? parsed.text.trim() : targetClaim.text;
   if (!nextText) {
     throw new ResumeServiceError(
@@ -2336,6 +2465,9 @@ export function updateResumeClaim(
     nextUserEditedState = parsed.userEditedState;
   } else if (textChanged) {
     nextUserEditedState = "user_edited";
+  } else if (parsed.verificationStatus !== undefined) {
+    nextUserEditedState =
+      parsed.verificationStatus === "verified" ? "user_verified" : "user_edited";
   }
 
   if (nextUserEditedState === "user_verified" && nextEvidenceRefs.length === 0) {
@@ -2362,11 +2494,12 @@ export function updateResumeClaim(
   }
 
   const nextVerificationStatus: VerificationStatus =
-    nextUserEditedState === "user_verified"
+    parsed.verificationStatus ??
+    (nextUserEditedState === "user_verified"
       ? "verified"
       : nextUserEditedState === "user_edited"
         ? "needs_review"
-        : targetClaim.verificationStatus;
+        : targetClaim.verificationStatus);
 
   const doc = StructuredResumeDocumentSchema.parse(
     safeJsonParse(draft.structuredContentJson, {
@@ -2773,16 +2906,22 @@ export async function exportResumeDocument(
   }
 
   const catalog = buildVerifiedFactCatalog(getFullCareerProfile(db));
-  const factuality = validateStructuredResumeFactuality(
-    version.structuredContent,
-    catalog
-  );
-  if (!factuality.valid) {
-    throw new ResumeServiceError(
-      "FACTUALITY_VALIDATION_FAILED",
-      400,
-      factuality.violations[0] ?? "Cannot export resume with unverified fact references."
+  // An already-frozen version was factuality-checked when it was created; facts
+  // may have been deleted/merged since then, and re-validating an immutable
+  // artifact against the current catalog would make old versions unexportable.
+  // Only a version created during this call is validated.
+  if (!input.versionId) {
+    const factuality = validateStructuredResumeFactuality(
+      version.structuredContent,
+      catalog
     );
+    if (!factuality.valid) {
+      throw new ResumeServiceError(
+        "FACTUALITY_VALIDATION_FAILED",
+        400,
+        factuality.violations[0] ?? "Cannot export resume with unverified fact references."
+      );
+    }
   }
 
   const effectiveSettings: ResumeTemplateSettings = input.paperSize

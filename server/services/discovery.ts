@@ -1229,85 +1229,147 @@ export function enqueueDiscoveryScan(
   const regionFilter = input.regionFilter ?? settings.discovery.defaultRegion;
   const idempotencyKey = "discovery.scan:active";
 
-  const activeTask = sqlite
-    .prepare(
-      `SELECT id, resource_id
-       FROM background_tasks
-       WHERE task_type = 'discovery.scan'
-         AND idempotency_key = ?
-         AND status IN ('queued', 'running')
-       LIMIT 1`
-    )
-    .get(idempotencyKey) as { id: string; resource_id: string | null } | undefined;
+  // The scan row, the queued task, and the scan.task_id back-reference must be
+  // committed together. Previously an enqueue failure left a queued scan with
+  // no task, and a stale active task without a scan row could spawn a second
+  // orphaned scan that the running task never used.
+  const tx = sqlite.transaction(() => {
+    const activeTask = sqlite
+      .prepare(
+        `SELECT id, resource_id, payload_json, status
+         FROM background_tasks
+         WHERE task_type = 'discovery.scan'
+           AND idempotency_key = ?
+           AND status IN ('queued', 'running')
+         LIMIT 1`
+      )
+      .get(idempotencyKey) as
+      | {
+          id: string;
+          resource_id: string | null;
+          payload_json: string;
+          status: "queued" | "running";
+        }
+      | undefined;
 
-  if (activeTask && activeTask.resource_id) {
-    const existingScan = getDiscoveryScan(activeTask.resource_id, db);
-    const result = enqueueTask(sqlite, {
-      taskType: "discovery.scan",
-      payload: {
-        scanId: activeTask.resource_id,
-      },
-      idempotencyKey,
-      resourceType: "discovery",
-      resourceId: activeTask.resource_id,
-      now,
-    });
-    if (existingScan) {
+    if (activeTask && activeTask.resource_id) {
+      const existingScan = getDiscoveryScan(activeTask.resource_id, db);
+      if (existingScan) {
+        const result = enqueueTask(sqlite, {
+          taskType: "discovery.scan",
+          payload: {
+            scanId: activeTask.resource_id,
+          },
+          idempotencyKey,
+          resourceType: "discovery",
+          resourceId: activeTask.resource_id,
+          now,
+        });
+        return {
+          scan: existingScan,
+          task: result.task,
+          taskId: result.task.id,
+          deduplicated: true,
+        };
+      }
+
+      // Orphaned active task: its scan row is missing. Recreate the row from the
+      // task payload so the task has a durable record and no second scan is
+      // queued behind it.
+      const payload = parseJsonObject(activeTask.payload_json);
+      db.insert(discoveryScans)
+        .values({
+          id: activeTask.resource_id,
+          taskId: activeTask.id,
+          searchProfileId:
+            typeof payload.searchProfileId === "string"
+              ? payload.searchProfileId
+              : context.profile?.id ?? null,
+          personaId:
+            typeof payload.personaId === "string"
+              ? payload.personaId
+              : context.persona?.id ?? null,
+          status: activeTask.status,
+          regionFilter:
+            typeof payload.regionFilter === "string"
+              ? payload.regionFilter
+              : regionFilter,
+          queriesRunJson: "[]",
+          jobsDiscoveredCount: 0,
+          sourcesDiscoveredCount: 0,
+          sourcesPromotedCount: 0,
+          summaryJson: "{}",
+          createdAt: nowIso,
+        })
+        .run();
+      const repairedScan = getDiscoveryScan(activeTask.resource_id, db)!;
+      const result = enqueueTask(sqlite, {
+        taskType: "discovery.scan",
+        payload: {
+          scanId: activeTask.resource_id,
+        },
+        idempotencyKey,
+        resourceType: "discovery",
+        resourceId: activeTask.resource_id,
+        now,
+      });
       return {
-        scan: existingScan,
+        scan: repairedScan,
         task: result.task,
         taskId: result.task.id,
         deduplicated: true,
       };
     }
-  }
 
-  const scanId = crypto.randomUUID();
-  db.insert(discoveryScans)
-    .values({
-      id: scanId,
-      taskId: null,
-      searchProfileId: context.profile?.id ?? null,
-      personaId: context.persona?.id ?? null,
-      status: "queued",
-      regionFilter,
-      queriesRunJson: "[]",
-      jobsDiscoveredCount: 0,
-      sourcesDiscoveredCount: 0,
-      sourcesPromotedCount: 0,
-      summaryJson: "{}",
-      createdAt: nowIso,
-    })
-    .run();
+    const scanId = crypto.randomUUID();
+    db.insert(discoveryScans)
+      .values({
+        id: scanId,
+        taskId: null,
+        searchProfileId: context.profile?.id ?? null,
+        personaId: context.persona?.id ?? null,
+        status: "queued",
+        regionFilter,
+        queriesRunJson: "[]",
+        jobsDiscoveredCount: 0,
+        sourcesDiscoveredCount: 0,
+        sourcesPromotedCount: 0,
+        summaryJson: "{}",
+        createdAt: nowIso,
+      })
+      .run();
 
-  const enqueued = enqueueTask(sqlite, {
-    taskType: "discovery.scan",
-    payload: {
-      scanId,
-      searchProfileId: context.profile?.id ?? undefined,
-      personaId: context.persona?.id ?? undefined,
-      regionFilter,
-      workplaceTypes: input.workplaceTypes,
-      queries: input.queries,
-    },
-    idempotencyKey,
-    resourceType: "discovery",
-    resourceId: scanId,
-    now,
+    const enqueued = enqueueTask(sqlite, {
+      taskType: "discovery.scan",
+      payload: {
+        scanId,
+        searchProfileId: context.profile?.id ?? undefined,
+        personaId: context.persona?.id ?? undefined,
+        regionFilter,
+        workplaceTypes: input.workplaceTypes,
+        queries: input.queries,
+      },
+      idempotencyKey,
+      resourceType: "discovery",
+      resourceId: scanId,
+      now,
+    });
+
+    db.update(discoveryScans)
+      .set({ taskId: enqueued.task.id })
+      .where(eq(discoveryScans.id, scanId))
+      .run();
+
+    const scan = getDiscoveryScan(scanId, db)!;
+    return {
+      scan,
+      task: enqueued.task,
+      taskId: enqueued.task.id,
+      deduplicated: enqueued.deduplicated,
+    };
   });
 
-  db.update(discoveryScans)
-    .set({ taskId: enqueued.task.id })
-    .where(eq(discoveryScans.id, scanId))
-    .run();
-
-  const scan = getDiscoveryScan(scanId, db)!;
-  return {
-    scan,
-    task: enqueued.task,
-    taskId: enqueued.task.id,
-    deduplicated: enqueued.deduplicated,
-  };
+  return tx.immediate();
 }
 
 /**

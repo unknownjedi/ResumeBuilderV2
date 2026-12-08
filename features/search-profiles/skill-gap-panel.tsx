@@ -41,6 +41,7 @@ export function SkillGapPanel({ profileId }: SkillGapPanelProps) {
     try {
       setReport(await getSkillGap(profileId));
     } catch (err) {
+      setReport(null);
       setError(
         err instanceof Error ? err.message : "Could not load the skill gap report."
       );
@@ -60,6 +61,7 @@ export function SkillGapPanel({ profileId }: SkillGapPanelProps) {
       })
       .catch((err) => {
         if (active) {
+          setReport(null);
           setError(
             err instanceof Error
               ? err.message

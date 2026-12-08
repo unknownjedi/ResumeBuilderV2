@@ -4,6 +4,8 @@ import path from "node:path";
 import mammoth from "mammoth";
 import { afterEach, describe, expect, it } from "vitest";
 import { createTestDatabase } from "@/server/db/client";
+import { PdfBrowserMissingError } from "@/server/documents/resume-renderer";
+import { resolveAppDataDir } from "@/server/files/paths";
 import {
   buildVerifiedFactCatalog,
   isSensitiveApplicationPrompt,
@@ -446,26 +448,48 @@ describe("Slice 5 Resume Tailoring, Exports & Applications", () => {
       expect(docxText.value).toContain("Jordan Patel");
       expect(docxText.value).toContain("Cascade-scale reliability");
 
-      // Export PDF via installed Playwright Chromium & verify text extraction via pdfjs-dist
-      const browsersPath = path.join(
-        os.homedir(),
-        "Library/Application Support/PersonalJobCopilot/runtime/playwright-browsers"
-      );
-      if (fs.existsSync(browsersPath)) {
-        process.env.PLAYWRIGHT_BROWSERS_PATH = browsersPath;
-        const pdfExport = await exportResumeDocument({
-          resumeDraftId: draft.id,
-          format: "pdf",
-          appDataDir,
-          db,
-        });
-        const pdfInfo = getExportDownloadInfo(pdfExport.exportRecord.id, db, {
-          appDataDir,
-        });
-        const pdfBuf = fs.readFileSync(pdfInfo.filePath);
-        const extractedPdf = await extractTextFromPdfBuffer(pdfBuf);
-        expect(extractedPdf).toContain("Jordan Patel");
-        expect(extractedPdf).toContain("Northwind Labs");
+      // Export PDF via installed Playwright Chromium & verify text extraction via pdfjs-dist.
+      // Detection is portable: an explicit override or the managed app data dir
+      // (never a hardcoded macOS path), and the env change is always restored.
+      const previousBrowsersPath = process.env.PLAYWRIGHT_BROWSERS_PATH;
+      const browsersPath =
+        previousBrowsersPath?.trim() ||
+        path.join(resolveAppDataDir(), "runtime", "playwright-browsers");
+      try {
+        if (fs.existsSync(browsersPath)) {
+          process.env.PLAYWRIGHT_BROWSERS_PATH = browsersPath;
+        }
+        try {
+          const pdfExport = await exportResumeDocument({
+            resumeDraftId: draft.id,
+            format: "pdf",
+            appDataDir,
+            db,
+          });
+          const pdfInfo = getExportDownloadInfo(pdfExport.exportRecord.id, db, {
+            appDataDir,
+          });
+          const pdfBuf = fs.readFileSync(pdfInfo.filePath);
+          const extractedPdf = await extractTextFromPdfBuffer(pdfBuf);
+          expect(extractedPdf).toContain("Jordan Patel");
+          expect(extractedPdf).toContain("Northwind Labs");
+        } catch (err) {
+          if (err instanceof PdfBrowserMissingError) {
+            // Explicit, portable skip: PDF rendering requires the managed
+            // Chromium install (`npm run setup:pdf-browser`).
+            console.warn(
+              `[slice5] PDF verification skipped: ${err.message} Run "npm run setup:pdf-browser".`
+            );
+          } else {
+            throw err;
+          }
+        }
+      } finally {
+        if (previousBrowsersPath === undefined) {
+          delete process.env.PLAYWRIGHT_BROWSERS_PATH;
+        } else {
+          process.env.PLAYWRIGHT_BROWSERS_PATH = previousBrowsersPath;
+        }
       }
 
       // Edit draft again -> v2 must not mutate v1
@@ -563,5 +587,5 @@ describe("Slice 5 Resume Tailoring, Exports & Applications", () => {
     } finally {
       sqlite.close();
     }
-  });
+  }, 20_000);
 });

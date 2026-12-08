@@ -5,15 +5,12 @@ import Link from "next/link";
 import { Bell, BellRing, Check, CheckCheck, Inbox, X } from "lucide-react";
 import { cn } from "@/components/ui/cn";
 import { formatDateTime } from "@/features/job-discovery/types";
+import {
+  notificationHref,
+  type NotificationKind,
+} from "./notification-links";
 
-export type NotificationKind =
-  | "new_job_match"
-  | "due_followup"
-  | "stale_application"
-  | "interview_scheduled"
-  | "offer_deadline"
-  | "source_failure"
-  | "digest";
+export type { NotificationKind };
 
 interface NotificationItem {
   id: string;
@@ -87,15 +84,18 @@ function normalizeItem(raw: unknown): NotificationItem | null {
   };
 }
 
-async function requestNotifications(refresh: boolean): Promise<NotificationPayload> {
-  const response = await fetch(
-    `/api/notifications${refresh ? "?refresh=1" : ""}`,
-    {
-      method: "GET",
-      headers: { Accept: "application/json" },
-      cache: "no-store",
-    }
-  );
+async function requestNotifications(
+  refresh: boolean,
+  signal?: AbortSignal
+): Promise<NotificationPayload> {
+  // Refreshing evaluates due notifications (a write), so it is a POST that
+  // passes the mutation origin guard instead of a state-changing GET.
+  const response = await fetch("/api/notifications", {
+    method: refresh ? "POST" : "GET",
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+    signal,
+  });
   if (!response.ok) {
     throw new Error(`Failed to load notifications (HTTP ${response.status}).`);
   }
@@ -116,27 +116,6 @@ async function requestNotifications(refresh: boolean): Promise<NotificationPaylo
     unreadTotal:
       typeof root.unreadTotal === "number" ? root.unreadTotal : 0,
   };
-}
-
-function notificationHref(item: NotificationItem): string {
-  switch (item.kind) {
-    case "new_job_match":
-      return item.resourceId
-        ? `/jobs/${encodeURIComponent(item.resourceId)}`
-        : "/discover";
-    case "source_failure":
-      return "/settings?tab=sources";
-    case "digest":
-      return "/";
-    case "due_followup":
-    case "stale_application":
-    case "interview_scheduled":
-    case "offer_deadline":
-    default:
-      return item.resourceId
-        ? `/applications/${encodeURIComponent(item.resourceId)}`
-        : "/applications";
-  }
 }
 
 function severityClass(severity: NotificationItem["severity"]): string {
@@ -171,6 +150,9 @@ export function NotificationBell() {
   const containerRef = React.useRef<HTMLDivElement | null>(null);
   const previousUnreadRef = React.useRef(0);
   const initialLoadRef = React.useRef(true);
+  const loadRequestIdRef = React.useRef(0);
+  const loadAbortRef = React.useRef<AbortController | null>(null);
+  const mutationVersionRef = React.useRef(0);
 
   const applyPayload = React.useCallback((payload: NotificationPayload) => {
     setItems(payload.items);
@@ -181,8 +163,23 @@ export function NotificationBell() {
 
   const load = React.useCallback(
     async (refresh: boolean) => {
+      loadAbortRef.current?.abort();
+      const controller = new AbortController();
+      loadAbortRef.current = controller;
+      const requestId = ++loadRequestIdRef.current;
+      const mutationVersion = mutationVersionRef.current;
       try {
-        const payload = await requestNotifications(refresh);
+        const payload = await requestNotifications(refresh, controller.signal);
+        // Discard responses superseded by a newer load or by a mutation that
+        // started after this request; they would resurrect stale read/dismissed
+        // state.
+        if (
+          controller.signal.aborted ||
+          requestId !== loadRequestIdRef.current ||
+          mutationVersion !== mutationVersionRef.current
+        ) {
+          return;
+        }
         applyPayload(payload);
         if (
           desktopEnabled &&
@@ -204,10 +201,17 @@ export function NotificationBell() {
         previousUnreadRef.current = payload.unreadTotal;
         initialLoadRef.current = false;
       } catch (err) {
+        if (controller.signal.aborted || requestId !== loadRequestIdRef.current) {
+          return;
+        }
         setError(
           err instanceof Error ? err.message : "Could not load notifications."
         );
         initialLoadRef.current = false;
+      } finally {
+        if (loadAbortRef.current === controller) {
+          loadAbortRef.current = null;
+        }
       }
     },
     [applyPayload, desktopEnabled]
@@ -283,6 +287,7 @@ export function NotificationBell() {
   };
 
   const handleMarkAllRead = async () => {
+    mutationVersionRef.current += 1;
     setMarkingAll(true);
     try {
       const response = await fetch("/api/notifications", {
@@ -301,6 +306,7 @@ export function NotificationBell() {
   };
 
   const handleMarkRead = async (id: string) => {
+    mutationVersionRef.current += 1;
     setBusyId(id);
     try {
       const response = await fetch(
@@ -322,6 +328,7 @@ export function NotificationBell() {
   };
 
   const handleDismiss = async (id: string) => {
+    mutationVersionRef.current += 1;
     setBusyId(id);
     try {
       const response = await fetch(

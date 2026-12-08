@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 export function resolveAppDataDir(env = process.env) {
   const override = env.APP_DATA_DIR?.trim();
@@ -43,6 +44,8 @@ function main() {
   console.log(`Installing Playwright Chromium into: ${browsersPath}`);
   const result = spawnSync(cliBin, ["install", "chromium"], {
     stdio: "inherit",
+    // Windows cannot spawn `.cmd` shims directly (EINVAL without a shell).
+    shell: process.platform === "win32",
     env: {
       ...process.env,
       APP_DATA_DIR: appDataDir,
@@ -57,4 +60,7 @@ function main() {
   process.exit(result.status ?? 1);
 }
 
-main();
+const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : "";
+if (invokedPath && fileURLToPath(import.meta.url) === invokedPath) {
+  main();
+}

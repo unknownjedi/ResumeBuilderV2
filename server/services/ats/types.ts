@@ -28,6 +28,8 @@ export interface AtsStage2LexicalBm25Result {
   score: number;
   requiredScore: number;
   preferredScore: number;
+  requiredCount?: number;
+  preferredCount?: number;
   bm25RawScore: number;
   matchedKeywords: string[];
   missingRequired: string[];

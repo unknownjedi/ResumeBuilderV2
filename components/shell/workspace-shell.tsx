@@ -22,7 +22,11 @@ import {
 import { cn } from "@/components/ui/cn";
 import { CommandPalette } from "./command-palette";
 import { NotificationBell } from "./notification-bell";
-import { PRIMARY_NAV_ITEMS, resolveNavItem } from "./nav-items";
+import {
+  PRIMARY_NAV_ITEMS,
+  isNavItemActive,
+  resolveNavItem,
+} from "./nav-items";
 import { useSse } from "./sse-provider";
 import { WorkspaceProvider, useWorkspace } from "./workspace-context";
 
@@ -108,10 +112,7 @@ function NavList({
     <nav aria-label="Primary navigation" className="flex flex-col gap-0.5 px-2 py-2">
       {PRIMARY_NAV_ITEMS.map((item) => {
         const Icon = item.icon;
-        const isActive =
-          item.href === "/"
-            ? pathname === "/"
-            : pathname === item.href || pathname.startsWith(`${item.href}/`);
+        const isActive = isNavItemActive(item, pathname);
 
         return (
           <Link

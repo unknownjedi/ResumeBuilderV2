@@ -1,11 +1,26 @@
 import { NextResponse } from "next/server";
 import { checkLocalMutation } from "../_helpers";
+import {
+  bodyTooLargeResponse,
+  isRequestBodyTooLarge,
+  readBodyFormData,
+} from "@/app/api/_request-body";
 import { importSourcesFromCsv } from "@/server/services/source-csv-import";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const MAX_MULTIPART_BYTES = MAX_UPLOAD_BYTES + 1024 * 1024;
+
+function isCsvValidationError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (err.message.startsWith("CSV is ") ||
+      err.message.startsWith("CSV must ") ||
+      err.message.startsWith("CSV parse error"))
+  );
+}
 
 export async function POST(req: Request): Promise<NextResponse> {
   const blocked = checkLocalMutation(req);
@@ -13,8 +28,11 @@ export async function POST(req: Request): Promise<NextResponse> {
 
   let form: FormData;
   try {
-    form = await req.formData();
-  } catch {
+    form = await readBodyFormData(req, MAX_MULTIPART_BYTES);
+  } catch (err) {
+    if (isRequestBodyTooLarge(err)) {
+      return bodyTooLargeResponse(MAX_MULTIPART_BYTES);
+    }
     return NextResponse.json(
       {
         ok: false,
@@ -71,16 +89,27 @@ export async function POST(req: Request): Promise<NextResponse> {
     const summary = importSourcesFromCsv(csvText, { enabled });
     return NextResponse.json({ ok: true, summary });
   } catch (err) {
+    if (isCsvValidationError(err)) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: {
+            code: "CSV_IMPORT_FAILED",
+            message: (err as Error).message,
+          },
+        },
+        { status: 400 }
+      );
+    }
     return NextResponse.json(
       {
         ok: false,
         error: {
-          code: "CSV_IMPORT_FAILED",
-          message:
-            err instanceof Error ? err.message : "Failed to import CSV sources.",
+          code: "CSV_IMPORT_ERROR",
+          message: "Failed to import CSV sources.",
         },
       },
-      { status: 400 }
+      { status: 500 }
     );
   }
 }

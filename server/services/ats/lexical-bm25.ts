@@ -303,6 +303,8 @@ export function scoreLexicalBm25(
       score: 0,
       requiredScore: 0,
       preferredScore: 0,
+      requiredCount: 0,
+      preferredCount: 0,
       bm25RawScore: 0,
       matchedKeywords: [],
       missingRequired: [],
@@ -354,23 +356,29 @@ export function scoreLexicalBm25(
   }
 
   const requiredScore =
-    requiredEvals.length > 0 ? computeGroupScore(requiredEvals) : 100;
+    requiredEvals.length > 0 ? computeGroupScore(requiredEvals) : 0;
   const preferredScore =
-    preferredEvals.length > 0 ? computeGroupScore(preferredEvals) : 100;
+    preferredEvals.length > 0 ? computeGroupScore(preferredEvals) : 0;
 
+  // Empty requirement groups are excluded from the composite rather than
+  // contributing a perfect 100 into a fixed-weight average.
   let score: number;
   if (requiredEvals.length > 0 && preferredEvals.length > 0) {
     score = Math.round(requiredScore * 0.72 + preferredScore * 0.28);
   } else if (requiredEvals.length > 0) {
     score = requiredScore;
-  } else {
+  } else if (preferredEvals.length > 0) {
     score = preferredScore;
+  } else {
+    score = 0;
   }
 
   return {
     score: Math.max(0, Math.min(100, score)),
     requiredScore,
     preferredScore,
+    requiredCount: requiredEvals.length,
+    preferredCount: preferredEvals.length,
     bm25RawScore: Number(bm25RawScore.toFixed(3)),
     matchedKeywords: Array.from(new Set(matchedKeywords)),
     missingRequired: Array.from(new Set(missingRequired)),

@@ -165,6 +165,12 @@ export function getSkillGapReport(
     addAliases(coveredAliases, skill.displayLabel, safeParseStringArray(skill.aliasesJson));
   }
   for (const skill of db.select().from(careerSkills).all()) {
+    // Only user-verified skills count as real coverage. Rejected/archived skills
+    // are explicitly not part of the candidate's background, and unverified
+    // (needs_review) skills must not hide a real gap either.
+    if (skill.verificationStatus !== "verified") {
+      continue;
+    }
     addAliases(
       coveredAliases,
       skill.canonicalName,
@@ -222,7 +228,7 @@ export function getSkillGapReport(
   }
 
   const jobIds = Array.from(eligibleJobs.keys());
-  const rows =
+  const requirementRows =
     jobIds.length > 0
       ? db
           .select()
@@ -230,6 +236,11 @@ export function getSkillGapReport(
           .where(inArray(jobRequirements.jobId, jobIds))
           .all()
       : [];
+  // Orphaned overrides are no longer part of the requirement set the user sees
+  // on the job detail, so they must not influence the gap report either.
+  const rows = requirementRows.filter(
+    (requirement) => requirement.overrideState !== "orphaned"
+  );
 
   const totalJobsConsidered = eligibleJobs.size;
   const totalRequirementsAnalyzed = rows.length;
@@ -240,6 +251,7 @@ export function getSkillGapReport(
     count: number;
     weightedScore: number;
     jobs: Map<string, SkillGapSampleJob>;
+    jobWeights: Map<string, number>;
     covered: boolean;
   }
 
@@ -257,9 +269,15 @@ export function getSkillGapReport(
     const key = canonicalGapKey(term);
     if (!key) continue;
 
+    const job = eligibleJobs.get(requirement.jobId);
+    if (!job) continue;
+
     const aliases = expandSkillAliases(term);
+    const isDeclined =
+      requirement.candidateResponse === "candidate_confirms_does_not_have";
     const isCovered =
-      coveredAliases.has(key) || aliases.some((alias) => coveredAliases.has(alias));
+      !isDeclined &&
+      (coveredAliases.has(key) || aliases.some((alias) => coveredAliases.has(alias)));
 
     let aggregate = aggregates.get(key);
     if (!aggregate) {
@@ -271,6 +289,7 @@ export function getSkillGapReport(
         count: 0,
         weightedScore: 0,
         jobs: new Map(),
+        jobWeights: new Map(),
         covered: isCovered,
       };
       aggregates.set(key, aggregate);
@@ -278,12 +297,21 @@ export function getSkillGapReport(
       aggregate.covered = true;
     }
 
-    aggregate.count += 1;
-    aggregate.weightedScore +=
-      PRIORITY_WEIGHT[requirement.priority] ?? PRIORITY_WEIGHT.unspecified;
-    const job = eligibleJobs.get(requirement.jobId);
-    if (job && !aggregate.jobs.has(job.id)) {
+    // Frequency is "share of matching jobs", so a job that mentions the same
+    // skill in several requirement rows is only counted once.
+    const effectivePriority =
+      requirement.userPriorityOverride ?? requirement.priority;
+    const weight =
+      PRIORITY_WEIGHT[effectivePriority] ?? PRIORITY_WEIGHT.unspecified;
+    const previousWeight = aggregate.jobWeights.get(job.id);
+    if (previousWeight === undefined) {
+      aggregate.jobWeights.set(job.id, weight);
+      aggregate.count += 1;
+      aggregate.weightedScore += weight;
       aggregate.jobs.set(job.id, job);
+    } else if (weight > previousWeight) {
+      aggregate.jobWeights.set(job.id, weight);
+      aggregate.weightedScore += weight - previousWeight;
     }
   }
 

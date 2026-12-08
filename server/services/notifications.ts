@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { desc, eq, isNull } from "drizzle-orm";
 import {
   getDb,
   getSqlite,
@@ -17,8 +17,10 @@ import { getSettings } from "./settings";
  * Pipeline notifications: an idempotent refresh job materializes actionable
  * items from live data, plus list/read/dismiss helpers and a weekly digest.
  *
- * Dedupe keys follow `kind:resourceId:bucket` so repeated refreshes never
- * create duplicates, and read/dismissed state is never reset by an upsert.
+ * Dedupe keys are stable per persisted entity (`kind:entityId`) so repeated
+ * refreshes update the same row instead of creating duplicates; mutable state
+ * (status, dates, failure counts) only changes the row body. Read/dismissed
+ * state is never reset by an upsert, and rows that stop applying are retracted.
  */
 
 const DAY_MS = 86_400_000;
@@ -61,6 +63,7 @@ export interface RefreshNotificationsResult {
   scanned: number;
   inserted: number;
   updated: number;
+  retracted: number;
   unreadTotal: number;
 }
 
@@ -96,12 +99,6 @@ function isoDate(value: string | null | undefined): string {
   const ms = Date.parse(value);
   if (!Number.isFinite(ms)) return value.slice(0, 10);
   return new Date(ms).toISOString().slice(0, 10);
-}
-
-function weekBucket(value: string): string {
-  const ms = Date.parse(value);
-  if (!Number.isFinite(ms)) return value.slice(0, 10);
-  return startOfUtcWeek(new Date(ms)).toISOString().slice(0, 10);
 }
 
 function truncate(text: string, max = 240): string {
@@ -177,7 +174,7 @@ function collectNewMatches(
       severity: "info",
       resourceType: "job",
       resourceId: row.id,
-      dedupeKey: `new_job_match:${row.id}:${weekBucket(row.first_seen_at)}`,
+      dedupeKey: `new_job_match:${row.id}`,
     };
   });
 }
@@ -275,7 +272,7 @@ function collectStaleApplications(
       severity: "warning",
       resourceType: "application",
       resourceId: row.id,
-      dedupeKey: `stale_application:${row.id}:${row.status}`,
+      dedupeKey: `stale_application:${row.id}`,
     };
   });
 }
@@ -326,7 +323,7 @@ function collectUpcomingInterviews(
     severity: "action",
     resourceType: "application",
     resourceId: row.application_id,
-    dedupeKey: `interview_scheduled:${row.id}:${isoDate(row.scheduled_at)}`,
+    dedupeKey: `interview_scheduled:${row.id}`,
   }));
 }
 
@@ -349,8 +346,8 @@ function collectOfferDeadlines(
        FROM application_offers o
        JOIN applications a ON a.id = o.application_id
        JOIN jobs j ON j.id = a.job_id
-       WHERE o.decision_deadline >= ?
-         AND o.decision_deadline <= ?
+       WHERE date(o.decision_deadline) >= date(?)
+         AND date(o.decision_deadline) <= date(?)
          AND o.status IN ('received', 'negotiating')
          AND j.merged_into_job_id IS NULL
        ORDER BY o.decision_deadline ASC
@@ -376,7 +373,7 @@ function collectOfferDeadlines(
     severity: "warning",
     resourceType: "application",
     resourceId: row.application_id,
-    dedupeKey: `offer_deadline:${row.id}:${isoDate(row.decision_deadline)}`,
+    dedupeKey: `offer_deadline:${row.id}`,
   }));
 }
 
@@ -427,7 +424,7 @@ function collectSourceFailures(
       severity: "warning",
       resourceType: "source",
       resourceId: row.id,
-      dedupeKey: `source_failure:${row.id}:failures-${row.consecutive_failures}`,
+      dedupeKey: `source_failure:${row.id}`,
     }));
 }
 
@@ -476,8 +473,9 @@ function emptyUnreadCounts(): NotificationUnreadCounts {
 }
 
 /**
- * Upserts all currently-actionable notifications by dedupe key. Preserves
- * existing read/dismissed state across repeated calls.
+ * Upserts all currently-actionable notifications by stable per-entity dedupe
+ * key, updates existing rows in place, preserves read/dismissed state, and
+ * retracts rows that no longer apply to live data.
  */
 export function refreshNotifications(options?: {
   db?: AppDatabase;
@@ -488,6 +486,7 @@ export function refreshNotifications(options?: {
   const now = options?.now ?? new Date();
   const nowIso = now.toISOString();
   const candidates = collectCandidates(sqlite, db, now);
+  const candidateKeys = new Set(candidates.map((c) => c.dedupeKey));
 
   const existingKeys = new Set(
     (
@@ -531,10 +530,32 @@ export function refreshNotifications(options?: {
     }
   }
 
+  // Retract (delete) pipeline notifications that stopped applying, e.g. a
+  // follow-up that was completed or a source that recovered. Digests keep their
+  // own weekly history.
+  const staleKeys = (
+    sqlite
+      .prepare(
+        `SELECT dedupe_key FROM notifications WHERE kind != 'digest'`
+      )
+      .all() as Array<{ dedupe_key: string }>
+  )
+    .map((row) => row.dedupe_key)
+    .filter((key) => !candidateKeys.has(key));
+  if (staleKeys.length > 0) {
+    const placeholders = staleKeys.map(() => "?").join(", ");
+    sqlite
+      .prepare(
+        `DELETE FROM notifications WHERE dedupe_key IN (${placeholders})`
+      )
+      .run(...staleKeys);
+  }
+
   return {
     scanned: candidates.length,
     inserted,
     updated,
+    retracted: staleKeys.length,
     unreadTotal: getUnreadCounts(sqlite).total,
   };
 }
@@ -578,19 +599,18 @@ export function listNotifications(options?: {
   unreadCounts: NotificationUnreadCounts;
   unreadTotal: number;
 } {
-  const { sqlite } = resolveDbPair(options?.db, options?.sqlite);
+  const { db, sqlite } = resolveDbPair(options?.db, options?.sqlite);
   const limit =
     typeof options?.limit === "number" && options.limit > 0
       ? Math.min(Math.floor(options.limit), 500)
       : LIST_LIMIT;
-  const rows = sqlite
-    .prepare(
-      `SELECT * FROM notifications
-       WHERE dismissed_at IS NULL
-       ORDER BY created_at DESC, id DESC
-       LIMIT ?`
-    )
-    .all(limit) as Array<typeof notifications.$inferSelect>;
+  const rows = db
+    .select()
+    .from(notifications)
+    .where(isNull(notifications.dismissedAt))
+    .orderBy(desc(notifications.createdAt), desc(notifications.id))
+    .limit(limit)
+    .all();
   const { counts, total } = getUnreadCounts(sqlite);
   return {
     notifications: rows.map(mapRow),

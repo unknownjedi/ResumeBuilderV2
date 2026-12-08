@@ -28,7 +28,6 @@ import {
   generateApplicationAnswersDraft,
   generateCoverLetterDraft,
   MaterialsGenerationError,
-  normalizeApplicationPromptText,
   type ApplicationAnswerPromptInput,
   type MaterialGenerationMode,
 } from "../ai/workflows/generate-materials";
@@ -119,7 +118,18 @@ export const TransitionApplicationStatusSchema = z
     coverLetterId: z.string().trim().min(1).max(128).nullable().optional(),
     answerIds: z.array(z.string().trim().min(1).max(128)).max(50).optional(),
     confirmSubmission: z.boolean().optional(),
-    appliedAt: z.string().trim().max(64).nullable().optional(),
+    resetSnapshot: z.boolean().optional(),
+    appliedAt: z
+      .string()
+      .trim()
+      .max(64)
+      .refine(
+        (value) =>
+          value.trim().length === 0 || !Number.isNaN(Date.parse(value)),
+        { message: "appliedAt must be a valid ISO-8601 date/time string." }
+      )
+      .nullable()
+      .optional(),
   })
   .strict();
 
@@ -184,12 +194,20 @@ export const UpdateApplicationAnswerSchema = z
 
 const STANDARD_PROMPT_LABELS: Record<string, string> = APPLICATION_PROMPT_LABELS;
 
+/**
+ * Comparison key for question text. Unicode-aware so non-Latin scripts keep
+ * their letters instead of collapsing to an empty key; punctuation-only text
+ * falls back to a stable hash so distinct questions never share one key.
+ */
 function normalizeAnswerPromptText(promptText: string): string {
-  return promptText
-    .trim()
+  const normalized = promptText
+    .normalize("NFKC")
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
+    .replace(/[^\p{L}\p{N}\p{M}]+/gu, " ")
+    .trim()
+    .replace(/\s+/g, " ");
+  if (normalized) return normalized;
+  return `sha256:${sha256Hex(promptText.trim())}`;
 }
 
 /**
@@ -207,6 +225,7 @@ function dedupeApplicationAnswerRows<
   }
 >(rows: readonly T[]): T[] {
   const result: T[] = [];
+  const indexByRow = new Map<T, number>();
   const byCanonicalKey = new Map<string, T>();
   const byPromptText = new Map<string, T>();
 
@@ -222,23 +241,50 @@ function dedupeApplicationAnswerRows<
     return false;
   };
 
+  // Drops keys that still point at a row being replaced (or moves them to the
+  // replacement when the key is unchanged) so a later duplicate cannot match a
+  // stale entry and get silently discarded.
+  const replaceRow = (
+    from: T,
+    to: T,
+    toCanonicalKey: string,
+    toTextKey: string
+  ): void => {
+    for (const [key, mapped] of byCanonicalKey) {
+      if (mapped !== from) continue;
+      if (key === toCanonicalKey) byCanonicalKey.set(key, to);
+      else byCanonicalKey.delete(key);
+    }
+    for (const [key, mapped] of byPromptText) {
+      if (mapped !== from) continue;
+      if (key === toTextKey) byPromptText.set(key, to);
+      else byPromptText.delete(key);
+    }
+  };
+
   for (const row of rows) {
     const canonicalKey = canonicalizeApplicationPromptKey(row.promptKey);
     const textKey = normalizeAnswerPromptText(row.promptText);
     const existing =
-      byCanonicalKey.get(canonicalKey) ?? byPromptText.get(textKey) ?? null;
+      (canonicalKey ? byCanonicalKey.get(canonicalKey) : undefined) ??
+      (textKey ? byPromptText.get(textKey) : undefined) ??
+      null;
     if (!existing) {
+      indexByRow.set(row, result.length);
       result.push(row);
-      byCanonicalKey.set(canonicalKey, row);
-      byPromptText.set(textKey, row);
+      if (canonicalKey) byCanonicalKey.set(canonicalKey, row);
+      if (textKey) byPromptText.set(textKey, row);
       continue;
     }
-    if (isNewer(row, existing)) {
-      const index = result.indexOf(existing);
-      if (index >= 0) result[index] = row;
-      byCanonicalKey.set(canonicalKey, row);
-      byPromptText.set(textKey, row);
-    }
+    if (!isNewer(row, existing)) continue;
+    const index = indexByRow.get(existing);
+    if (index === undefined) continue;
+    replaceRow(existing, row, canonicalKey, textKey);
+    result[index] = row;
+    indexByRow.delete(existing);
+    indexByRow.set(row, index);
+    if (canonicalKey) byCanonicalKey.set(canonicalKey, row);
+    if (textKey) byPromptText.set(textKey, row);
   }
   return result;
 }
@@ -414,6 +460,82 @@ function resolveSearchProfileForApp(
     }
     throw err;
   }
+}
+
+/**
+ * Looks up a resume version that belongs to the application's job *and* search
+ * profile. Materials from another profile must never be frozen into a
+ * submission snapshot or exported in a packet.
+ */
+function findScopedResumeVersion(
+  db: AppDatabase,
+  versionId: string,
+  jobId: string,
+  searchProfileId: string
+): typeof resumeVersions.$inferSelect | null {
+  return (
+    db
+      .select()
+      .from(resumeVersions)
+      .where(
+        and(
+          eq(resumeVersions.id, versionId),
+          eq(resumeVersions.jobId, jobId),
+          eq(resumeVersions.searchProfileId, searchProfileId)
+        )
+      )
+      .get() ?? null
+  );
+}
+
+/**
+ * Newest scoped resume version ordered by global recency. Per-draft
+ * `versionNumber` values are not comparable across drafts, so `createdAt` is
+ * the primary sort with `versionNumber`/`id` as deterministic tie-breakers.
+ */
+function findLatestScopedResumeVersion(
+  db: AppDatabase,
+  jobId: string,
+  searchProfileId: string
+): typeof resumeVersions.$inferSelect | null {
+  return (
+    db
+      .select()
+      .from(resumeVersions)
+      .where(
+        and(
+          eq(resumeVersions.jobId, jobId),
+          eq(resumeVersions.searchProfileId, searchProfileId)
+        )
+      )
+      .orderBy(
+        desc(resumeVersions.createdAt),
+        desc(resumeVersions.versionNumber),
+        desc(resumeVersions.id)
+      )
+      .get() ?? null
+  );
+}
+
+function findScopedCoverLetter(
+  db: AppDatabase,
+  coverLetterId: string,
+  jobId: string,
+  searchProfileId: string
+): typeof coverLetters.$inferSelect | null {
+  return (
+    db
+      .select()
+      .from(coverLetters)
+      .where(
+        and(
+          eq(coverLetters.id, coverLetterId),
+          eq(coverLetters.jobId, jobId),
+          eq(coverLetters.searchProfileId, searchProfileId)
+        )
+      )
+      .get() ?? null
+  );
 }
 
 /**
@@ -796,7 +918,11 @@ export function getApplicationDetail(
         eq(resumeVersions.searchProfileId, app.searchProfileId)
       )
     )
-    .orderBy(desc(resumeVersions.versionNumber))
+    .orderBy(
+      desc(resumeVersions.createdAt),
+      desc(resumeVersions.versionNumber),
+      desc(resumeVersions.id)
+    )
     .all();
 
   const versionIds = versionRows.map((v) => v.id);
@@ -1016,21 +1142,17 @@ export function createOrPrepareApplication(
       : validateSafeApplyUrl(canonicalJob.applyUrl ?? canonicalJob.canonicalUrl);
 
   if (input.resumeVersionId) {
-    const version = db
-      .select()
-      .from(resumeVersions)
-      .where(
-        and(
-          eq(resumeVersions.id, input.resumeVersionId),
-          eq(resumeVersions.jobId, canonicalJob.id)
-        )
-      )
-      .get();
+    const version = findScopedResumeVersion(
+      db,
+      input.resumeVersionId,
+      canonicalJob.id,
+      searchProfile.id
+    );
     if (!version) {
       throw new ApplicationServiceError(
         "VERSION_NOT_FOUND",
         404,
-        `Resume version not found for this job: ${input.resumeVersionId}`
+        `Resume version not found for this job and search profile: ${input.resumeVersionId}`
       );
     }
   }
@@ -1150,21 +1272,17 @@ export function updateApplicationMetadata(
       : existing.originalApplyUrl;
 
   if (patch.resumeVersionId) {
-    const version = db
-      .select()
-      .from(resumeVersions)
-      .where(
-        and(
-          eq(resumeVersions.id, patch.resumeVersionId),
-          eq(resumeVersions.jobId, existing.jobId)
-        )
-      )
-      .get();
+    const version = findScopedResumeVersion(
+      db,
+      patch.resumeVersionId,
+      existing.jobId,
+      existing.searchProfileId
+    );
     if (!version) {
       throw new ApplicationServiceError(
         "VERSION_NOT_FOUND",
         404,
-        `Resume version not found for this job: ${patch.resumeVersionId}`
+        `Resume version not found for this job and search profile: ${patch.resumeVersionId}`
       );
     }
   }
@@ -1207,6 +1325,11 @@ export interface TransitionApplicationStatusInput {
   coverLetterId?: string | null;
   answerIds?: string[];
   confirmSubmission?: boolean;
+  /**
+   * Explicitly re-freezes the submission snapshot. Without this flag a later
+   * transition back to `"applied"` never mutates an existing snapshot.
+   */
+  resetSnapshot?: boolean;
   appliedAt?: string | null;
 }
 
@@ -1214,6 +1337,8 @@ export interface TransitionApplicationStatusInput {
  * Transitions an application's status and writes an audit row in `applicationEvents`.
  * Transitioning to `"applied"` requires `confirmSubmission === true` and freezes an
  * immutable `submittedMaterialsSnapshotJson` + SHA-256 `submittedMaterialsHash`.
+ * Later transitions back to `"applied"` keep the first frozen snapshot; only an
+ * explicit `resetSnapshot: true` re-freezes it (with an audit note).
  */
 export function transitionApplicationStatus(
   input: TransitionApplicationStatusInput,
@@ -1250,21 +1375,17 @@ export function transitionApplicationStatus(
   }
 
   if (input.resumeVersionId) {
-    const verCheck = db
-      .select()
-      .from(resumeVersions)
-      .where(
-        and(
-          eq(resumeVersions.id, input.resumeVersionId),
-          eq(resumeVersions.jobId, existing.jobId)
-        )
-      )
-      .get();
+    const verCheck = findScopedResumeVersion(
+      db,
+      input.resumeVersionId,
+      existing.jobId,
+      existing.searchProfileId
+    );
     if (!verCheck) {
       throw new ApplicationServiceError(
         "VERSION_NOT_FOUND",
         404,
-        `Resume version not found for this job: ${input.resumeVersionId}`
+        `Resume version not found for this job and search profile: ${input.resumeVersionId}`
       );
     }
   }
@@ -1278,163 +1399,218 @@ export function transitionApplicationStatus(
   let nextAppliedAt = existing.appliedAt;
   let nextSnapshotJson = existing.submittedMaterialsSnapshotJson;
   let nextSnapshotHash = existing.submittedMaterialsHash;
+  let snapshotReset = false;
 
   if (input.newStatus === "applied") {
-    nextAppliedAt = input.appliedAt?.trim() || existing.appliedAt || nowIso;
+    const requestedAppliedAt = input.appliedAt?.trim()
+      ? assertValidIsoDate(input.appliedAt, "appliedAt")
+      : null;
+    const hasFrozenSnapshot = Boolean(existing.submittedMaterialsSnapshotJson);
+    const shouldBuildSnapshot =
+      !hasFrozenSnapshot || input.resetSnapshot === true;
 
-    if (!effectiveResumeVersionId && input.resumeVersionId !== null) {
-      const latestVer = db
-        .select()
-        .from(resumeVersions)
-        .where(
-          and(
-            eq(resumeVersions.jobId, existing.jobId),
-            eq(resumeVersions.searchProfileId, existing.searchProfileId)
-          )
-        )
-        .orderBy(desc(resumeVersions.versionNumber))
-        .get();
-      if (latestVer) {
-        effectiveResumeVersionId = latestVer.id;
+    // The applied date is preserved unless the caller explicitly supplies one;
+    // the snapshot itself is only rebuilt on the first freeze or on an explicit
+    // reset request.
+    nextAppliedAt = requestedAppliedAt ?? existing.appliedAt ?? nowIso;
+
+    if (!shouldBuildSnapshot) {
+      // A confirmed submission is immutable: re-selecting `applied` keeps the
+      // original snapshot/hash, confirmation time, and the resume version that
+      // was actually submitted.
+      effectiveResumeVersionId = existing.resumeVersionId;
+    } else {
+      snapshotReset = hasFrozenSnapshot;
+
+      // Materials are scoped to this application's job and search profile and
+      // only auto-selected when the caller left the selection unspecified.
+      let attachedVersion: typeof resumeVersions.$inferSelect | null = null;
+      if (input.resumeVersionId === null) {
+        effectiveResumeVersionId = null;
+      } else {
+        if (effectiveResumeVersionId) {
+          attachedVersion = findScopedResumeVersion(
+            db,
+            effectiveResumeVersionId,
+            existing.jobId,
+            existing.searchProfileId
+          );
+        }
+        if (!attachedVersion && input.resumeVersionId === undefined) {
+          attachedVersion = findLatestScopedResumeVersion(
+            db,
+            existing.jobId,
+            existing.searchProfileId
+          );
+        }
+        if (attachedVersion) {
+          effectiveResumeVersionId = attachedVersion.id;
+        } else if (input.resumeVersionId !== undefined) {
+          effectiveResumeVersionId = input.resumeVersionId;
+        }
       }
-    }
 
-    const job = db.select().from(jobs).where(eq(jobs.id, existing.jobId)).get();
-    const attachedVersion = effectiveResumeVersionId
-      ? db
-          .select()
-          .from(resumeVersions)
-          .where(eq(resumeVersions.id, effectiveResumeVersionId))
-          .get() ?? null
-      : null;
-    const versionExports = attachedVersion
-      ? db
-          .select()
-          .from(documentExports)
-          .where(eq(documentExports.resumeVersionId, attachedVersion.id))
-          .orderBy(desc(documentExports.exportedAt))
-          .all()
-          .map(serializeDocumentExport)
-      : [];
-
-    const coverLetter = input.coverLetterId
-      ? db
-          .select()
-          .from(coverLetters)
-          .where(
-            and(
-              eq(coverLetters.id, input.coverLetterId),
-              eq(coverLetters.jobId, existing.jobId)
-            )
-          )
-          .get() ?? null
-      : db
-          .select()
-          .from(coverLetters)
-          .where(
-            and(
-              eq(coverLetters.jobId, existing.jobId),
-              eq(coverLetters.searchProfileId, existing.searchProfileId)
-            )
-          )
-          .orderBy(desc(coverLetters.updatedAt))
-          .get() ?? null;
-
-    const coverLetterContent = coverLetter
-      ? CoverLetterContentSchema.safeParse(
-          safeJsonParse(coverLetter.structuredContentJson, null)
-        )
-      : null;
-    const coverLetterText =
-      coverLetterContent && coverLetterContent.success
-        ? coverLetterContentToPlainBody(coverLetterContent.data)
-        : null;
-
-    const answers =
-      input.answerIds && input.answerIds.length > 0
+      const job = db
+        .select()
+        .from(jobs)
+        .where(eq(jobs.id, existing.jobId))
+        .get();
+      const versionExports = attachedVersion
         ? db
             .select()
-            .from(applicationAnswers)
-            .where(
-              and(
-                eq(applicationAnswers.jobId, existing.jobId),
-                inArray(applicationAnswers.id, input.answerIds)
-              )
-            )
-            .orderBy(asc(applicationAnswers.createdAt))
+            .from(documentExports)
+            .where(eq(documentExports.resumeVersionId, attachedVersion.id))
+            .orderBy(desc(documentExports.exportedAt))
             .all()
-        : db
+            .map(serializeDocumentExport)
+        : [];
+
+      let coverLetter: typeof coverLetters.$inferSelect | null = null;
+      if (input.coverLetterId === undefined) {
+        coverLetter =
+          db
             .select()
-            .from(applicationAnswers)
+            .from(coverLetters)
             .where(
               and(
-                eq(applicationAnswers.jobId, existing.jobId),
-                eq(applicationAnswers.searchProfileId, existing.searchProfileId)
+                eq(coverLetters.jobId, existing.jobId),
+                eq(coverLetters.searchProfileId, existing.searchProfileId)
               )
             )
-            .orderBy(asc(applicationAnswers.createdAt))
-            .all();
+            .orderBy(desc(coverLetters.updatedAt), desc(coverLetters.id))
+            .get() ?? null;
+      } else if (input.coverLetterId) {
+        coverLetter = findScopedCoverLetter(
+          db,
+          input.coverLetterId,
+          existing.jobId,
+          existing.searchProfileId
+        );
+        if (!coverLetter) {
+          throw new ApplicationServiceError(
+            "COVER_LETTER_NOT_FOUND",
+            404,
+            `Cover letter not found for this application: ${input.coverLetterId}`
+          );
+        }
+      }
 
-    const snapshot = {
-      confirmedAt: nowIso,
-      appliedAt: nextAppliedAt,
-      originalApplyUrl:
-        existing.originalApplyUrl ?? job?.applyUrl ?? job?.canonicalUrl ?? null,
-      resumeVersionId: attachedVersion?.id ?? null,
-      resumeVersionNumber: attachedVersion?.versionNumber ?? null,
-      resumeContentHash: attachedVersion?.contentHash ?? null,
-      coverLetterId: coverLetter?.id ?? null,
-      coverLetterContentHash: coverLetter?.contentHash ?? null,
-      coverLetterText,
-      answerIds: answers.map((a) => a.id),
-      answers: answers.map((a) => ({
-        id: a.id,
-        promptKey: a.promptKey,
-        promptText: a.promptText,
-        answerText: a.answerText,
-        contentHash: a.contentHash,
-        userEditedState: a.userEditedState,
-      })),
-      job: job
-        ? {
-            id: job.id,
-            title: job.title,
-            companyName: job.companyName,
-            canonicalUrl: job.canonicalUrl,
-            applyUrl: existing.originalApplyUrl ?? job.applyUrl,
-          }
-        : null,
-      resumeVersion: attachedVersion
-        ? {
-            id: attachedVersion.id,
-            resumeDraftId: attachedVersion.resumeDraftId,
-            versionNumber: attachedVersion.versionNumber,
-            contentHash: attachedVersion.contentHash,
-            jobDescriptionHash: attachedVersion.jobDescriptionHash,
-            careerProfileHash: attachedVersion.careerProfileHash,
-            structuredContent: safeJsonParse(
-              attachedVersion.structuredContentJson,
-              null
-            ),
-            exports: versionExports,
-          }
-        : null,
-      coverLetter: coverLetter
-        ? {
-            id: coverLetter.id,
-            contentHash: coverLetter.contentHash,
-            structuredContent: safeJsonParse(
-              coverLetter.structuredContentJson,
-              null
-            ),
-            text: coverLetterText,
-            userEditedState: coverLetter.userEditedState,
-          }
-        : null,
-    };
+      const coverLetterContent = coverLetter
+        ? CoverLetterContentSchema.safeParse(
+            safeJsonParse(coverLetter.structuredContentJson, null)
+          )
+        : null;
+      const coverLetterText =
+        coverLetterContent && coverLetterContent.success
+          ? coverLetterContentToPlainBody(coverLetterContent.data)
+          : null;
 
-    nextSnapshotJson = JSON.stringify(snapshot);
-    nextSnapshotHash = sha256Hex(nextSnapshotJson);
+      let answers: Array<typeof applicationAnswers.$inferSelect>;
+      if (input.answerIds === undefined) {
+        answers = db
+          .select()
+          .from(applicationAnswers)
+          .where(
+            and(
+              eq(applicationAnswers.jobId, existing.jobId),
+              eq(applicationAnswers.searchProfileId, existing.searchProfileId)
+            )
+          )
+          .orderBy(asc(applicationAnswers.createdAt), asc(applicationAnswers.id))
+          .all();
+      } else {
+        const requestedIds = Array.from(new Set(input.answerIds));
+        answers =
+          requestedIds.length > 0
+            ? db
+                .select()
+                .from(applicationAnswers)
+                .where(
+                  and(
+                    eq(applicationAnswers.jobId, existing.jobId),
+                    eq(
+                      applicationAnswers.searchProfileId,
+                      existing.searchProfileId
+                    ),
+                    inArray(applicationAnswers.id, requestedIds)
+                  )
+                )
+                .orderBy(
+                  asc(applicationAnswers.createdAt),
+                  asc(applicationAnswers.id)
+                )
+                .all()
+            : [];
+        if (answers.length !== requestedIds.length) {
+          throw new ApplicationServiceError(
+            "ANSWER_NOT_FOUND",
+            404,
+            "One or more application answers were not found for this application's job and search profile."
+          );
+        }
+      }
+
+      const snapshot = {
+        confirmedAt: nowIso,
+        appliedAt: nextAppliedAt,
+        originalApplyUrl:
+          existing.originalApplyUrl ?? job?.applyUrl ?? job?.canonicalUrl ?? null,
+        resumeVersionId: attachedVersion?.id ?? null,
+        resumeVersionNumber: attachedVersion?.versionNumber ?? null,
+        resumeContentHash: attachedVersion?.contentHash ?? null,
+        coverLetterId: coverLetter?.id ?? null,
+        coverLetterContentHash: coverLetter?.contentHash ?? null,
+        coverLetterText,
+        answerIds: answers.map((a) => a.id),
+        answers: answers.map((a) => ({
+          id: a.id,
+          promptKey: a.promptKey,
+          promptText: a.promptText,
+          answerText: a.answerText,
+          contentHash: a.contentHash,
+          userEditedState: a.userEditedState,
+        })),
+        job: job
+          ? {
+              id: job.id,
+              title: job.title,
+              companyName: job.companyName,
+              canonicalUrl: job.canonicalUrl,
+              applyUrl: existing.originalApplyUrl ?? job.applyUrl,
+            }
+          : null,
+        resumeVersion: attachedVersion
+          ? {
+              id: attachedVersion.id,
+              resumeDraftId: attachedVersion.resumeDraftId,
+              versionNumber: attachedVersion.versionNumber,
+              contentHash: attachedVersion.contentHash,
+              jobDescriptionHash: attachedVersion.jobDescriptionHash,
+              careerProfileHash: attachedVersion.careerProfileHash,
+              structuredContent: safeJsonParse(
+                attachedVersion.structuredContentJson,
+                null
+              ),
+              exports: versionExports,
+            }
+          : null,
+        coverLetter: coverLetter
+          ? {
+              id: coverLetter.id,
+              contentHash: coverLetter.contentHash,
+              structuredContent: safeJsonParse(
+                coverLetter.structuredContentJson,
+                null
+              ),
+              text: coverLetterText,
+              userEditedState: coverLetter.userEditedState,
+            }
+          : null,
+      };
+
+      nextSnapshotJson = JSON.stringify(snapshot);
+      nextSnapshotHash = sha256Hex(nextSnapshotJson);
+    }
   }
 
   db.transaction(
@@ -1457,7 +1633,11 @@ export function transitionApplicationStatus(
           applicationId: existing.id,
           priorStatus: existing.status,
           newStatus: input.newStatus,
-          note: input.note ?? null,
+          note: snapshotReset
+            ? [input.note, "Submission snapshot reset and re-frozen at user request."]
+                .filter((part): part is string => Boolean(part && part.trim()))
+                .join(" ")
+            : input.note ?? null,
           occurredAt: nowIso,
         })
         .run();
@@ -1749,6 +1929,16 @@ export async function generateAndSaveCoverLetter(
     if (hydrated) return hydrated;
   }
 
+  // Snapshot of the row as it existed before the awaited generation so a
+  // concurrent user edit can be detected instead of silently overwritten.
+  const preGeneration = existing
+    ? {
+        updatedAt: existing.updatedAt,
+        contentHash: existing.contentHash,
+        userEditedState: existing.userEditedState,
+      }
+    : null;
+
   const normalizedLength =
     input.length === "detailed" ? "long" : input.length;
 
@@ -1819,6 +2009,26 @@ export async function generateAndSaveCoverLetter(
   db.transaction(
     (tx) => {
       if (existing) {
+        const current =
+          tx
+            .select()
+            .from(coverLetters)
+            .where(eq(coverLetters.id, existing.id))
+            .get() ?? null;
+        if (!current) {
+          // Deleted while generating: do not resurrect it behind the user's back.
+          return;
+        }
+        if (
+          !preGeneration ||
+          current.updatedAt !== preGeneration.updatedAt ||
+          current.contentHash !== preGeneration.contentHash ||
+          current.userEditedState !== preGeneration.userEditedState
+        ) {
+          // The user edited the letter while generation was running; keep their
+          // content and edited state instead of clobbering it.
+          return;
+        }
         tx.update(coverLetters)
           .set({
             applicationId: linkedApp ?? existing.applicationId,
@@ -2324,7 +2534,7 @@ export async function generateAndSaveApplicationAnswers(
         (typeof existingRows)[number]
       >();
       for (const row of existingRows) {
-        const textKey = normalizeApplicationPromptText(row.promptText);
+        const textKey = normalizeAnswerPromptText(row.promptText);
         if (textKey && !existingByPromptText.has(textKey)) {
           existingByPromptText.set(textKey, row);
         }
@@ -2336,7 +2546,7 @@ export async function generateAndSaveApplicationAnswers(
         const canonicalPromptKey = canonicalizeApplicationPromptKey(
           item.promptKey
         );
-        const promptTextKey = normalizeApplicationPromptText(item.promptText);
+        const promptTextKey = normalizeAnswerPromptText(item.promptText);
         if (promptTextKey && seenGeneratedText.has(promptTextKey)) {
           continue;
         }
@@ -2661,7 +2871,10 @@ export interface BundleApplicationPacketInput {
 
 export interface BundleApplicationPacketResult {
   buffer: Buffer;
+  /** ASCII-safe download filename suitable for legacy header values. */
   filename: string;
+  /** Original (possibly non-ASCII) filename for RFC 5987 `filename*`. */
+  filenameUtf8: string;
   includedFiles: string[];
   mimeType: "application/zip";
 }
@@ -2674,11 +2887,13 @@ function sanitizePacketComponent(
   fallback: string
 ): string {
   if (!raw) return fallback;
+  // Response headers must be ASCII-safe, so transliterate what NFKD can and
+  // drop any remaining non-ASCII letters (e.g. CJK) in favour of the fallback.
   const normalized = raw
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "");
   const words = normalized
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .replace(/[^A-Za-z0-9]+/g, " ")
     .trim()
     .split(/\s+/)
     .filter(Boolean);
@@ -2711,6 +2926,78 @@ function buildPacketBaseName(
   return (
     lastBreak > 0 ? sliced.slice(0, lastBreak) : sliced
   ).replace(/_+$/g, "");
+}
+
+/**
+ * Unicode-preserving variant used only for the RFC 5987 `filename*` parameter,
+ * so non-Latin company/role names survive in the browser download name while
+ * the legacy `filename` value stays ASCII.
+ */
+function sanitizePacketDisplayComponent(
+  raw: string | null | undefined,
+  fallback: string
+): string {
+  if (!raw) return fallback;
+  const words = raw
+    .normalize("NFKC")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (words.length === 0) return fallback;
+
+  let result = "";
+  for (const word of words) {
+    const candidate = result ? `${result}_${word}` : word;
+    if (candidate.length > PACKET_COMPONENT_MAX_LENGTH) break;
+    result = candidate;
+  }
+  if (!result) {
+    result = words.join("_").slice(0, PACKET_COMPONENT_MAX_LENGTH);
+  }
+  return result.replace(/^_+|_+$/g, "") || fallback;
+}
+
+function buildPacketDisplayBaseName(
+  parts: Array<string | null | undefined>
+): string {
+  const components = [
+    sanitizePacketDisplayComponent(parts[0], "Candidate"),
+    sanitizePacketDisplayComponent(parts[1], "Company"),
+    sanitizePacketDisplayComponent(parts[2], "Role"),
+  ];
+  const base = components.join("_");
+  if (base.length <= PACKET_BASE_MAX_LENGTH) return base;
+  const sliced = base.slice(0, PACKET_BASE_MAX_LENGTH);
+  const lastBreak = sliced.lastIndexOf("_");
+  return (
+    lastBreak > 0 ? sliced.slice(0, lastBreak) : sliced
+  ).replace(/_+$/g, "");
+}
+
+/**
+ * Replaces characters that are illegal in HTTP header values (or non-ASCII
+ * bytes) with `_`, for values such as `X-Packet-Files`.
+ */
+export function toHeaderSafeAscii(value: string): string {
+  return value.replace(/[^\x20-\x7E]/g, "_").replace(/["\\\r\n]/g, "_");
+}
+
+/**
+ * Builds a `Content-Disposition` value with an ASCII `filename` fallback and an
+ * RFC 5987 `filename*=UTF-8''…` parameter for non-ASCII names.
+ */
+export function buildPacketContentDisposition(
+  asciiFilename: string,
+  utf8Filename?: string
+): string {
+  const fallback = toHeaderSafeAscii(asciiFilename).trim() || "application-packet.zip";
+  const display = utf8Filename ?? asciiFilename;
+  const encoded = encodeURIComponent(display).replace(
+    /['()*]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+  return `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`;
 }
 
 function tryReadCachedVersionExport(
@@ -2776,21 +3063,48 @@ export async function bundleApplicationPacketZip(
   const job = db.select().from(jobs).where(eq(jobs.id, app.jobId)).get() ?? null;
   const catalog = buildVerifiedFactCatalog(getFullCareerProfile(db));
 
+  // Validate explicitly requested materials up front so a foreign/missing item
+  // fails with its own error before any rendering or auto-creation work.
+  let coverLetterRow: typeof coverLetters.$inferSelect | null = null;
+  if (parsed.coverLetterId) {
+    coverLetterRow = findScopedCoverLetter(
+      db,
+      parsed.coverLetterId,
+      app.jobId,
+      app.searchProfileId
+    );
+    if (!coverLetterRow) {
+      throw new ApplicationServiceError(
+        "COVER_LETTER_NOT_FOUND",
+        404,
+        `Cover letter not found for this application: ${parsed.coverLetterId}`
+      );
+    }
+  } else {
+    coverLetterRow =
+      db
+        .select()
+        .from(coverLetters)
+        .where(
+          and(
+            eq(coverLetters.jobId, app.jobId),
+            eq(coverLetters.searchProfileId, app.searchProfileId)
+          )
+        )
+        .orderBy(desc(coverLetters.updatedAt), desc(coverLetters.id))
+        .get() ?? null;
+  }
+
   // 1. Resolve immutable Resume Version (creating one from latest draft if needed)
   let versionRow: typeof resumeVersions.$inferSelect | null = null;
   const requestedVersionId = parsed.resumeVersionId ?? app.resumeVersionId;
   if (requestedVersionId) {
-    versionRow =
-      db
-        .select()
-        .from(resumeVersions)
-        .where(
-          and(
-            eq(resumeVersions.id, requestedVersionId),
-            eq(resumeVersions.jobId, app.jobId)
-          )
-        )
-        .get() ?? null;
+    versionRow = findScopedResumeVersion(
+      db,
+      requestedVersionId,
+      app.jobId,
+      app.searchProfileId
+    );
     if (!versionRow && parsed.resumeVersionId) {
       throw new ApplicationServiceError(
         "VERSION_NOT_FOUND",
@@ -2801,18 +3115,11 @@ export async function bundleApplicationPacketZip(
   }
 
   if (!versionRow) {
-    versionRow =
-      db
-        .select()
-        .from(resumeVersions)
-        .where(
-          and(
-            eq(resumeVersions.jobId, app.jobId),
-            eq(resumeVersions.searchProfileId, app.searchProfileId)
-          )
-        )
-        .orderBy(desc(resumeVersions.versionNumber))
-        .get() ?? null;
+    versionRow = findLatestScopedResumeVersion(
+      db,
+      app.jobId,
+      app.searchProfileId
+    );
   }
 
   if (!versionRow) {
@@ -2870,6 +3177,11 @@ export async function bundleApplicationPacketZip(
     job?.companyName,
     job?.title,
   ]);
+  const packetDisplayBaseName = buildPacketDisplayBaseName([
+    resumeDoc.header.fullName,
+    job?.companyName,
+    job?.title,
+  ]);
 
   const zip = new JSZip();
   const includedFiles: string[] = [];
@@ -2910,37 +3222,6 @@ export async function bundleApplicationPacketZip(
   }
 
   // 2. Optional Cover Letter (DOCX + PDF)
-  const coverLetterRow = parsed.coverLetterId
-    ? db
-        .select()
-        .from(coverLetters)
-        .where(
-          and(
-            eq(coverLetters.id, parsed.coverLetterId),
-            eq(coverLetters.jobId, app.jobId)
-          )
-        )
-        .get() ?? null
-    : db
-        .select()
-        .from(coverLetters)
-        .where(
-          and(
-            eq(coverLetters.jobId, app.jobId),
-            eq(coverLetters.searchProfileId, app.searchProfileId)
-          )
-        )
-        .orderBy(desc(coverLetters.updatedAt))
-        .get() ?? null;
-
-  if (parsed.coverLetterId && !coverLetterRow) {
-    throw new ApplicationServiceError(
-      "COVER_LETTER_NOT_FOUND",
-      404,
-      `Cover letter not found for this application: ${parsed.coverLetterId}`
-    );
-  }
-
   if (coverLetterRow) {
     const clContent = CoverLetterContentSchema.parse(
       safeJsonParse(coverLetterRow.structuredContentJson, {
@@ -3021,6 +3302,7 @@ export async function bundleApplicationPacketZip(
   return {
     buffer,
     filename: `${packetBaseName}_Packet.zip`,
+    filenameUtf8: `${packetDisplayBaseName}_Packet.zip`,
     includedFiles,
     mimeType: "application/zip",
   };

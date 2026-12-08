@@ -47,9 +47,12 @@ function parseCsv(text: string): ParsedCsv {
   let field = "";
   let row: string[] = [];
   let inQuotes = false;
+  let quoteStartLine = 1;
+  let line = 1;
 
   for (let index = 0; index < normalized.length; index++) {
     const char = normalized[index];
+
     if (inQuotes) {
       if (char === '"') {
         if (normalized[index + 1] === '"') {
@@ -58,6 +61,15 @@ function parseCsv(text: string): ParsedCsv {
         } else {
           inQuotes = false;
         }
+      } else if (char === "\r") {
+        // Normalize CRLF and lone CR inside quoted cells to LF so values do not
+        // keep a stray carriage return (which breaks URL parsing).
+        if (normalized[index + 1] === "\n") index++;
+        field += "\n";
+        line++;
+      } else if (char === "\n") {
+        field += "\n";
+        line++;
       } else {
         field += char;
       }
@@ -66,19 +78,27 @@ function parseCsv(text: string): ParsedCsv {
 
     if (char === '"') {
       inQuotes = true;
+      quoteStartLine = line;
     } else if (char === ",") {
       row.push(field);
       field = "";
-    } else if (char === "\n") {
+    } else if (char === "\n" || char === "\r") {
+      // Treat CRLF and a lone CR (classic Mac line endings) as row separators.
+      if (char === "\r" && normalized[index + 1] === "\n") index++;
       row.push(field);
       records.push(row);
       row = [];
       field = "";
-    } else if (char === "\r") {
-      // Skip CR; handled by LF.
+      line++;
     } else {
       field += char;
     }
+  }
+
+  if (inQuotes) {
+    throw new Error(
+      `CSV parse error: unterminated quoted field starting near line ${quoteStartLine}. The import was aborted.`
+    );
   }
 
   if (field.length > 0 || row.length > 0) {
@@ -86,9 +106,9 @@ function parseCsv(text: string): ParsedCsv {
     records.push(row);
   }
 
-  const nonEmpty = records.filter((record) =>
-    record.some((cell) => cell.trim().length > 0)
-  );
+  const nonEmpty = records
+    .map((record) => record.map((cell) => cell.replace(/\r+$/, "")))
+    .filter((record) => record.some((cell) => cell.trim().length > 0));
   if (nonEmpty.length === 0) {
     return { headers: [], rows: [] };
   }
@@ -522,6 +542,28 @@ function resolveSourceType(
   };
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Drops absent CSV values (null/undefined) and empty nested objects. Without
+ * this, a CSV row that omits a column would overwrite previously detected
+ * metadata (detected platform, verification status, scrape recipe, ...) with
+ * explicit nulls on re-import.
+ */
+function compactCsvConfig(value: unknown): unknown {
+  if (!isPlainRecord(value)) return value;
+  const compacted: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (entry === null || entry === undefined) continue;
+    const next = compactCsvConfig(entry);
+    if (isPlainRecord(next) && Object.keys(next).length === 0) continue;
+    compacted[key] = next;
+  }
+  return compacted;
+}
+
 function buildCsvConfig(
   row: string[],
   headers: string[],
@@ -541,7 +583,9 @@ function buildCsvConfig(
   const sampleListingCount = sampleListingRaw
     ? Number.parseInt(sampleListingRaw, 10)
     : null;
-  return {
+  const hasAppSupportedColumn = headers.includes("app_supported");
+  const hasVerificationColumn = headers.includes("verification_status");
+  return compactCsvConfig({
     importedFrom: "csv",
     importBatchId,
     careersUrl: careersPage,
@@ -559,9 +603,12 @@ function buildCsvConfig(
     sampleListingCount: Number.isFinite(sampleListingCount)
       ? sampleListingCount
       : null,
-    appSupported: get("app_supported").toLowerCase() === "yes",
-    verifiedFromDataset:
-      get("verification_status").toLowerCase() === "verified",
+    appSupported: hasAppSupportedColumn
+      ? get("app_supported").toLowerCase() === "yes"
+      : undefined,
+    verifiedFromDataset: hasVerificationColumn
+      ? get("verification_status").toLowerCase() === "verified"
+      : undefined,
     fetchConfig,
     scrapeMethod: get("scrape_method") || null,
     scrapeUrl: get("scrape_url") || null,
@@ -594,7 +641,7 @@ function buildCsvConfig(
       backendLpa: get("backend_pay_inr_lpa") || null,
       aiEngineerLpa: get("ai_engineer_pay_inr_lpa") || null,
     },
-  };
+  }) as Record<string, unknown>;
 }
 
 /**
@@ -796,16 +843,36 @@ export function importSourcesFromCsv(
         } catch {
           // Replace malformed config with the imported metadata.
         }
+        const wasArchived = existingConfig.archived === true;
+        const mergedConfig: Record<string, unknown> = {
+          ...existingConfig,
+          ...config,
+        };
+        if (wasArchived && shouldEnable) {
+          // Re-import explicitly re-enables an archived source: clear the
+          // archive marker so it is visible/schedulable again.
+          mergedConfig.archived = false;
+          delete mergedConfig.archivedAt;
+        }
         tx.update(jobSources)
           .set({
             sourceType,
             sourceIdentifier,
             displayName: companyName,
             baseUrl: effectiveBaseUrl,
-            configJson: JSON.stringify({ ...existingConfig, ...config }),
+            configJson: JSON.stringify(mergedConfig),
             enabled: shouldEnable,
             refreshIntervalMinutes,
             healthState: shouldEnable ? "untested" : "paused",
+            // The CSV row is a fresh configuration: do not keep stale failure
+            // counters/error text or conditional-request validators, and make
+            // sure a previously rejected/pending source is schedulable again.
+            consecutiveFailures: 0,
+            lastErrorCode: null,
+            lastErrorDetail: null,
+            lastEtag: null,
+            lastModified: null,
+            approvalStatus: shouldEnable ? "approved" : "pending",
             updatedAt: nowIso,
           })
           .where(eq(jobSources.id, existing.id))

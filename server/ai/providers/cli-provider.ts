@@ -54,6 +54,10 @@ function getEffectivePathValue(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 function buildSafeChildEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  // HOME/XDG are intentionally preserved so locally installed CLIs can read
+  // their own authentication state. Untrusted job/resume text therefore must
+  // not be able to drive tools: presets below disable tools/sandbox where the
+  // CLI supports it, and unrestricted CLIs require explicit opt-in.
   const allowedKeys = [
     "PATH",
     "HOME",
@@ -71,6 +75,7 @@ function buildSafeChildEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.Process
     "APPDATA",
     "LOCALAPPDATA",
     "USERPROFILE",
+    "PATHEXT",
     "SystemRoot",
     "COMSPEC",
   ];
@@ -117,14 +122,23 @@ export function tokenizeArgsTemplate(template: string): string[] {
   let quote: '"' | "'" | null = null;
   let escaping = false;
 
-  for (const ch of template.trim()) {
+  for (let index = 0; index < template.length; index++) {
+    const ch = template[index];
     if (escaping) {
       current += ch;
       escaping = false;
       continue;
     }
     if (ch === "\\" && quote !== "'") {
-      escaping = true;
+      const next = template[index + 1];
+      // POSIX escaping only applies where a backslash is actually meaningful.
+      // Windows paths like C:\tools\agent.exe use backslashes as separators and
+      // must survive unchanged outside quotes.
+      if (next !== undefined && (next === quote || next === "\\" || next === '"' || next === "'" || /\s/.test(next))) {
+        escaping = true;
+        continue;
+      }
+      current += ch;
       continue;
     }
     if (quote) {
@@ -149,10 +163,10 @@ export function tokenizeArgsTemplate(template: string): string[] {
     current += ch;
   }
 
-  if (escaping || quote !== null) {
+  if (quote !== null) {
     throw new AiProviderError(
       "PROVIDER_NOT_CONFIGURED",
-      "CLI arguments template contains an unclosed quote or trailing escape."
+      "CLI arguments template contains an unclosed quote."
     );
   }
 
@@ -197,6 +211,25 @@ function buildCliCommandAndArgs(
     return { command, args };
   }
 
+  // Presets below are intentionally restricted so untrusted job/resume text
+  // cannot drive file writes or arbitrary shell commands in a headless run.
+  // - claude: no tools at all.
+  // - codex: read-only sandbox + no approval prompts.
+  // - opencode: read-only "plan" agent (edit denied).
+  // - gemini: sandboxed execution when the CLI supports it.
+  // Presets without a reliable non-interactive restriction (`agy`, `custom`)
+  // require an explicit opt-in because the user is choosing an arbitrary
+  // agentic CLI.
+  if (provider === "agy" || provider === "custom") {
+    if (process.env.AI_ALLOW_UNRESTRICTED_CLI !== "1") {
+      throw new AiProviderError(
+        "PROVIDER_NOT_CONFIGURED",
+        `Provider '${provider}' cannot be sandboxed automatically in headless mode. Configure a CLI arguments template that disables tools/writes, or set AI_ALLOW_UNRESTRICTED_CLI=1 to explicitly accept the risk.`,
+        { retryable: false }
+      );
+    }
+  }
+
   switch (provider) {
     case "claude": {
       const args = ["-p", "--output-format", "json", "--tools", "", "--no-session-persistence"];
@@ -206,7 +239,12 @@ function buildCliCommandAndArgs(
       return { command, args };
     }
     case "codex": {
-      const args = ["exec", "--skip-git-repo-check", "--sandbox", "read-only"];
+      const args = [
+        "exec",
+        "--skip-git-repo-check",
+        "--sandbox",
+        "read-only",
+      ];
       if (model) {
         args.push("--model", model);
       }
@@ -214,14 +252,14 @@ function buildCliCommandAndArgs(
       return { command, args };
     }
     case "opencode": {
-      const args = ["run", "--format", "json"];
+      const args = ["run", "--format", "json", "--agent", "plan", "--archived"];
       if (model) {
         args.push("--model", model);
       }
       return { command, args };
     }
     case "gemini": {
-      const args = ["--output-format", "json"];
+      const args = ["--output-format", "json", "--sandbox"];
       if (model) {
         args.push("--model", model);
       }
@@ -318,6 +356,13 @@ function isExecutableOnPath(command: string, env: NodeJS.ProcessEnv = process.en
   if (!resolved) return false;
   if (isDesktopAppBundleTarget(resolved)) return false;
   return true;
+}
+
+export function isWindowsBatchScript(
+  executablePath: string,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  return platform === "win32" && /\.(?:cmd|bat)$/i.test(executablePath);
 }
 
 function assertHeadlessCliExecutable(
@@ -442,8 +487,16 @@ export class CliLlmProvider implements LlmProvider {
         Boolean(this.config.cliArgsTemplate.trim())
       );
 
+      // Node cannot CreateProcess a `.cmd`/`.bat` shim directly. Resolve the
+      // detected PATH entry first so detection and execution agree, then let
+      // the spawn layer use a shell only for Windows batch shims.
+      const spawnCommand =
+        process.platform === "win32"
+          ? (resolveExecutablePath(command) ?? command)
+          : command;
+
       const { stdout, stderr, exitCode, timedOut, cancelled } = await this.runSubprocess(
-        command,
+        spawnCommand,
         args,
         workDir,
         prompt,
@@ -524,7 +577,7 @@ export class CliLlmProvider implements LlmProvider {
       try {
         child = this.spawnImpl(command, args, {
           cwd,
-          shell: false,
+          shell: isWindowsBatchScript(command),
           windowsHide: true,
           env: buildSafeChildEnv(),
           stdio: ["pipe", "pipe", "pipe"],
@@ -549,14 +602,37 @@ export class CliLlmProvider implements LlmProvider {
       let stderrBytes = 0;
 
       const terminateChild = () => {
-        if (!child.killed) {
+        if (settled) return;
+        // `child.killed` only means a signal was sent, not that the process
+        // exited. Escalate on a timer anchored to exit state instead.
+        try {
           child.kill("SIGTERM");
-          killTimer = setTimeout(() => {
-            if (!child.killed) {
-              child.kill("SIGKILL");
-            }
-          }, KILL_GRACE_MS);
+        } catch {
+          // Process may have already exited.
         }
+        if (killTimer) return;
+        killTimer = setTimeout(() => {
+          if (settled) return;
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Process may have already exited.
+          }
+          // Last-resort settlement so a broken stdio/close path can never hang
+          // the caller (and its temp dir cleanup) forever.
+          killTimer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve({
+              stdout: Buffer.concat(stdoutChunks, stdoutBytes).toString("utf8"),
+              stderr: Buffer.concat(stderrChunks, stderrBytes).toString("utf8"),
+              exitCode: null,
+              timedOut,
+              cancelled,
+            });
+          }, KILL_GRACE_MS);
+        }, KILL_GRACE_MS);
       };
 
       const timeoutTimer = setTimeout(() => {

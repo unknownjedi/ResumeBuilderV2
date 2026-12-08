@@ -87,14 +87,16 @@ export const ApplyBankEntrySchema = z
 /**
  * Stable comparison key for questions: case/punctuation-insensitive so
  * "Why this company?" and "why  this company" dedupe to the same entry.
+ * Unicode-aware: letters, numbers and combining marks from any script are
+ * preserved instead of collapsing non-Latin questions to an empty key.
  */
 export function normalizeBankQuestion(question: string): string {
   return question
+    .normalize("NFKC")
     .toLowerCase()
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
+    .replace(/[^\p{L}\p{N}\p{M}]+/gu, " ")
+    .trim()
+    .replace(/\s+/g, " ");
 }
 
 function parseTags(tagsJson: string | null | undefined): string[] {

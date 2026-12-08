@@ -18,8 +18,22 @@ interface YBand {
 }
 
 const CORE_ATS_SECTIONS = ["experience", "skills", "education"] as const;
-const DATE_OR_LOCATION_SHORT_RE =
-  /^(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{4}|(?:19|20)\d{2}|present|current|remote|hybrid|onsite|[\d/.\-\s–—]+(?:present|current|\d{4})|[^,]{2,20},\s*[A-Z]{2})$/i;
+
+const DATE_YEAR = "(?:19|20)\\d{2}";
+const DATE_MONTH =
+  "(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\\.?";
+const DATE_MONTH_YEAR = `(?:${DATE_MONTH}\\s+(?:${DATE_YEAR}|'?\\d{2})|\\d{1,2}[/.]${DATE_YEAR})`;
+const DATE_ISO_MONTH = `${DATE_YEAR}[-/.]\\d{1,2}`;
+const DATE_POINT = `(?:${DATE_MONTH_YEAR}|${DATE_ISO_MONTH}|${DATE_YEAR}|present|current|now|remote|hybrid|on[- ]?site|onsite)`;
+const DATE_RANGE_RE = new RegExp(
+  `^${DATE_POINT}\\s*(?:-|–|—|to|through|until)\\s*${DATE_POINT}$`,
+  "i"
+);
+const DATE_POINT_ONLY_RE = new RegExp(`^${DATE_POINT}$`, "i");
+const REMOTE_META_RE =
+  /^(?:remote|hybrid|on[- ]?site)(?:\s*[-–—/]\s*(?:worldwide|global|anywhere))?(?:\s*\([^)]*\))?$/i;
+const LOCATION_SHORT_RE =
+  /^[^,]{2,24},\s*(?:[A-Z]{2}|(?:United States|USA|Canada|India|United Kingdom|UK|Germany|France|Netherlands|Singapore|Ireland|Spain|Japan|Switzerland|Sweden|Poland|Brazil|Mexico|Australia|Remote))$/;
 
 function normalizeForMatch(raw: string): string {
   return raw
@@ -82,10 +96,13 @@ function groupItemsIntoYBands(
 
 function isLikelyRightAlignedMeta(text: string): boolean {
   const trimmed = text.trim();
-  if (trimmed.length <= 28 && DATE_OR_LOCATION_SHORT_RE.test(trimmed)) {
+  if (trimmed.length > 36) return false;
+  const normalized = trimmed.replace(/\s+/g, " ");
+  if (DATE_RANGE_RE.test(normalized) || DATE_POINT_ONLY_RE.test(normalized)) {
     return true;
   }
-  return false;
+  if (REMOTE_META_RE.test(normalized)) return true;
+  return LOCATION_SHORT_RE.test(normalized);
 }
 
 /**

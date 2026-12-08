@@ -1,3 +1,4 @@
+import dns from "node:dns/promises";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -131,6 +132,59 @@ export function assertNavigableHttpUrl(input: string | URL): URL {
 }
 
 /**
+ * Resolves the URL hostname and rejects it when any resolved address is in a
+ * loopback/private/link-local/metadata range. Literal IP hosts are already
+ * handled by `assertNavigableHttpUrl`; this covers DNS-based tricks such as
+ * `127-0-0-1.nip.io` and rebinding hostnames on subresource/redirect fetches.
+ */
+async function assertPubliclyResolvableUrl(
+  input: string | URL,
+  hostCache: Map<string, Promise<void>>
+): Promise<URL> {
+  const parsed = assertNavigableHttpUrl(input);
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, "").trim().toLowerCase();
+
+  // Literal IPs were validated synchronously above; nothing to resolve.
+  if (net.isIP(hostname) !== 0) return parsed;
+
+  let pending = hostCache.get(hostname);
+  if (!pending) {
+    pending = (async () => {
+      let addresses: Array<{ address: string }>;
+      try {
+        addresses = await dns.lookup(hostname, { all: true, verbatim: true });
+      } catch (err) {
+        throw new RenderedHtmlNavigationError(
+          `Rendered HTML hostname could not be resolved.${
+            err instanceof Error ? ` (${err.message})` : ""
+          }`
+        );
+      }
+
+      if (addresses.length === 0) {
+        throw new RenderedHtmlNavigationError(
+          "Rendered HTML hostname did not resolve to any address."
+        );
+      }
+
+      for (const entry of addresses) {
+        if (isPrivateOrReservedIp(entry.address)) {
+          throw new RenderedHtmlNavigationError(
+            "Rendered HTML hostname resolves to a private or reserved address."
+          );
+        }
+      }
+    })();
+    hostCache.set(hostname, pending);
+    // A rejected lookup must not be cached forever.
+    pending.catch(() => hostCache.delete(hostname));
+  }
+
+  await pending;
+  return parsed;
+}
+
+/**
  * Fetches a JavaScript-rendered page with headless Playwright Chromium and
  * returns the post-render DOM HTML. The browser launch path mirrors
  * `server/documents/resume-renderer.ts` (`PLAYWRIGHT_BROWSERS_PATH`, the app
@@ -141,6 +195,7 @@ export async function renderHtmlWithPlaywright(
   options: RenderHtmlWithPlaywrightOptions = {}
 ): Promise<string> {
   const targetUrl = assertNavigableHttpUrl(url);
+  await assertPubliclyResolvableUrl(targetUrl, new Map());
   const label = options.label ?? "rendered HTML scraping";
   const timeoutMs = clampTimeout(
     options.timeoutMs,
@@ -207,20 +262,37 @@ export async function renderHtmlWithPlaywright(
       page.setDefaultTimeout(timeoutMs);
       page.setDefaultNavigationTimeout(timeoutMs);
 
-      // Re-check every main-frame navigation (including redirect hops) so the
-      // browser cannot be bounced from a public URL to a loopback/private host.
-      const mainFrame = page.mainFrame();
-      await page.route("**/*", (route) => {
+      // Every network request (main-frame navigation, redirect hops, iframes
+      // and subresources) is checked against literal and DNS-resolved private
+      // ranges so the browser cannot be bounced to loopback/private/metadata
+      // hosts such as `127-0-0-1.nip.io`.
+      const hostChecks = new Map<string, Promise<void>>();
+      await page.route("**/*", async (route) => {
         const request = route.request();
-        if (request.isNavigationRequest() && request.frame() === mainFrame) {
-          try {
-            assertNavigableHttpUrl(request.url());
-          } catch {
-            return route.abort();
-          }
+        let requestUrl: URL;
+        try {
+          requestUrl = new URL(request.url());
+        } catch {
+          return route.abort();
+        }
+
+        if (requestUrl.protocol !== "http:" && requestUrl.protocol !== "https:") {
+          // data:/blob: subresources are local to the page; allow the initial
+          // about:blank document but block file:/ftp:/... navigations.
+          if (requestUrl.protocol === "about:") return route.continue();
+          if (request.isNavigationRequest()) return route.abort();
+          return route.continue();
+        }
+
+        try {
+          await assertPubliclyResolvableUrl(requestUrl, hostChecks);
+        } catch {
+          return route.abort();
         }
         return route.continue();
       });
+
+      await assertPubliclyResolvableUrl(targetUrl, hostChecks);
 
       const deadline = Date.now() + timeoutMs;
       const remaining = () => Math.max(0, deadline - Date.now());

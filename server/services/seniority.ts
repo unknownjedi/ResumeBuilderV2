@@ -115,8 +115,13 @@ export function extractYearsExperienceRange(
       high <= MAX_PLAUSIBLE_YEARS
     ) {
       // Skip obvious non-experience phrases like "last 5 to 10 years in business"
-      const fullSnippet = match[0].toLowerCase();
-      if (/in business|founded|history/.test(fullSnippet)) continue;
+      const snippetStart = Math.max(0, (match.index ?? 0) - 40);
+      const fullSnippet = combined
+        .slice(snippetStart, (match.index ?? 0) + match[0].length + 40)
+        .toLowerCase();
+      if (/in business|founded|history|company age|serving/.test(fullSnippet)) {
+        continue;
+      }
       mins.push(low);
       maxs.push(high);
       signals.push(`years_range:${low}-${high}`);
@@ -130,8 +135,8 @@ export function extractYearsExperienceRange(
     if (!rawNum) continue;
     const val = Number(rawNum);
     if (Number.isInteger(val) && val >= 0 && val <= MAX_PLAUSIBLE_YEARS) {
-      const start = Math.max(0, (match.index ?? 0) - 24);
-      const context = combined.slice(start, (match.index ?? 0) + match[0].length + 24).toLowerCase();
+      const start = Math.max(0, (match.index ?? 0) - 40);
+      const context = combined.slice(start, (match.index ?? 0) + match[0].length + 40).toLowerCase();
       if (/company|founded|in business|industry leader|over \d+ years of serving/.test(context)) {
         continue;
       }

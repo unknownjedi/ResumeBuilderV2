@@ -89,6 +89,7 @@ import {
 } from "./api";
 import { AtsMeterBar } from "./ats-meter-bar";
 import { MasterBulletPickerDrawer } from "./master-bullet-picker-drawer";
+import { canUseKeepalive, deriveClaimUserEditedState } from "./save-utils";
 import {
   buildClientResumePreviewHtml,
   estimateResumePages,
@@ -364,14 +365,6 @@ function createStableClaimId(fallbackIndex: number): string {
     return `claim-${crypto.randomUUID()}`;
   }
   return `claim-${fallbackIndex}-${Math.random().toString(36).slice(2, 8)}`;
-}
-
-function hasEmptyBulletText(content: StructuredResumeContent): boolean {
-  return content.sections.some((section) =>
-    section.entries.some((entry) =>
-      entry.bullets.some((bullet) => !bullet.text.trim())
-    )
-  );
 }
 
 function SortableSectionCard({
@@ -924,6 +917,9 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
   >([]);
   const [masterPickerExcludedKeys, setMasterPickerExcludedKeys] =
     React.useState<string[]>([]);
+  const [masterPickerError, setMasterPickerError] = React.useState<
+    string | null
+  >(null);
   const [loadingMasterBullets, setLoadingMasterBullets] = React.useState(false);
 
   const [pdfPreviewBytes, setPdfPreviewBytes] =
@@ -946,6 +942,11 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
   const undoCoalesceRef = React.useRef<{ key: string; at: number } | null>(
     null
   );
+  const saveSequenceRef = React.useRef(0);
+  const saveChainRef = React.useRef<Promise<void>>(Promise.resolve());
+  const persistSnapshotRef = React.useRef<
+    (snapshot: StudioSnapshot) => Promise<boolean>
+  >(async () => false);
 
   const applyDraftPayload = React.useCallback((loaded: ResumeDraftDetail) => {
     setDraft(loaded);
@@ -1019,6 +1020,7 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       if (isDirtyRef.current) {
         e.preventDefault();
+        e.returnValue = "";
       }
     };
     window.addEventListener("beforeunload", onBeforeUnload);
@@ -1028,56 +1030,107 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
         clearTimeout(autosaveTimerRef.current);
         autosaveTimerRef.current = null;
       }
-      if (isDirtyRef.current && latestSnapshotRef.current) {
-        const snap = latestSnapshotRef.current;
-        isDirtyRef.current = false;
-        void fetch(`/api/resumes/${encodeURIComponent(draftId)}`, {
-          method: "PATCH",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json",
-          },
-          body: JSON.stringify({
-            structuredContent: sanitizeStructuredContentForApi(
-              snap.structuredContent
-            ),
-            templateSettings: snap.templateSettings,
-          }),
-          keepalive: true,
-        }).catch(() => undefined);
-      }
+      const snap = latestSnapshotRef.current;
+      if (!isDirtyRef.current || !snap) return;
+      const body = JSON.stringify({
+        structuredContent: sanitizeStructuredContentForApi(
+          snap.structuredContent
+        ),
+        templateSettings: snap.templateSettings,
+      });
+      // Keepalive keeps the request alive across unload, but browsers cap the
+      // body at 64 KiB. A larger resume must not be sent with keepalive because
+      // the request would fail silently; the beforeunload prompt above warns
+      // the user, and SPA navigation can still finish a normal save.
+      const keepalive = canUseKeepalive(body);
+      void fetch(`/api/resumes/${encodeURIComponent(draftId)}`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body,
+        keepalive,
+      })
+        .then((response) => {
+          if (!response.ok) {
+            throw new Error(
+              `Unload save failed with HTTP ${response.status}.`
+            );
+          }
+          if (latestSnapshotRef.current === snap) {
+            isDirtyRef.current = false;
+          }
+        })
+        .catch((err: unknown) => {
+          // Keep the dirty flag set: the beforeunload prompt already warned the
+          // user, and a successful navigation may still trigger a normal save.
+          console.warn(
+            "Resume save on unload failed; unsaved edits may be lost.",
+            err
+          );
+        });
     };
   }, [draftId]);
 
   const persistSnapshot = React.useCallback(
-    async (snapshot: StudioSnapshot) => {
-      setSaveStatus("saving");
-      try {
-        const updated = await updateResumeDraft(draftId, {
-          structuredContent: sanitizeStructuredContentForApi(
-            snapshot.structuredContent
-          ),
-          templateSettings: snapshot.templateSettings,
-        });
-        setDraft(updated);
-        setServerPreviewHtml(updated.renderedPreviewHtml);
-        if (latestSnapshotRef.current === snapshot) {
+    (snapshot: StudioSnapshot): Promise<boolean> => {
+      const sequence = saveSequenceRef.current + 1;
+      saveSequenceRef.current = sequence;
+      const run = async (): Promise<boolean> => {
+        setSaveStatus("saving");
+        try {
+          const updated = await updateResumeDraft(draftId, {
+            structuredContent: sanitizeStructuredContentForApi(
+              snapshot.structuredContent
+            ),
+            templateSettings: snapshot.templateSettings,
+          });
+          // A newer save was queued while this one ran; its content is newer,
+          // so ignore this response instead of applying stale state.
+          if (sequence !== saveSequenceRef.current) return true;
+          if (latestSnapshotRef.current !== snapshot) return true;
+          setDraft(updated);
+          setServerPreviewHtml(updated.renderedPreviewHtml);
           isDirtyRef.current = false;
           setSaveStatus("saved");
+          return true;
+        } catch (err) {
+          if (sequence !== saveSequenceRef.current) return false;
+          isDirtyRef.current = true;
+          setSaveStatus("error");
+          toast({
+            title: "Autosave failed",
+            description:
+              err instanceof Error ? err.message : "Could not save changes.",
+            tone: "danger",
+          });
+          if (!autosaveTimerRef.current) {
+            autosaveTimerRef.current = setTimeout(() => {
+              autosaveTimerRef.current = null;
+              const latest = latestSnapshotRef.current;
+              if (latest && isDirtyRef.current) {
+                void persistSnapshotRef.current(latest);
+              }
+            }, 3000);
+          }
+          return false;
         }
-      } catch (err) {
-        isDirtyRef.current = true;
-        setSaveStatus("error");
-        toast({
-          title: "Autosave failed",
-          description:
-            err instanceof Error ? err.message : "Could not save changes.",
-          tone: "danger",
-        });
-      }
+      };
+      // Serialize writes so an older request can never land after a newer one.
+      const queued = saveChainRef.current.then(run, run);
+      saveChainRef.current = queued.then(
+        () => undefined,
+        () => undefined
+      );
+      return queued;
     },
     [draftId, toast]
   );
+
+  React.useEffect(() => {
+    persistSnapshotRef.current = persistSnapshot;
+  }, [persistSnapshot]);
 
   const scheduleAutosave = React.useCallback(
     (
@@ -1111,15 +1164,12 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
         clearTimeout(autosaveTimerRef.current);
         autosaveTimerRef.current = null;
       }
-      // An unsaved, freshly-added bullet starts empty. Wait until it has text
-      // before persisting; otherwise the server correctly rejects an empty
-      // bullet and the user gets a confusing autosave error.
-      if (hasEmptyBulletText(nextSnapshot.structuredContent)) {
-        return;
-      }
+      // Empty bullets are stripped by sanitizeStructuredContentForApi before
+      // the request, so a bullet being retyped must not block autosave.
       autosaveTimerRef.current = setTimeout(() => {
         autosaveTimerRef.current = null;
-        void persistSnapshot(nextSnapshot);
+        const latest = latestSnapshotRef.current;
+        if (latest) void persistSnapshot(latest);
       }, 500);
     },
     [persistSnapshot]
@@ -1296,21 +1346,18 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
     setSavingClaim(true);
     try {
       if (autosaveTimerRef.current || isDirtyRef.current) {
-        if (autosaveTimerRef.current) {
-          clearTimeout(autosaveTimerRef.current);
-          autosaveTimerRef.current = null;
-        }
-        isDirtyRef.current = false;
-        await updateResumeDraft(draftId, {
-          structuredContent: sanitizeStructuredContentForApi(structuredContent),
-          templateSettings,
-        });
+        await flushPendingSave();
       }
+
+      const effectiveEditedState = deriveClaimUserEditedState(
+        nextVerificationStatus,
+        nextEditedState
+      );
 
       const updated = await updateResumeClaim(draftId, evidenceTarget.claimId, {
         text: evidenceTarget.text,
         verificationStatus: nextVerificationStatus as VerificationStatus,
-        userEditedState: nextEditedState,
+        userEditedState: effectiveEditedState,
         evidenceRefs: nextRefs.map((ref) => ({
           factType: ref.factType,
           factId: ref.factId,
@@ -1326,7 +1373,7 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
               ...prev,
               evidenceRefs: nextRefs,
               verificationStatus: nextVerificationStatus,
-              userEditedState: nextEditedState,
+              userEditedState: effectiveEditedState,
             }
           : null
       );
@@ -1395,15 +1442,7 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
     if (!structuredContent || !templateSettings) return;
     setCreatingVersion(true);
     try {
-      if (autosaveTimerRef.current) {
-        clearTimeout(autosaveTimerRef.current);
-        autosaveTimerRef.current = null;
-        isDirtyRef.current = false;
-      }
-      await updateResumeDraft(draftId, {
-        structuredContent: sanitizeStructuredContentForApi(structuredContent),
-        templateSettings,
-      });
+      await flushPendingSave();
       const res = await createResumeVersion(draftId);
       setDraft((prev) =>
         prev
@@ -1469,15 +1508,7 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
     setExportingFormat(format);
     setPdfMissingNotice(null);
     try {
-      if (autosaveTimerRef.current) {
-        clearTimeout(autosaveTimerRef.current);
-        autosaveTimerRef.current = null;
-        isDirtyRef.current = false;
-      }
-      await updateResumeDraft(draftId, {
-        structuredContent: sanitizeStructuredContentForApi(structuredContent),
-        templateSettings,
-      });
+      await flushPendingSave();
 
       const res = await exportResumeDraft(draftId, format);
       if (res.downloadUrl) {
@@ -1529,11 +1560,22 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
           return def?.id ?? "";
         });
       })
-      .catch(() => undefined);
+      .catch((err) => {
+        if (!active) return;
+        const message =
+          err instanceof Error ? err.message : "Could not load personas.";
+        // Persona exclusions cannot be trusted without the persona list, so
+        // surface the failure instead of silently offering excluded bullets.
+        toast({
+          title: "Could not load role personas",
+          description: message,
+          tone: "danger",
+        });
+      });
     return () => {
       active = false;
     };
-  }, []);
+  }, [toast]);
 
   // Debounced Generated PDF Preview fetch whenever in PDF mode
   React.useEffect(() => {
@@ -1602,23 +1644,17 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
   const flushPendingSave = React.useCallback(async () => {
     const snapshot = latestSnapshotRef.current;
     if (!snapshot) return;
-    if (autosaveTimerRef.current || isDirtyRef.current) {
-      if (autosaveTimerRef.current) {
-        clearTimeout(autosaveTimerRef.current);
-        autosaveTimerRef.current = null;
-      }
-      await updateResumeDraft(draftId, {
-        structuredContent: sanitizeStructuredContentForApi(
-          snapshot.structuredContent
-        ),
-        templateSettings: snapshot.templateSettings,
-      });
-      if (latestSnapshotRef.current === snapshot) {
-        isDirtyRef.current = false;
-        setSaveStatus("saved");
-      }
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
     }
-  }, [draftId]);
+    // Queue behind any in-flight autosave and surface failures so callers do
+    // not proceed (export, version, ATS) with unsaved local content.
+    const saved = await persistSnapshot(snapshot);
+    if (!saved) {
+      throw new Error("Could not save the latest changes. Try again.");
+    }
+  }, [persistSnapshot]);
 
   const handleEvaluateAts = async () => {
     setEvaluatingAts(true);
@@ -1699,11 +1735,7 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
     if (!currentSnapshot) {
       throw new Error("Resume draft is still loading. Try again.");
     }
-    if (autosaveTimerRef.current) {
-      clearTimeout(autosaveTimerRef.current);
-      autosaveTimerRef.current = null;
-      isDirtyRef.current = false;
-    }
+    await flushPendingSave();
     const normalized = reindexStructuredContent(nextContent);
     const updated = await applyGroundedAiResumeUpdate(
       draftId,
@@ -1720,25 +1752,41 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
     entryLabel: string
   ) => {
     setMasterPickerTarget({ sectionId, entryId, entryLabel });
+    setMasterPickerError(null);
     setLoadingMasterBullets(true);
     try {
-      const personaId = selectedPersonaId || draft?.personaId || "";
+      let personaId = selectedPersonaId || draft?.personaId || "";
+      if (!personaId) {
+        // The mount-time persona load may have failed silently; resolve the
+        // default here so persona exclusions are never skipped.
+        const personaList = await listPersonas();
+        const enabled = personaList.filter((p) => p.enabled);
+        personaId = (enabled.find((p) => p.isDefault) ?? enabled[0])?.id ?? "";
+      }
       const [profileRes, variantsRes, excludedKeys] = await Promise.all([
         careerProfilePayload
           ? Promise.resolve(careerProfilePayload)
           : getCareerProfile(),
         bulletVariants.length > 0
           ? Promise.resolve(bulletVariants)
-          : listBulletVariants().catch(() => [] as BulletVariantItem[]),
-        getPersonaExcludedItemKeys(personaId).catch(() => [] as string[]),
+          : listBulletVariants(),
+        getPersonaExcludedItemKeys(personaId),
       ]);
       setCareerProfilePayload(profileRes);
       setBulletVariants(variantsRes);
       setMasterPickerExcludedKeys(excludedKeys);
     } catch (err) {
+      // Fail closed: without the exclusion list we cannot tell which items are
+      // hidden for this persona, so do not offer any bullets.
+      const message =
+        err instanceof Error ? err.message : "Request failed.";
+      setMasterPickerError(message);
+      setBulletVariants([]);
+      setCareerProfilePayload(null);
+      setMasterPickerExcludedKeys([]);
       toast({
         title: "Could not load Master Resume bullets",
-        description: err instanceof Error ? err.message : "Request failed.",
+        description: message,
         tone: "danger",
       });
     } finally {
@@ -1821,13 +1869,9 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
 
   const handleRetailorWithPersona = async () => {
     if (!draft?.jobId || !selectedPersonaId) return;
-    if (autosaveTimerRef.current) {
-      clearTimeout(autosaveTimerRef.current);
-      autosaveTimerRef.current = null;
-    }
-    isDirtyRef.current = false;
     setRetailoringPersona(true);
     try {
+      await flushPendingSave();
       const updated = await tailorResumeForJob(draft.jobId, {
         searchProfileId: draft.searchProfileId,
         personaId: selectedPersonaId,
@@ -3163,6 +3207,7 @@ export function ResumeStudio({ draftId }: { draftId: string }) {
         profile={careerProfilePayload}
         bulletVariants={bulletVariants}
         loading={loadingMasterBullets}
+        error={masterPickerError}
         onInsertBullet={handleInsertMasterBullet}
       />
 

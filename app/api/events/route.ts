@@ -70,9 +70,19 @@ export async function GET(req: Request): Promise<Response> {
     );
   }
 
-  const sqlite = getSqlite();
+  let sqlite = getSqlite();
   const encoder = new TextEncoder();
-  const rawLastEventId = req.headers.get("last-event-id")?.trim();
+  // A newly elected leader resumes from the cursor it persisted; the client
+  // sends it as a query parameter because EventSource cannot set headers on a
+  // fresh connection. The Last-Event-ID header still wins when present.
+  const headerLastEventId = req.headers.get("last-event-id")?.trim();
+  const queryLastEventId = new URL(req.url).searchParams
+    .get("lastEventId")
+    ?.trim();
+  const rawLastEventId =
+    headerLastEventId && headerLastEventId !== ""
+      ? headerLastEventId
+      : queryLastEventId;
 
   let pollTimer: NodeJS.Timeout | undefined;
   let heartbeatTimer: NodeJS.Timeout | undefined;
@@ -117,6 +127,19 @@ export async function GET(req: Request): Promise<Response> {
       const oldestId = getOldestEventId(sqlite);
       let cursor = latestId;
 
+      const emitReset = (reason: string) => {
+        const resetCursor =
+          sqlite.open ? getLatestEventId(sqlite) : 0;
+        cursor = resetCursor;
+        enqueueText(
+          formatSseMessage(
+            "reset",
+            { cursor: resetCursor, reason },
+            resetCursor
+          )
+        );
+      };
+
       if (rawLastEventId !== undefined && rawLastEventId !== "") {
         const parsedId = Number(rawLastEventId);
         const isInvalidCursor =
@@ -152,20 +175,83 @@ export async function GET(req: Request): Promise<Response> {
       }
 
       let polling = false;
+      let pollFailures = 0;
       pollTimer = setInterval(() => {
         if (closed || polling) return;
         polling = true;
         try {
+          // Restore/reset closes and replaces the process database handle. Do
+          // not keep polling a closed handle: tell the client to re-sync and
+          // end the stream so EventSource reconnects against the new database.
+          if (!sqlite.open) {
+            enqueueText(
+              formatSseMessage(
+                "reset",
+                { cursor: 0, reason: "database_closed" },
+                0
+              )
+            );
+            cleanup();
+            return;
+          }
+          const liveSqlite = getSqlite();
+          if (liveSqlite !== sqlite) {
+            sqlite = liveSqlite;
+            emitReset("database_replaced");
+            return;
+          }
+
           const events: TaskEvent[] = listEventsAfter(sqlite, cursor, 200);
+          pollFailures = 0;
+
+          // Retention pruning may delete events a connected client has not
+          // consumed yet. If the first retained event skips sequence numbers,
+          // signal a reset instead of silently dropping the gap.
+          if (events.length > 0 && events[0].id > cursor + 1) {
+            emitReset("events_pruned");
+            return;
+          }
+
           for (const ev of events) {
             enqueueText(formatSseMessage(ev.eventType, ev, ev.id));
             cursor = ev.id;
           }
+
+          if (events.length === 0) {
+            const oldest = getOldestEventId(sqlite);
+            if (oldest === null && cursor < getLatestEventId(sqlite)) {
+              emitReset("events_pruned");
+            }
+          }
         } catch (err) {
+          pollFailures += 1;
           logger.warn("sse.poll_error", "Error polling task_events stream.", {
             errorCode: "SSE_POLL_ERROR",
-            meta: { reason: err instanceof Error ? err.message : "unknown" },
+            meta: {
+              reason: err instanceof Error ? err.message : "unknown",
+              consecutiveFailures: pollFailures,
+            },
           });
+
+          // A transient failure may just be a handle that was replaced under
+          // us; reopen and re-arm the cursor. Persistent failures end the
+          // stream so EventSource reconnects instead of the UI staying
+          // "connected" to a dead poller.
+          try {
+            const recoveredSqlite = getSqlite();
+            if (recoveredSqlite !== sqlite && recoveredSqlite.open) {
+              sqlite = recoveredSqlite;
+              emitReset("database_replaced");
+              pollFailures = 0;
+              return;
+            }
+          } catch {
+            // Recovery failed; fall through to the failure threshold.
+          }
+          if (pollFailures >= 3) {
+            emitReset("poll_failed");
+            cleanup();
+          }
         } finally {
           polling = false;
         }

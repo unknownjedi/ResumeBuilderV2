@@ -196,6 +196,7 @@ export function DiscoverWorkbench({
   const selectedJobIdRef = React.useRef<string | null>(selectedJobId);
   const drawerOpenRef = React.useRef<boolean>(drawerOpen);
   const jobsRefreshTimerRef = React.useRef<number | null>(null);
+  const jobsRequestIdRef = React.useRef(0);
 
   React.useEffect(() => {
     selectedJobIdRef.current = selectedJobId;
@@ -234,6 +235,7 @@ export function DiscoverWorkbench({
 
   const fetchJobs = React.useCallback(
     async (quiet = false) => {
+      const requestId = ++jobsRequestIdRef.current;
       if (!quiet) {
         setLoading(true);
       }
@@ -250,6 +252,7 @@ export function DiscoverWorkbench({
           matchStatus: matchStatusFilter,
           limit: 100,
         });
+        if (requestId !== jobsRequestIdRef.current) return;
         setJobs(res.items);
         setTotalJobs(res.total);
         setPendingDuplicateCount(res.pendingDuplicateCount);
@@ -257,11 +260,12 @@ export function DiscoverWorkbench({
           setSourceOptions(res.sources);
         }
       } catch (err) {
+        if (requestId !== jobsRequestIdRef.current) return;
         setLoadError(
           err instanceof Error ? err.message : "Could not load jobs."
         );
       } finally {
-        setLoading(false);
+        if (requestId === jobsRequestIdRef.current) setLoading(false);
       }
     },
     [
@@ -277,51 +281,13 @@ export function DiscoverWorkbench({
   );
 
   React.useEffect(() => {
-    let active = true;
-    listJobs({
-      q: debouncedQuery || undefined,
-      state: stateFilter,
-      sourceId: sourceFilter,
-      workplaceType: workplaceFilter,
-      postedDate: postedDateFilter,
-      sort: sortOption,
-      searchProfileId: activeProfileId,
-      matchStatus: matchStatusFilter,
-      limit: 100,
-    })
-      .then((res) => {
-        if (!active) return;
-        setJobs(res.items);
-        setTotalJobs(res.total);
-        setPendingDuplicateCount(res.pendingDuplicateCount);
-        if (res.sources.length > 0) {
-          setSourceOptions(res.sources);
-        }
-        setLoadError(null);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setLoadError(
-          err instanceof Error ? err.message : "Could not load jobs."
-        );
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [
-    activeProfileId,
-    debouncedQuery,
-    matchStatusFilter,
-    postedDateFilter,
-    sortOption,
-    sourceFilter,
-    stateFilter,
-    workplaceFilter,
-  ]);
+    // Defer past the render commit: fetchJobs flips the loading flag
+    // synchronously, and the request-identity guard discards stale results.
+    const handle = window.setTimeout(() => {
+      void fetchJobs(false);
+    }, 0);
+    return () => window.clearTimeout(handle);
+  }, [fetchJobs]);
 
   const loadDrawerJob = React.useCallback(
     async (jobId: string, quiet = false) => {
@@ -460,9 +426,9 @@ export function DiscoverWorkbench({
       const nextNormalized: UserJobDiscoveryState | null =
         nextState === "active" ? null : nextState;
 
-      // Snapshot list for instant rollback if persistence fails
-      const previousJobs = jobs;
-      const previousDrawerJob = drawerJob;
+      // Capture this row only; a failed action must not revert other rows.
+      const previousIndex = jobs.findIndex((j) => j.id === jobId);
+      const previousItem = previousIndex >= 0 ? jobs[previousIndex] : null;
 
       // 1) Optimistic update
       setPendingStateIds((prev) => ({ ...prev, [jobId]: true }));
@@ -560,10 +526,31 @@ export function DiscoverWorkbench({
           void fetchJobs(true);
         }
       } catch (err) {
-        setJobs(previousJobs);
-        if (previousDrawerJob?.id === jobId) {
-          setDrawerJob(previousDrawerJob);
-        }
+        // Roll back only the affected row; concurrent successful updates and
+        // refreshes for other rows are preserved.
+        setJobs((prev) => {
+          if (prev.some((item) => item.id === jobId)) {
+            return prev.map((item) =>
+              item.id === jobId
+                ? { ...item, userState: prevUserState }
+                : item
+            );
+          }
+          if (!previousItem) return prev;
+          const restored = { ...previousItem, userState: prevUserState };
+          const insertAt =
+            previousIndex >= 0
+              ? Math.min(previousIndex, prev.length)
+              : prev.length;
+          const next = [...prev];
+          next.splice(insertAt, 0, restored);
+          return next;
+        });
+        setDrawerJob((prev) =>
+          prev && prev.id === jobId
+            ? { ...prev, userState: prevUserState }
+            : prev
+        );
         toast({
           title: "Could not update job state",
           description:
@@ -632,17 +619,22 @@ export function DiscoverWorkbench({
   const handleImportedJob = (
     importedJob: JobDetailItem,
     duplicateCandidates: Array<{ id: string }>,
-    exclusion: ImportJobResponseExclusion | null
+    exclusion: ImportJobResponseExclusion | null,
+    duplicateCandidatesCreated = duplicateCandidates.length
   ) => {
+    const duplicateCount = Math.max(
+      duplicateCandidatesCreated,
+      duplicateCandidates.length
+    );
     toast({
       title: "Job imported",
       description: exclusion
         ? `${importedJob.title} was saved but matches a Never Show rule (${exclusion.reason}). It stays hidden unless you open it from Saved/All.`
-        : duplicateCandidates.length > 0
-          ? `${importedJob.title} added with ${duplicateCandidates.length} duplicate suggestion(s). Use Tailor resume next.`
+        : duplicateCount > 0
+          ? `${importedJob.title} added with ${duplicateCount} duplicate suggestion(s). Use Tailor resume next.`
           : `${importedJob.title} — ${importedJob.companyName}. Use Tailor resume or Application & cover letter next.`,
       tone:
-        exclusion || duplicateCandidates.length > 0 ? "warning" : "accent",
+        exclusion || duplicateCount > 0 ? "warning" : "accent",
     });
     setJobLinkInput("");
     void fetchJobs(true);

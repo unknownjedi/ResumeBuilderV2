@@ -38,6 +38,7 @@ export interface MasterBulletPickerDrawerProps {
   profile: CareerProfilePayload | null;
   bulletVariants: BulletVariantItem[];
   loading: boolean;
+  error?: string | null;
   onInsertBullet: (text: string, evidenceRefs: ResumeEvidenceRef[]) => void;
 }
 
@@ -250,6 +251,7 @@ export function MasterBulletPickerDrawer({
   profile,
   bulletVariants,
   loading,
+  error,
   onInsertBullet,
 }: MasterBulletPickerDrawerProps) {
   const [query, setQuery] = React.useState("");
@@ -340,6 +342,18 @@ export function MasterBulletPickerDrawer({
               <Skeleton className="h-24 w-full rounded-[6px]" />
               <Skeleton className="h-24 w-full rounded-[6px]" />
               <Skeleton className="h-24 w-full rounded-[6px]" />
+            </div>
+          ) : error ? (
+            <div
+              role="alert"
+              className="rounded-[6px] border border-[#E4B8B4] bg-[#F8EAE8] p-5 text-center text-[12px] text-[#8A2E2A]"
+            >
+              <p className="font-medium">Could not load Master Resume bullets</p>
+              <p className="mt-1 break-words">{error}</p>
+              <p className="mt-1">
+                Bullets are hidden until the verification and persona exclusion
+                data loads successfully.
+              </p>
             </div>
           ) : filteredChoices.length === 0 ? (
             <div className="rounded-[6px] border border-dashed border-[#DAD9D2] bg-[#FBFAF7] p-5 text-center text-[12px] text-[#55584F]">

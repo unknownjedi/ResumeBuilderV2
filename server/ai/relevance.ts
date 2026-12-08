@@ -22,7 +22,14 @@ export function tokenizeKeywords(text: string): string[] {
     .toLowerCase()
     .replace(/[^a-z0-9+#./-]+/g, " ")
     .split(/\s+/)
-    .filter((t) => t.length >= 3);
+    .map((token) =>
+      token
+        // Strip sentence punctuation and separator-only prefixes/suffixes while
+        // preserving meaningful internal characters (c++, c#, .net, node.js).
+        .replace(/[.\-/]+$/, "")
+        .replace(/^[-/]+/, "")
+    )
+    .filter((token) => token.length >= 3 || /^[a-z0-9][+#]$/.test(token));
 }
 
 export function buildRelevanceContext(

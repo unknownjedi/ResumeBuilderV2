@@ -104,6 +104,7 @@ export function ApplicationsWorkbench({
   const [selectedId, setSelectedId] = React.useState<string | null>(
     initialApplicationId
   );
+  const applicationsRequestIdRef = React.useRef(0);
 
   const [notesEdit, setNotesEdit] = React.useState<{
     id: string;
@@ -130,38 +131,17 @@ export function ApplicationsWorkbench({
   const [followupType, setFollowupType] = React.useState<string>("check_in");
   const [followupNote, setFollowupNote] = React.useState<string>("");
 
-  const loadApplications = React.useCallback(async () => {
-    try {
-      const list = await listApplications();
-      setError(null);
-      setApplications(list);
-      setDetailRefreshNonce((n) => n + 1);
-      setSelectedId((prev) => {
-        if (prev && list.some((a) => a.id === prev)) return prev;
-        if (
-          initialApplicationId &&
-          list.some((a) => a.id === initialApplicationId)
-        ) {
-          return initialApplicationId;
-        }
-        return list[0]?.id ?? null;
-      });
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to load applications."
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, [initialApplicationId]);
-
-  React.useEffect(() => {
-    let active = true;
-    void listApplications()
-      .then((list) => {
-        if (!active) return;
+  const loadApplications = React.useCallback(
+    async (options?: { refreshSelected?: boolean }) => {
+      const requestId = ++applicationsRequestIdRef.current;
+      try {
+        const list = await listApplications();
+        if (requestId !== applicationsRequestIdRef.current) return;
         setError(null);
         setApplications(list);
+        if (options?.refreshSelected !== false) {
+          setDetailRefreshNonce((n) => n + 1);
+        }
         setSelectedId((prev) => {
           if (prev && list.some((a) => a.id === prev)) return prev;
           if (
@@ -172,20 +152,26 @@ export function ApplicationsWorkbench({
           }
           return list[0]?.id ?? null;
         });
-      })
-      .catch((err) => {
-        if (!active) return;
+      } catch (err) {
+        if (requestId !== applicationsRequestIdRef.current) return;
         setError(
           err instanceof Error ? err.message : "Failed to load applications."
         );
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [initialApplicationId]);
+      } finally {
+        if (requestId === applicationsRequestIdRef.current) setLoading(false);
+      }
+    },
+    [initialApplicationId]
+  );
+
+  React.useEffect(() => {
+    // Defer past the render commit: loadApplications flips the loading flag
+    // synchronously, and its request-identity guard discards stale responses.
+    const handle = window.setTimeout(() => {
+      void loadApplications({ refreshSelected: false });
+    }, 0);
+    return () => window.clearTimeout(handle);
+  }, [loadApplications]);
 
   React.useEffect(() => {
     return subscribe((msg) => {
@@ -193,11 +179,13 @@ export function ApplicationsWorkbench({
         void loadApplications();
         return;
       }
-      if (
-        msg.kind === "event" &&
-        (msg.event.resourceType === "application" ||
-          msg.event.eventType === "resource.updated")
-      ) {
+      if (msg.kind !== "event") return;
+      // Only application-related events affect this workbench; unrelated
+      // resource updates (sources, jobs, resumes) must not refetch the list.
+      const isApplicationResource =
+        msg.event.resourceType === "application" ||
+        msg.event.taskType?.startsWith("application.");
+      if (isApplicationResource) {
         void loadApplications();
       }
     });
@@ -229,13 +217,15 @@ export function ApplicationsWorkbench({
   }, [applications, statusFilter]);
 
   const selectedApplication = React.useMemo(() => {
+    // Resolve within the visible (status-filtered) list so the inspector never
+    // targets a hidden application after switching filters.
     if (!selectedId) return filteredApplications[0] ?? null;
     return (
-      applications.find((a) => a.id === selectedId) ??
+      filteredApplications.find((a) => a.id === selectedId) ??
       filteredApplications[0] ??
       null
     );
-  }, [applications, filteredApplications, selectedId]);
+  }, [filteredApplications, selectedId]);
 
   const notesDraft =
     selectedApplication && notesEdit?.id === selectedApplication.id
@@ -1114,6 +1104,7 @@ export function ApplicationsWorkbench({
 
                 {/* Cover Letter & Application Answers Panel */}
                 <CoverLetterAnswersPanel
+                  key={`cover-letter-${selectedApplication.id}`}
                   jobId={selectedApplication.jobId}
                   searchProfileId={selectedApplication.searchProfileId}
                   applicationId={selectedApplication.id}
@@ -1136,6 +1127,7 @@ export function ApplicationsWorkbench({
                 />
 
                 <InterviewPanel
+                  key={`interviews-${selectedApplication.id}`}
                   applicationId={selectedApplication.id}
                   onApplicationChanged={(updated) => {
                     if (updated) upsertApplicationInState(updated);
@@ -1143,6 +1135,7 @@ export function ApplicationsWorkbench({
                 />
 
                 <OfferPanel
+                  key={`offers-${selectedApplication.id}`}
                   applicationId={selectedApplication.id}
                   onApplicationChanged={(updated) => {
                     if (updated) upsertApplicationInState(updated);

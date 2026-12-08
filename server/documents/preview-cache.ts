@@ -142,8 +142,9 @@ export async function extractPdfPreviewSummary(
     disableWorker: true,
   } as Parameters<typeof pdfjs.getDocument>[0] & { disableWorker?: boolean });
 
-  const doc = await loadingTask.promise;
+  let doc: Awaited<typeof loadingTask.promise> | null = null;
   try {
+    doc = await loadingTask.promise;
     const pageCount = doc.numPages;
     const pageTexts: string[] = [];
 
@@ -190,7 +191,9 @@ export async function extractPdfPreviewSummary(
       textPreview: combinedText.slice(0, PDF_TEXT_PREVIEW_MAX_CHARS),
     };
   } finally {
-    await doc.cleanup();
+    if (doc) {
+      await doc.cleanup();
+    }
     await loadingTask.destroy();
   }
 }

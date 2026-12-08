@@ -77,8 +77,8 @@ export function InterviewPanel({
   const { toast } = useToast();
   const [rounds, setRounds] = React.useState<InterviewRoundRecord[]>([]);
   const [loadedAppId, setLoadedAppId] = React.useState<string | null>(null);
-  const loading = loadedAppId !== applicationId;
   const [error, setError] = React.useState<string | null>(null);
+  const loading = loadedAppId !== applicationId && error === null;
   const [formOpen, setFormOpen] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [deletingId, setDeletingId] = React.useState<string | null>(null);
@@ -87,20 +87,29 @@ export function InterviewPanel({
 
   React.useEffect(() => {
     let active = true;
+    // Reset local state after the commit so switching applications never shows
+    // the previous application's rounds or form.
+    queueMicrotask(() => {
+      if (!active) return;
+      setRounds([]);
+      setLoadedAppId(null);
+      setForm(emptyForm());
+      setFormOpen(false);
+      setError(null);
+    });
     void listInterviewRounds(applicationId)
       .then((items) => {
         if (!active) return;
         setRounds(items);
         setError(null);
+        setLoadedAppId(applicationId);
       })
       .catch((err) => {
         if (!active) return;
+        setRounds([]);
         setError(
           err instanceof Error ? err.message : "Failed to load interview rounds."
         );
-      })
-      .finally(() => {
-        if (active) setLoadedAppId(applicationId);
       });
     return () => {
       active = false;

@@ -111,6 +111,16 @@ export function ResumesListView() {
 
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return;
+    if (deleteTarget.versionCount > 0) {
+      setDeleteTarget(null);
+      toast({
+        title: "Draft has immutable versions",
+        description:
+          "This draft cannot be deleted while exported versions exist; archive it instead.",
+        tone: "warning",
+      });
+      return;
+    }
     setDeleting(true);
     try {
       await deleteResumeDraft(deleteTarget.id);
@@ -304,7 +314,17 @@ export function ResumesListView() {
                   <Button
                     variant="ghost"
                     size="icon"
-                    aria-label={`Delete draft for ${draft.jobTitle}`}
+                    aria-label={
+                      draft.versionCount > 0
+                        ? `Draft for ${draft.jobTitle} has immutable versions and cannot be deleted`
+                        : `Delete draft for ${draft.jobTitle}`
+                    }
+                    title={
+                      draft.versionCount > 0
+                        ? "Drafts with immutable versions cannot be deleted; archive them instead."
+                        : undefined
+                    }
+                    disabled={draft.versionCount > 0}
                     onClick={() => setDeleteTarget(draft)}
                   >
                     <Trash2
@@ -330,7 +350,9 @@ export function ResumesListView() {
             <DialogTitle>Delete working resume draft?</DialogTitle>
             <DialogDescription>
               {deleteTarget
-                ? `This removes the editable working draft for ${deleteTarget.jobTitle} at ${deleteTarget.companyName}. Exported immutable versions already linked to applications are preserved.`
+                ? deleteTarget.versionCount > 0
+                  ? `This working draft for ${deleteTarget.jobTitle} at ${deleteTarget.companyName} has ${deleteTarget.versionCount} immutable ${deleteTarget.versionCount === 1 ? "version" : "versions"} and cannot be deleted. Archive it instead.`
+                  : `This permanently removes the editable working draft for ${deleteTarget.jobTitle} at ${deleteTarget.companyName}. It has no exported immutable versions.`
                 : null}
             </DialogDescription>
           </DialogHeader>
@@ -345,6 +367,7 @@ export function ResumesListView() {
             <Button
               variant="danger"
               loading={deleting}
+              disabled={deleting || (deleteTarget?.versionCount ?? 0) > 0}
               onClick={() => void handleConfirmDelete()}
             >
               Delete draft

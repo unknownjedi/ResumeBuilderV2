@@ -39,6 +39,23 @@ export async function POST(
   try {
     const { id } = await context.params;
     const input = TailorResumeBodySchema.parse(parsedBody.data);
+
+    // The resume generation service does not support caller-directed emphasis yet.
+    // Reject explicitly instead of silently generating an unemphasized draft.
+    if (input.emphasizeFactIds && input.emphasizeFactIds.length > 0) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: {
+            code: "EMPHASIZE_FACTS_UNSUPPORTED",
+            message:
+              "emphasizeFactIds is not supported by resume generation yet. Remove it and rely on the search profile's target skills, or regenerate after setting those skills.",
+          },
+        },
+        { status: 400 }
+      );
+    }
+
     const db = getDb();
 
     if (input.async) {

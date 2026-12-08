@@ -28,6 +28,7 @@ import { logger } from "../../logging/logger";
 import { redactPaths, redactString } from "../../security/redaction";
 import { validateResumeUpload } from "../../security/upload-guard";
 import { getSettings } from "../../services/settings";
+import { normalizeSkillKey } from "../../services/profile";
 import { generateStructuredWithTracking } from "../providers/index";
 import {
   RESUME_IMPORT_PROMPT_VERSION,
@@ -122,10 +123,6 @@ function sanitizeDisplayFilename(rawName: string): string {
   const base = path.posix.basename(rawName.replaceAll("\\", "/")).trim();
   const cleaned = base.replace(/[\u0000-\u001F\u007F]/g, "").slice(0, 255);
   return cleaned || "resume";
-}
-
-function normalizeSkillKey(name: string): string {
-  return name.trim().toLowerCase().replace(/\s+/g, " ");
 }
 
 function clampConfidence(value: number): number {

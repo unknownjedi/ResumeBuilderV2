@@ -386,6 +386,10 @@ export function SearchProfilesWorkbench() {
   const [listError, setListError] = React.useState<string | null>(null);
 
   const [selectedId, setSelectedId] = React.useState<string | "new" | null>(null);
+  const [loadedProfileId, setLoadedProfileId] = React.useState<
+    string | "new" | null
+  >(null);
+  const profileLoadSeqRef = React.useRef(0);
   const [loadingDetail, setLoadingDetail] = React.useState(false);
   const [form, setForm] = React.useState<SearchProfileFormInput>(() =>
     createEmptyProfileFormInput()
@@ -411,6 +415,8 @@ export function SearchProfilesWorkbench() {
 
   const loadSelectedProfile = React.useCallback(
     async (profileId: string) => {
+      const sequence = profileLoadSeqRef.current + 1;
+      profileLoadSeqRef.current = sequence;
       setLoadingDetail(true);
       try {
         const detail = await getSearchProfile(profileId);
@@ -422,17 +428,28 @@ export function SearchProfilesWorkbench() {
             // Non-fatal if GET /:id already includes skills
           }
         }
+        if (sequence !== profileLoadSeqRef.current) return;
         setForm(profileToFormInput(detail));
         setSkills(resolvedSkills);
         setStagedSkills([]);
+        setLoadedProfileId(profileId);
       } catch (err) {
+        if (sequence !== profileLoadSeqRef.current) return;
+        // Never leave the previous profile's form visible under a new
+        // selection after a failed load.
+        setForm(createEmptyProfileFormInput());
+        setSkills([]);
+        setStagedSkills([]);
+        setLoadedProfileId(null);
         toast({
           title: "Could not load search profile",
           description: err instanceof Error ? err.message : "Request failed.",
           tone: "danger",
         });
       } finally {
-        setLoadingDetail(false);
+        if (sequence === profileLoadSeqRef.current) {
+          setLoadingDetail(false);
+        }
       }
     },
     [toast]
@@ -453,6 +470,7 @@ export function SearchProfilesWorkbench() {
 
       if (loadedProfiles.length === 0) {
         setSelectedId("new");
+        setLoadedProfileId("new");
         setForm(createEmptyProfileFormInput("Primary Search"));
         setSkills([]);
         setStagedSkills([]);
@@ -477,13 +495,15 @@ export function SearchProfilesWorkbench() {
 
   React.useEffect(() => {
     let active = true;
+    const sequence = profileLoadSeqRef.current + 1;
+    profileLoadSeqRef.current = sequence;
     Promise.all([
       listSearchProfiles(),
       listSources().catch(() => [] as JobSourceItem[]),
       listCareerPersonas().catch(() => [] as SearchProfilePersonaOption[]),
     ])
       .then(async ([loadedProfiles, loadedSources, loadedPersonas]) => {
-        if (!active) return;
+        if (!active || sequence !== profileLoadSeqRef.current) return;
         setProfiles(loadedProfiles);
         setSources(loadedSources);
         setPersonas(loadedPersonas);
@@ -491,6 +511,7 @@ export function SearchProfilesWorkbench() {
 
         if (loadedProfiles.length === 0) {
           setSelectedId("new");
+          setLoadedProfileId("new");
           setForm(createEmptyProfileFormInput("Primary Search"));
           setSkills([]);
           setStagedSkills([]);
@@ -504,20 +525,23 @@ export function SearchProfilesWorkbench() {
         if (preferred) {
           setSelectedId(preferred.id);
           const detail = await getSearchProfile(preferred.id);
-          if (!active) return;
+          if (!active || sequence !== profileLoadSeqRef.current) return;
           setForm(profileToFormInput(detail));
           setSkills(detail.skills);
           setStagedSkills([]);
+          setLoadedProfileId(preferred.id);
         }
       })
       .catch((err) => {
-        if (!active) return;
+        if (!active || sequence !== profileLoadSeqRef.current) return;
         setListError(
           err instanceof Error ? err.message : "Could not load search profiles."
         );
       })
       .finally(() => {
-        if (active) setLoadingList(false);
+        if (active && sequence === profileLoadSeqRef.current) {
+          setLoadingList(false);
+        }
       });
 
     return () => {
@@ -528,12 +552,21 @@ export function SearchProfilesWorkbench() {
   }, []);
 
   const handleSelectProfile = (id: string) => {
+    // Invalidate any in-flight detail request and clear the previous form so
+    // a late response for profile A cannot populate profile B.
+    profileLoadSeqRef.current += 1;
     setSelectedId(id);
+    setLoadedProfileId(null);
+    setForm(createEmptyProfileFormInput());
+    setSkills([]);
+    setStagedSkills([]);
     void loadSelectedProfile(id);
   };
 
   const handleStartNewProfile = () => {
+    profileLoadSeqRef.current += 1;
     setSelectedId("new");
+    setLoadedProfileId("new");
     setForm(createEmptyProfileFormInput());
     setSkills([]);
     setStagedSkills([]);
@@ -557,7 +590,11 @@ export function SearchProfilesWorkbench() {
     weightsValid &&
     !compensationRangeInvalid &&
     !yearsRangeInvalid &&
-    !savingProfile;
+    !savingProfile &&
+    (selectedId === "new" ||
+      (Boolean(selectedId) &&
+        loadedProfileId === selectedId &&
+        !loadingDetail));
 
   const handleSaveProfile = async () => {
     if (!canSave) return;
@@ -565,20 +602,58 @@ export function SearchProfilesWorkbench() {
     try {
       if (selectedId === "new" || !selectedId) {
         const created = await createSearchProfile(form);
-        for (const staged of stagedSkills) {
-          await addSearchProfileSkill(created.id, {
-            displayLabel: staged.displayLabel,
-            aliases: staged.aliases,
-            preference: staged.preference,
-            filterMode: staged.filterMode,
-            weight: staged.weight,
-          });
+        // Point the form at the created profile immediately. If a later step
+        // fails, retrying updates this profile instead of creating a second.
+        setSelectedId(created.id);
+        setLoadedProfileId(created.id);
+        setProfiles((prev) =>
+          prev.some((p) => p.id === created.id)
+            ? prev.map((p) => (p.id === created.id ? { ...p, ...created } : p))
+            : [...prev, created]
+        );
+        try {
+          for (const staged of stagedSkills) {
+            await addSearchProfileSkill(created.id, {
+              displayLabel: staged.displayLabel,
+              aliases: staged.aliases,
+              preference: staged.preference,
+              filterMode: staged.filterMode,
+              weight: staged.weight,
+            });
+          }
+        } catch (skillErr) {
+          // Roll back the newly created profile so a retry starts clean and
+          // cannot duplicate it.
+          try {
+            await deleteSearchProfile(created.id);
+            setProfiles((prev) => prev.filter((p) => p.id !== created.id));
+            profileLoadSeqRef.current += 1;
+            setSelectedId("new");
+            setLoadedProfileId("new");
+          } catch {
+            // Rollback failed; keep the selected profile so a retry updates it
+            // rather than creating another. Drop staged skills because they
+            // may have partially applied.
+            setStagedSkills([]);
+            try {
+              setSkills(await listSearchProfileSkills(created.id));
+            } catch {
+              // Keep the local skill list.
+            }
+            toast({
+              title: "Profile created with incomplete skills",
+              description:
+                "Some staged skills could not be added. Review the skill list and add them again.",
+              tone: "warning",
+            });
+            return;
+          }
+          throw skillErr;
         }
         await refreshSearchProfiles();
         setActiveProfileId(created.id);
         const updatedList = await listSearchProfiles();
         setProfiles(updatedList);
-        setSelectedId(created.id);
         await loadSelectedProfile(created.id);
         toast({
           title: "Search profile created",
@@ -586,7 +661,17 @@ export function SearchProfilesWorkbench() {
           tone: "accent",
         });
       } else {
-        const updated = await updateSearchProfile(selectedId, form);
+        const profileId = selectedId;
+        if (loadingDetail || loadedProfileId !== profileId) {
+          toast({
+            title: "Profile is still loading",
+            description:
+              "Wait for the selected search profile to finish loading before saving.",
+            tone: "warning",
+          });
+          return;
+        }
+        const updated = await updateSearchProfile(profileId, form);
         await refreshSearchProfiles();
         setProfiles((prev) =>
           prev.map((p) => (p.id === updated.id ? { ...p, ...updated } : p))
@@ -614,7 +699,7 @@ export function SearchProfilesWorkbench() {
     setDeletingProfile(true);
     try {
       const deletedId = selectedId;
-      await deleteSearchProfile(deletedId);
+      await deleteSearchProfile(deletedId, { confirmMaterials: true });
       await refreshSearchProfiles();
       const updatedList = await listSearchProfiles();
       setProfiles(updatedList);
@@ -622,12 +707,14 @@ export function SearchProfilesWorkbench() {
       if (updatedList.length > 0) {
         const next = updatedList[0];
         setSelectedId(next.id);
+        setLoadedProfileId(null);
         if (activeProfileId === deletedId) {
           setActiveProfileId(next.id);
         }
         await loadSelectedProfile(next.id);
       } else {
         setSelectedId("new");
+        setLoadedProfileId("new");
         setForm(createEmptyProfileFormInput());
         setSkills([]);
         setStagedSkills([]);
@@ -712,7 +799,7 @@ export function SearchProfilesWorkbench() {
     patch: Partial<SearchProfileSkillInput>
   ) => {
     if (!selectedId || selectedId === "new") return;
-    const previous = skills;
+    const previousSkill = skills.find((s) => s.id === skill.id) ?? skill;
     setBusySkillIds((prev) => ({ ...prev, [skill.id]: true }));
     setSkills((prev) =>
       prev.map((s) => (s.id === skill.id ? { ...s, ...patch } : s))
@@ -725,7 +812,10 @@ export function SearchProfilesWorkbench() {
       );
       setSkills((prev) => prev.map((s) => (s.id === skill.id ? updated : s)));
     } catch (err) {
-      setSkills(previous);
+      // Restore only this row so other successful edits are not clobbered.
+      setSkills((prev) =>
+        prev.map((s) => (s.id === skill.id ? previousSkill : s))
+      );
       toast({
         title: "Could not update target skill",
         description: err instanceof Error ? err.message : "Request failed.",
@@ -742,13 +832,27 @@ export function SearchProfilesWorkbench() {
 
   const handleDeleteSkill = async (skillId: string) => {
     if (!selectedId || selectedId === "new") return;
-    const previous = skills;
+    const deletedIndex = skills.findIndex((s) => s.id === skillId);
+    const deletedSkill =
+      deletedIndex >= 0 ? skills[deletedIndex] : null;
     setBusySkillIds((prev) => ({ ...prev, [skillId]: true }));
     setSkills((prev) => prev.filter((s) => s.id !== skillId));
     try {
       await deleteSearchProfileSkill(selectedId, skillId);
     } catch (err) {
-      setSkills(previous);
+      // Reinsert only the failed row instead of restoring a stale list.
+      if (deletedSkill) {
+        setSkills((prev) => {
+          if (prev.some((s) => s.id === skillId)) return prev;
+          const next = [...prev];
+          const at = Math.min(
+            deletedIndex < 0 ? next.length : deletedIndex,
+            next.length
+          );
+          next.splice(at, 0, deletedSkill);
+          return next;
+        });
+      }
       toast({
         title: "Could not remove target skill",
         description: err instanceof Error ? err.message : "Request failed.",
@@ -2656,8 +2760,8 @@ export function SearchProfilesWorkbench() {
 
               {selectedId && selectedId !== "new" ? (
                 <>
-                  <ExclusionsPanel profileId={selectedId} />
-                  <SkillGapPanel profileId={selectedId} />
+                  <ExclusionsPanel key={`exclusions-${selectedId}`} profileId={selectedId} />
+                  <SkillGapPanel key={`skill-gap-${selectedId}`} profileId={selectedId} />
                 </>
               ) : null}
             </>
@@ -2671,7 +2775,10 @@ export function SearchProfilesWorkbench() {
           <DialogHeader>
             <DialogTitle>Delete search profile</DialogTitle>
             <DialogDescription>
-              Are you sure you want to delete &ldquo;{form.name}&rdquo;? Match runs and saved job states associated with this strategy will be removed. Your Career Profile facts are never affected.
+              Are you sure you want to delete &ldquo;{form.name}&rdquo;? This removes
+              match runs and saved job states, as well as any resume drafts,
+              cover letters and saved application answers that belong to this
+              strategy. Your Career Profile facts are never affected.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>

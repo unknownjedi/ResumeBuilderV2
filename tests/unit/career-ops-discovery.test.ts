@@ -405,8 +405,8 @@ describe("career ops discovery precision", () => {
     // Cover React through the candidate skills table.
     sqlite
       .prepare(
-        `INSERT INTO skills (id, canonical_name, normalized_key, aliases_json, created_at, updated_at)
-         VALUES ('skill-react', 'React', 'react', '[]', ?, ?)`
+        `INSERT INTO skills (id, canonical_name, normalized_key, aliases_json, verification_status, created_at, updated_at)
+         VALUES ('skill-react', 'React', 'react', '[]', 'verified', ?, ?)`
       )
       .run(ts, ts);
 

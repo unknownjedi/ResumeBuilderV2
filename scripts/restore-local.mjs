@@ -1,9 +1,11 @@
-import crypto from "node:crypto";
+#!/usr/bin/env node
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import BetterSqlite3 from "better-sqlite3";
-import * as tar from "tar";
+import { tsImport } from "tsx/esm/api";
+
+const WORKER_HEARTBEAT_STALE_MS = 60_000;
 
 function resolveAppDataDir(env = process.env) {
   const override = env.APP_DATA_DIR?.trim();
@@ -25,17 +27,74 @@ function resolveAppDataDir(env = process.env) {
   }
 }
 
-function sha256File(filePath) {
-  const data = fs.readFileSync(filePath);
-  return crypto.createHash("sha256").update(data).digest("hex");
+function parseArgs(argv) {
+  const fileIdx = argv.indexOf("--file");
+  const archiveArg = fileIdx >= 0 ? argv[fileIdx + 1] : argv[0];
+  return {
+    archiveArg,
+    force: argv.includes("--force"),
+  };
+}
+
+/**
+ * Detects a running web/worker process. The worker writes a heartbeat every 5s,
+ * so a fresh heartbeat (or any non-normal maintenance state) means a restore
+ * would race live writes. CLI restores require the app to be stopped unless
+ * the user explicitly passes --force.
+ */
+function detectRunningApp(appDataDir) {
+  const dbFile = path.join(appDataDir, "database", "app.sqlite");
+  if (!fs.existsSync(dbFile)) return null;
+
+  let db = null;
+  try {
+    db = new BetterSqlite3(dbFile, { readonly: true, fileMustExist: true });
+    const row = db
+      .prepare(
+        `SELECT state, worker_heartbeat_at FROM system_maintenance WHERE id = 1`
+      )
+      .get();
+    if (row && row.state && row.state !== "normal") {
+      return `workspace is in maintenance state "${row.state}"`;
+    }
+    if (row?.worker_heartbeat_at) {
+      const age = Date.now() - Date.parse(row.worker_heartbeat_at);
+      if (Number.isFinite(age) && age < WORKER_HEARTBEAT_STALE_MS) {
+        return `worker heartbeat was ${Math.max(0, Math.round(age / 1000))}s ago`;
+      }
+    }
+  } catch {
+    return null;
+  } finally {
+    if (db?.open) db.close();
+  }
+
+  // A live writer holds an exclusive lock only briefly; this second probe
+  // catches an in-flight write transaction that the heartbeat alone misses.
+  let probe = null;
+  try {
+    probe = new BetterSqlite3(dbFile);
+    probe.pragma("busy_timeout = 0");
+    probe.exec("BEGIN EXCLUSIVE");
+    probe.exec("ROLLBACK");
+  } catch (err) {
+    if (err instanceof Error && /SQLITE_BUSY|database is locked/i.test(err.message)) {
+      return "database is locked by a running process";
+    }
+    return null;
+  } finally {
+    if (probe?.open) probe.close();
+  }
+
+  return null;
 }
 
 async function main() {
-  const args = process.argv.slice(2);
-  const fileIdx = args.indexOf("--file");
-  const archiveArg = fileIdx >= 0 ? args[fileIdx + 1] : args[0];
+  const { archiveArg, force } = parseArgs(process.argv.slice(2));
   if (!archiveArg) {
-    console.error("Usage: node scripts/restore-local.mjs --file <path-to-backup.tar.gz>");
+    console.error(
+      "Usage: node scripts/restore-local.mjs --file <path-to-backup.tar.gz> [--force]"
+    );
     process.exit(1);
   }
 
@@ -46,75 +105,44 @@ async function main() {
   }
 
   const appDataDir = resolveAppDataDir();
-  const tmpDir = path.join(appDataDir, "tmp");
-  fs.mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
-  const stageDir = path.join(tmpDir, `cli-restore-${crypto.randomUUID().slice(0, 8)}`);
-  fs.mkdirSync(stageDir, { recursive: true, mode: 0o700 });
+  const runningReason = detectRunningApp(appDataDir);
+  if (runningReason && !force) {
+    console.error(
+      `Refusing to restore while the app appears to be running (${runningReason}). ` +
+        "Stop the app first, or pass --force if you are certain it is stopped."
+    );
+    process.exit(1);
+  }
+
+  // Reuse the server's restore pipeline end-to-end: archive validation (manifest
+  // schema, exact file list, sha256, DB checksum/integrity), pre_restore safety
+  // backup, atomic directory swap, and rollback on failure.
+  const { restoreFromBackupArchive, BackupServiceError } = await tsImport(
+    "../server/services/backup.ts",
+    import.meta.url
+  );
 
   try {
-    await tar.list({
-      file: archivePath,
-      onReadEntry: (entry) => {
-        if (entry.type !== "File" && entry.type !== "Directory") {
-          throw new Error(`Unsupported entry type "${entry.type}" in archive.`);
-        }
-        if (entry.path.includes("..") || path.isAbsolute(entry.path)) {
-          throw new Error(`Unsafe archive path: ${entry.path}`);
-        }
-        entry.resume();
-      },
+    const result = await restoreFromBackupArchive({
+      archivePath,
+      appDataDir,
+      confirmRestore: true,
+      createPreRestoreBackup: true,
     });
-
-    await tar.extract({ file: archivePath, cwd: stageDir, preservePaths: false });
-
-    const manifestPath = path.join(stageDir, "manifest.json");
-    if (!fs.existsSync(manifestPath)) {
-      throw new Error("Backup archive is missing manifest.json.");
-    }
-    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf-8"));
-    for (const entry of manifest.files ?? []) {
-      const candidate = path.resolve(stageDir, entry.path);
-      if (!candidate.startsWith(stageDir + path.sep)) {
-        throw new Error(`Manifest path escapes stage: ${entry.path}`);
-      }
-      if (!fs.existsSync(candidate) || sha256File(candidate) !== entry.sha256) {
-        throw new Error(`Checksum mismatch for ${entry.path}`);
-      }
-    }
-
-    const stagedDb = path.join(stageDir, "database", "app.sqlite");
-    const db = new BetterSqlite3(stagedDb, { readonly: true });
-    const integrity = db.pragma("integrity_check", { simple: true });
-    db.close();
-    if (integrity !== "ok") {
-      throw new Error(`SQLite integrity_check failed: ${integrity}`);
-    }
-
-    const mappings = [
-      [path.join(appDataDir, "database"), path.join(stageDir, "database")],
-      [path.join(appDataDir, "documents", "originals"), path.join(stageDir, "documents", "originals")],
-      [path.join(appDataDir, "documents", "generated"), path.join(stageDir, "documents", "generated")],
-      [path.join(appDataDir, "exports", "resumes"), path.join(stageDir, "exports", "resumes")],
-      [path.join(appDataDir, "exports", "cover-letters"), path.join(stageDir, "exports", "cover-letters")],
-    ];
-
-    for (const [liveDir, srcDir] of mappings) {
-      fs.rmSync(liveDir, { recursive: true, force: true });
-      fs.mkdirSync(liveDir, { recursive: true, mode: 0o700 });
-      if (fs.existsSync(srcDir)) {
-        fs.cpSync(srcDir, liveDir, { recursive: true });
-      }
-    }
-
     console.log(
       JSON.stringify({
         ok: true,
-        restoredFiles: manifest.files?.length ?? 0,
+        restoredFiles: result.restoredFileCount,
+        preRestoreBackupFilename: result.preRestoreBackupFilename,
         appDataDir,
       })
     );
-  } finally {
-    fs.rmSync(stageDir, { recursive: true, force: true });
+  } catch (err) {
+    if (err instanceof BackupServiceError) {
+      console.error(`${err.code}: ${err.message}`);
+      process.exit(1);
+    }
+    throw err;
   }
 }
 

@@ -67,12 +67,23 @@ function resolveProfile(
 }
 
 function normalizeAnswerTextKey(promptText: string): string {
-  return promptText
+  // Keep non-Latin letters instead of stripping everything outside [a-z0-9]:
+  // otherwise every Japanese/Arabic/CJK question normalizes to "" and distinct
+  // answers collapse into one duplicate group that cleanup then deletes.
+  const normalized = promptText
+    .normalize("NFKC")
     .trim()
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim();
+  return normalized || promptText.normalize("NFKC").trim().toLowerCase();
 }
+
+const USER_EDITED_STATE_RANK: Record<string, number> = {
+  user_verified: 3,
+  user_edited: 2,
+  generated: 1,
+};
 
 interface DuplicateAnswerGroup {
   keepId: string;
@@ -105,6 +116,11 @@ function findDuplicateAnswerGroups(db: AppDatabase): DuplicateAnswerGroup[] {
   for (const group of groups.values()) {
     if (group.length <= 1) continue;
     const sorted = [...group].sort((a, b) => {
+      // Never discard the user's own verified/edited answer in favor of a
+      // newer generated duplicate.
+      const aRank = USER_EDITED_STATE_RANK[a.userEditedState] ?? 0;
+      const bRank = USER_EDITED_STATE_RANK[b.userEditedState] ?? 0;
+      if (aRank !== bRank) return bRank - aRank;
       const aFilled = a.answerText.trim().length > 0;
       const bFilled = b.answerText.trim().length > 0;
       if (aFilled !== bFilled) return aFilled ? -1 : 1;
@@ -115,12 +131,23 @@ function findDuplicateAnswerGroups(db: AppDatabase): DuplicateAnswerGroup[] {
       }
       return b.createdAt.localeCompare(a.createdAt);
     });
-    const [keep, ...duplicates] = sorted;
+    const [keep, ...rest] = sorted;
     if (keep) {
-      result.push({
-        keepId: keep.id,
-        duplicateIds: duplicates.map((row) => row.id),
-      });
+      // Only remove duplicates that are safe to lose. A generated row may be
+      // dropped in favor of a user-owned row, but two differently-verified
+      // user answers are both kept: cleanup must never discard the user's own
+      // verified/edited wording just because a newer duplicate appeared.
+      const duplicateIds = rest
+        .filter(
+          (row) =>
+            row.userEditedState === keep.userEditedState ||
+            (row.userEditedState === "generated" &&
+              keep.userEditedState !== "generated")
+        )
+        .map((row) => row.id);
+      if (duplicateIds.length > 0) {
+        result.push({ keepId: keep.id, duplicateIds });
+      }
     }
   }
   return result;
@@ -215,8 +242,9 @@ export function previewLegacyCleanup(options?: {
 
 /**
  * Applies the previewed cleanup. Legacy irrelevant discovered jobs are marked
- * `dismissed` for the selected profile (reversible in Discover), and older
- * duplicate application answers are deleted while keeping the best-filled row.
+ * `dismissed` for the selected profile (reversible in Discover), and duplicate
+ * application answers are deleted only when a verified/edited row is kept or
+ * both rows are generated.
  */
 export function applyLegacyCleanup(options?: {
   searchProfileId?: string | null;

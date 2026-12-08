@@ -303,14 +303,14 @@ export function compareOffers(
 function formatOfferSummary(input: {
   currency?: string | null;
   total: number | null;
-  period?: SalaryPeriod | null;
 }): string {
   if (input.total === null) return "Offer recorded.";
   const suffix = input.currency ? ` ${input.currency}` : "";
-  const period = SALARY_PERIOD_LABELS[input.period ?? "year"];
+  // `total` is annualized regardless of the offer's pay period, so the note
+  // must not label it with the original period (e.g. "per month").
   return `Offer recorded: annualized ${Math.round(input.total).toLocaleString(
     "en-US"
-  )}${suffix} ${period}.`;
+  )}${suffix} per year.`;
 }
 
 /**
@@ -370,7 +370,6 @@ export function createOffer(
             note: formatOfferSummary({
               currency: row.currency,
               total: annualizedOfferTotal(row as ApplicationOfferRecord),
-              period: row.period,
             }),
             occurredAt: nowIso,
           })

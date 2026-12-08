@@ -753,9 +753,25 @@ function AdzunaIntegrationCard() {
   );
 }
 
-export function SettingsWorkbench() {
+export function SettingsWorkbench({
+  initialTab,
+}: {
+  initialTab?: string | null;
+} = {}) {
   const { toast } = useToast();
   const { subscribe, broadcastUnavailable, connectionState } = useSse();
+
+  const [activeTab, setActiveTab] = React.useState<string>(() => {
+    const allowed = [
+      "ai",
+      "ats-discovery",
+      "mcp",
+      "sources",
+      "defaults",
+      "diagnostics",
+    ];
+    return initialTab && allowed.includes(initialTab) ? initialTab : "ai";
+  });
 
   const [form, setForm] = React.useState<SettingsFormState>(DEFAULT_FORM);
   const [savedDailyBudget, setSavedDailyBudget] = React.useState<number>(25);
@@ -765,10 +781,12 @@ export function SettingsWorkbench() {
   >({});
 
   const [settingsLoading, setSettingsLoading] = React.useState(true);
+  const [settingsLoaded, setSettingsLoaded] = React.useState(false);
   const [settingsUnavailable, setSettingsUnavailable] = React.useState<string | null>(
     null
   );
   const [savingSettings, setSavingSettings] = React.useState(false);
+  const [workspaceReloadNonce, setWorkspaceReloadNonce] = React.useState(0);
 
   const [testingAi, setTestingAi] = React.useState(false);
   const [aiTestResult, setAiTestResult] = React.useState<AiTestResult | null>(null);
@@ -1093,6 +1111,11 @@ export function SettingsWorkbench() {
         setSavedDailyBudget(res.parsed.form.dailyAnalysisBudget);
         setCliAvailability(res.parsed.cliAvailability);
         setBudgetOverrideConfirmed(res.parsed.form.dailyAnalysisBudget > 25);
+        setSettingsLoaded(true);
+      } else {
+        // A failed load must not look like successfully loaded defaults: keep
+        // saves disabled so defaults cannot overwrite persisted settings.
+        setSettingsLoaded(false);
       }
       setSettingsLoading(false);
     },
@@ -1234,6 +1257,15 @@ export function SettingsWorkbench() {
   const handleSaveSettings = async (
     section: "ai" | "defaults" | "ats" | "discovery" | "mcp" | "followup"
   ) => {
+    if (!settingsLoaded) {
+      toast({
+        title: "Settings not loaded",
+        description:
+          "Wait for the current settings to load before saving so defaults cannot overwrite them.",
+        tone: "warning",
+      });
+      return;
+    }
     if (section === "ai") {
       if (
         !Number.isFinite(form.dailyAnalysisBudget) ||
@@ -1791,7 +1823,21 @@ export function SettingsWorkbench() {
     void fetchSettingsRequest().then(applySettingsResult);
     void loadDiagnostics();
     void loadTasks();
-  }, [applySettingsResult, fetchSettingsRequest, loadDiagnostics, loadTasks]);
+    void loadEmbeddingStatus();
+    void loadMcpData();
+    void loadLegacyCleanupPreview();
+    setBackupRefreshTrigger((prev) => prev + 1);
+    // Remount one-shot cards (Adzuna) so they reload from the restored DB.
+    setWorkspaceReloadNonce((prev) => prev + 1);
+  }, [
+    applySettingsResult,
+    fetchSettingsRequest,
+    loadDiagnostics,
+    loadEmbeddingStatus,
+    loadLegacyCleanupPreview,
+    loadMcpData,
+    loadTasks,
+  ]);
 
   const handleCreateBackup = async () => {
     setRunningBackup(true);
@@ -1900,7 +1946,11 @@ export function SettingsWorkbench() {
         </div>
       ) : null}
 
-      <Tabs defaultValue="ai" indicatorId="settings-tabs">
+      <Tabs
+        value={activeTab}
+        onValueChange={setActiveTab}
+        indicatorId="settings-tabs"
+      >
         <TabsList aria-label="Settings sections" className="overflow-x-auto">
           <TabsTrigger value="ai">AI Provider (CLI-first)</TabsTrigger>
           <TabsTrigger value="ats-discovery">ATS &amp; Discovery</TabsTrigger>
@@ -2272,6 +2322,7 @@ export function SettingsWorkbench() {
                   <Button
                     variant="primary"
                     loading={savingSettings}
+                    disabled={!settingsLoaded}
                     onClick={() => void handleSaveSettings("ai")}
                   >
                     Save AI settings
@@ -2471,6 +2522,7 @@ export function SettingsWorkbench() {
             <Button
               variant="primary"
               loading={savingSettings}
+              disabled={!settingsLoaded}
               onClick={() => void handleSaveSettings("defaults")}
             >
               Save defaults
@@ -2790,7 +2842,7 @@ export function SettingsWorkbench() {
         </TabsContent>
         {/* 4) Job Sources */}
         <TabsContent value="sources" className="space-y-6">
-          <AdzunaIntegrationCard />
+          <AdzunaIntegrationCard key={`adzuna-${workspaceReloadNonce}`} />
           <SourcesManager />
         </TabsContent>
 
@@ -3242,6 +3294,7 @@ export function SettingsWorkbench() {
               <Button
                 variant="primary"
                 loading={savingSettings}
+                disabled={!settingsLoaded}
                 onClick={() => void handleSaveSettings("ats")}
               >
                 Save ATS settings
@@ -3466,6 +3519,7 @@ export function SettingsWorkbench() {
               <Button
                 variant="primary"
                 loading={savingSettings}
+                disabled={!settingsLoaded}
                 onClick={() => void handleSaveSettings("discovery")}
               >
                 Save discovery settings
@@ -3545,6 +3599,7 @@ export function SettingsWorkbench() {
               <Button
                 variant="primary"
                 loading={savingSettings}
+                disabled={!settingsLoaded}
                 onClick={() => void handleSaveSettings("followup")}
               >
                 Save follow-up rules
@@ -3665,6 +3720,7 @@ export function SettingsWorkbench() {
               <Button
                 variant="primary"
                 loading={savingSettings}
+                disabled={!settingsLoaded}
                 onClick={() => void handleSaveSettings("mcp")}
               >
                 Save MCP settings

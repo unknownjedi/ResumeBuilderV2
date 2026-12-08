@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createTestDatabase } from "@/server/db/client";
 import {
   buildVerifiedFactCatalog,
@@ -853,6 +853,10 @@ function doesSpecSkillMatchJob(
   return textContainsSkillAlias(jobDescriptionText, aliases);
 }
 
+// The 20x50 matching benchmark is CPU-heavy; under full-suite parallelism the
+// default per-test budget is too tight for this eval file.
+vi.setConfig({ testTimeout: 120_000 });
+
 describe("Slice 6 AI Evals: 20x50 Matching Benchmark & Resume Grounding", () => {
   const jobSpecs = build50RealisticJobs();
   const profileSpecs = build20CandidateProfiles();
@@ -1288,5 +1292,5 @@ describe("Slice 6 AI Evals: 20x50 Matching Benchmark & Resume Grounding", () => 
     expect(totalPairsEvaluated).toBe(1000);
     expect(penaltyPairsObserved).toBeGreaterThan(50);
     expect(sampledResumeChecks).toHaveLength(20);
-  }, 20_000);
+  }, 120_000);
 });

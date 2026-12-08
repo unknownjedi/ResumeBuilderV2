@@ -350,7 +350,9 @@ export const adzunaConnector: JobSourceConnector = {
     });
     return {
       jobs: result.candidates,
-      isCompleteSnapshot: true,
+      // Adzuna search results are a single page/window (results_per_page), not
+      // a complete inventory of the company's jobs.
+      isCompleteSnapshot: false,
       fetchedAt: new Date().toISOString(),
     };
   },

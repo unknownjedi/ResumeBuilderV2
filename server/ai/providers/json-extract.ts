@@ -20,24 +20,14 @@ function tryParseExactJson(raw: string): unknown | undefined {
   }
 }
 
-function findBalancedJsonSubstring(text: string): string | null {
-  const startObj = text.indexOf("{");
-  const startArr = text.indexOf("[");
-  let start = -1;
-  let openChar = "{";
-  let closeChar = "}";
+// Bound the number of balanced JSON candidates we attempt so that a large,
+// untrusted CLI transcript cannot turn extraction into unbounded work.
+const MAX_JSON_CANDIDATES = 32;
 
-  if (startObj !== -1 && (startArr === -1 || startObj < startArr)) {
-    start = startObj;
-    openChar = "{";
-    closeChar = "}";
-  } else if (startArr !== -1) {
-    start = startArr;
-    openChar = "[";
-    closeChar = "]";
-  }
-
-  if (start === -1) return null;
+function findBalancedJsonFrom(text: string, start: number): string | null {
+  const openChar = text[start];
+  if (openChar !== "{" && openChar !== "[") return null;
+  const closeChar = openChar === "{" ? "}" : "]";
 
   let depth = 0;
   let inString = false;
@@ -71,18 +61,55 @@ function findBalancedJsonSubstring(text: string): string | null {
   return null;
 }
 
+/**
+ * Returns every balanced `{...}` / `[...]` substring in document order. CLI
+ * output frequently includes preamble or log lines before the real payload, so
+ * callers must be able to skip an invalid first bracket and try later ones.
+ */
+function collectBalancedJsonCandidates(text: string): string[] {
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  for (
+    let i = 0;
+    i < text.length && candidates.length < MAX_JSON_CANDIDATES;
+    i++
+  ) {
+    const ch = text[i];
+    if (ch !== "{" && ch !== "[") continue;
+    const balanced = findBalancedJsonFrom(text, i);
+    if (balanced && !seen.has(balanced)) {
+      seen.add(balanced);
+      candidates.push(balanced);
+    }
+  }
+  return candidates;
+}
+
+function extractFencedJsonBlocks(text: string): string[] {
+  const blocks: string[] = [];
+  const fenceRe = /```(?:json)?\s*\r?\n([\s\S]*?)```/gi;
+  let match: RegExpExecArray | null;
+  while ((match = fenceRe.exec(text)) !== null) {
+    const body = match[1].trim();
+    if (body) blocks.push(body);
+  }
+  return blocks;
+}
+
 function tryParseJson(raw: string): unknown | undefined {
   const exact = tryParseExactJson(raw);
   if (exact !== undefined) return exact;
 
   const cleaned = stripMarkdownFences(raw);
-  const balanced = findBalancedJsonSubstring(cleaned);
-  if (!balanced) return undefined;
-  try {
-    return JSON.parse(balanced);
-  } catch {
-    return undefined;
+  const balanced = collectBalancedJsonCandidates(cleaned);
+  for (const candidate of balanced) {
+    try {
+      return JSON.parse(candidate);
+    } catch {
+      // Try the next balanced candidate.
+    }
   }
+  return undefined;
 }
 
 function extractUsageFromRecord(record: Record<string, unknown>): TokenUsage | undefined {
@@ -299,45 +326,50 @@ export function parseAndValidateStructuredOutput<T>(
     throw new AiProviderError("INVALID_OUTPUT", "AI provider returned an empty response.");
   }
 
-  let candidate: unknown;
-  let usage: TokenUsage | undefined;
+  // Build a deterministic list of parsed candidates. This intentionally
+  // unwraps known CLI envelopes *before* schema validation so an envelope with
+  // every field optional can never masquerade as a successful empty result.
+  const candidates: Array<{ value: unknown; usage?: TokenUsage }> = [];
 
   const exactParsed = tryParseExactJson(trimmed);
   if (exactParsed !== undefined) {
-    const directCheck = schema.safeParse(exactParsed);
-    if (directCheck.success) {
-      return { data: directCheck.data };
-    }
-    const unwrapped = unwrapEnvelope(exactParsed);
-    candidate = unwrapped.payload;
-    usage = unwrapped.usage;
-  } else {
-    const ndjson = parseNdjsonFallback(trimmed);
-    if (ndjson) {
-      candidate = ndjson.payload;
-      usage = ndjson.usage;
-    } else {
-      const balancedParsed = tryParseJson(trimmed);
-      if (balancedParsed === undefined) {
-        throw new AiProviderError("INVALID_OUTPUT", "AI provider output did not contain valid JSON.");
-      }
-      const directCheck = schema.safeParse(balancedParsed);
-      if (directCheck.success) {
-        return { data: directCheck.data };
-      }
-      const unwrapped = unwrapEnvelope(balancedParsed);
-      candidate = unwrapped.payload;
-      usage = unwrapped.usage;
+    candidates.push({ value: exactParsed });
+  }
+
+  for (const block of extractFencedJsonBlocks(trimmed)) {
+    const parsedBlock = tryParseExactJson(block);
+    if (parsedBlock !== undefined) {
+      candidates.push({ value: parsedBlock });
     }
   }
 
-  const validated = schema.safeParse(candidate);
-  if (!validated.success) {
-    throw new AiProviderError(
-      "INVALID_OUTPUT",
-      `AI output failed schema validation: ${validated.error.issues[0]?.message ?? "schema mismatch"}`
-    );
+  const ndjson = parseNdjsonFallback(trimmed);
+  if (ndjson) {
+    // Keep the usage parsed from the NDJSON stream: the payload itself does not
+    // carry it, so dropping it here would silently lose token accounting.
+    candidates.push({ value: ndjson.payload, usage: ndjson.usage });
   }
 
-  return { data: validated.data, usage };
+  for (const candidateText of collectBalancedJsonCandidates(trimmed)) {
+    try {
+      candidates.push({ value: JSON.parse(candidateText) });
+    } catch {
+      // Ignore unbalanced/invalid fragments and continue with the rest.
+    }
+  }
+
+  let lastIssue: string | undefined;
+  for (const candidate of candidates) {
+    const unwrapped = unwrapEnvelope(candidate.value);
+    const validated = schema.safeParse(unwrapped.payload);
+    if (validated.success) {
+      return { data: validated.data, usage: unwrapped.usage ?? candidate.usage };
+    }
+    lastIssue = validated.error.issues[0]?.message ?? lastIssue;
+  }
+
+  throw new AiProviderError(
+    "INVALID_OUTPUT",
+    `AI output failed schema validation: ${lastIssue ?? "schema mismatch"}`
+  );
 }

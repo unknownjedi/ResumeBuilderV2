@@ -329,6 +329,9 @@ export function ImportReviewPanel({
 }: ImportReviewPanelProps) {
   const { toast } = useToast();
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
+  // State updates are async; a ref guards against a second drop/selection that
+  // arrives before `importing` has re-rendered the drop zone.
+  const importingRef = React.useRef(false);
 
   const [useAiStructuring, setUseAiStructuring] = React.useState(true);
   const [dragActive, setDragActive] = React.useState(false);
@@ -461,6 +464,7 @@ export function ImportReviewPanel({
 
   const handleFileUpload = React.useCallback(
     async (file: File) => {
+      if (importingRef.current) return;
       setImportError(null);
 
       if (!isAllowedResumeFile(file)) {
@@ -477,6 +481,7 @@ export function ImportReviewPanel({
         return;
       }
 
+      importingRef.current = true;
       setImporting(true);
       try {
         const result = await importResumeFile(file, useAiStructuring);
@@ -532,6 +537,7 @@ export function ImportReviewPanel({
           tone: "danger",
         });
       } finally {
+        importingRef.current = false;
         setImporting(false);
         if (fileInputRef.current) {
           fileInputRef.current.value = "";
@@ -1204,17 +1210,20 @@ export function ImportReviewPanel({
         <div
           onDragOver={(e) => {
             e.preventDefault();
-            setDragActive(true);
+            if (!importingRef.current) setDragActive(true);
           }}
           onDragLeave={() => setDragActive(false)}
           onDrop={(e) => {
             e.preventDefault();
             setDragActive(false);
+            if (importingRef.current) return;
             const dropped = e.dataTransfer.files?.[0];
             if (dropped) void handleFileUpload(dropped);
           }}
+          aria-disabled={importing}
           className={cn(
             "lg:col-span-7 flex flex-col justify-between gap-3 rounded-[6px] border border-dashed p-4 transition-colors",
+            importing ? "pointer-events-none opacity-60" : "",
             dragActive
               ? "border-[var(--accent)] bg-[var(--accent-soft)]"
               : "border-[var(--control-border)] bg-[var(--surface-raised)]"
@@ -1249,6 +1258,7 @@ export function ImportReviewPanel({
                 variant="primary"
                 size="sm"
                 loading={importing}
+                disabled={importing}
                 onClick={() => fileInputRef.current?.click()}
               >
                 <Upload className="h-3.5 w-3.5" aria-hidden="true" />

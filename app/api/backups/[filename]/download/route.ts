@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { NextResponse } from "next/server";
 import { checkLocalGet } from "@/app/api/jobs/_helpers";
+import { logger } from "@/server/logging/logger";
 import {
   BackupServiceError,
   resolveBackupArchivePath,
@@ -19,7 +20,7 @@ export async function GET(
 
   try {
     const { filename } = await context.params;
-    const archivePath = resolveBackupArchivePath(decodeURIComponent(filename));
+    const archivePath = resolveBackupArchivePath(filename);
     const safeName = path.basename(archivePath).replace(/"/g, "");
     const buffer = fs.readFileSync(/*turbopackIgnore: true*/ archivePath);
 
@@ -40,13 +41,20 @@ export async function GET(
         { status: err.status }
       );
     }
+    logger.error(
+      "backup.download.failed",
+      "Unexpected failure downloading a backup.",
+      {
+        errorCode: "BACKUP_DOWNLOAD_ERROR",
+        meta: { reason: err instanceof Error ? err.message : String(err) },
+      }
+    );
     return NextResponse.json(
       {
         ok: false,
         error: {
           code: "BACKUP_DOWNLOAD_ERROR",
-          message:
-            err instanceof Error ? err.message : "Failed to download backup.",
+          message: "Failed to download backup.",
         },
       },
       { status: 500 }

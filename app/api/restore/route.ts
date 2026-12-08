@@ -2,8 +2,15 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import {
+  bodyTooLargeResponse,
+  isRequestBodyTooLarge,
+  readBodyFormData,
+  readBodyText,
+} from "@/app/api/_request-body";
 import { checkLocalMutation } from "@/app/api/jobs/_helpers";
 import { assertPathWithin, ensureAppDirectories, writeSecureFile } from "@/server/files/paths";
+import { logger } from "@/server/logging/logger";
 import {
   BackupServiceError,
   MAX_BACKUP_ARCHIVE_BYTES,
@@ -13,6 +20,9 @@ import {
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+
+const MAX_RESTORE_JSON_BYTES = 64 * 1024;
+const MAX_RESTORE_MULTIPART_BYTES = MAX_BACKUP_ARCHIVE_BYTES + 1024 * 1024;
 
 const RestoreByFilenameSchema = z
   .object({
@@ -35,7 +45,7 @@ export async function POST(req: Request): Promise<NextResponse> {
     let createPreRestoreBackup = true;
 
     if (contentType.includes("multipart/form-data")) {
-      const formData = await req.formData();
+      const formData = await readBodyFormData(req, MAX_RESTORE_MULTIPART_BYTES);
       const uploaded = formData.get("file");
       const rawConfirm = formData.get("confirmRestore");
       const rawPreBackup = formData.get("createPreRestoreBackup");
@@ -67,7 +77,13 @@ export async function POST(req: Request): Promise<NextResponse> {
       writeSecureFile(tempUploadPath, bytes);
       targetArchivePath = tempUploadPath;
     } else {
-      const rawJson: unknown = await req.json().catch(() => null);
+      const rawText = await readBodyText(req, MAX_RESTORE_JSON_BYTES);
+      let rawJson: unknown = null;
+      try {
+        rawJson = rawText.trim() ? JSON.parse(rawText) : null;
+      } catch {
+        rawJson = null;
+      }
       const parsed = RestoreByFilenameSchema.parse(rawJson);
       confirmRestore = parsed.confirmRestore;
       createPreRestoreBackup = parsed.createPreRestoreBackup;
@@ -87,6 +103,9 @@ export async function POST(req: Request): Promise<NextResponse> {
       dbChecksumSha256: result.dbChecksumSha256,
     });
   } catch (err) {
+    if (isRequestBodyTooLarge(err)) {
+      return bodyTooLargeResponse(MAX_RESTORE_MULTIPART_BYTES);
+    }
     if (err instanceof BackupServiceError) {
       return NextResponse.json(
         { ok: false, error: { code: err.code, message: err.message } },
@@ -105,12 +124,16 @@ export async function POST(req: Request): Promise<NextResponse> {
         { status: 400 }
       );
     }
+    logger.error("restore.failed", "Unexpected failure restoring a backup.", {
+      errorCode: "RESTORE_ERROR",
+      meta: { reason: err instanceof Error ? err.message : String(err) },
+    });
     return NextResponse.json(
       {
         ok: false,
         error: {
           code: "RESTORE_ERROR",
-          message: err instanceof Error ? err.message : "Restore failed.",
+          message: "Restore failed.",
         },
       },
       { status: 500 }

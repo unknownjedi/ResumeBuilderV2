@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
 
@@ -9,7 +10,12 @@ const modeArg = process.argv.includes("--mode")
   ? process.argv[process.argv.indexOf("--mode") + 1]
   : "start";
 const isDev = modeArg === "dev";
-const FORCE_KILL_AFTER_MS = 1_500;
+// Must exceed the worker's graceful drain budget (WORKER_SHUTDOWN_DRAIN_MS,
+// 5s) so Ctrl+C lets it release leases/close SQLite before any SIGKILL.
+export const FORCE_KILL_AFTER_MS = Number.parseInt(
+  process.env.PJC_FORCE_KILL_AFTER_MS ?? "",
+  10
+) || 7_500;
 
 function prefixLines(stream, label, dest) {
   let remainder = "";
@@ -183,4 +189,7 @@ function main() {
   });
 }
 
-main();
+const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : "";
+if (invokedPath && fileURLToPath(import.meta.url) === invokedPath) {
+  main();
+}

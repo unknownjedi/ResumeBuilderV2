@@ -82,7 +82,6 @@ export async function tailorResumeForJob(
   input: {
     searchProfileId?: string;
     personaId?: string;
-    emphasizeFactIds?: string[];
     regenerate?: boolean;
   } = {}
 ): Promise<ResumeDraftDetail> {
@@ -358,7 +357,13 @@ export async function getPersonaExcludedItemKeys(
     }
   );
   const data = await parseJsonSafe(response);
-  if (!response.ok) return [];
+  if (!response.ok) {
+    throw buildApiError(
+      data,
+      response.status,
+      `Failed to load persona exclusions (HTTP ${response.status}).`
+    );
+  }
   const root = asRecord(data);
   const persona = asRecord(root?.persona);
   const items = Array.isArray(persona?.items) ? persona.items : [];

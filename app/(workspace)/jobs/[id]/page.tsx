@@ -6,5 +6,5 @@ interface JobDetailPageProps {
 
 export default async function JobDetailPage({ params }: JobDetailPageProps) {
   const { id } = await params;
-  return <JobDetailPageClient jobId={decodeURIComponent(id)} />;
+  return <JobDetailPageClient jobId={id} />;
 }

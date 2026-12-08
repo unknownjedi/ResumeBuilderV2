@@ -3,9 +3,11 @@ import { checkLocalMutation, parseJsonBody } from "@/app/api/jobs/_helpers";
 import { getDb } from "@/server/db/client";
 import { PdfBrowserMissingError } from "@/server/documents/resume-renderer";
 import {
+  buildPacketContentDisposition,
   bundleApplicationPacketZip,
   BundleApplicationPacketSchema,
   mapMaterialsServiceError,
+  toHeaderSafeAscii,
 } from "@/server/services/applications";
 
 export const runtime = "nodejs";
@@ -35,11 +37,16 @@ export async function POST(
       status: 200,
       headers: {
         "Content-Type": packet.mimeType,
-        "Content-Disposition": `attachment; filename="${packet.filename}"`,
+        "Content-Disposition": buildPacketContentDisposition(
+          packet.filename,
+          packet.filenameUtf8
+        ),
         "Content-Length": String(packet.buffer.byteLength),
         "Cache-Control": "no-store",
         "X-Content-Type-Options": "nosniff",
-        "X-Packet-Files": JSON.stringify(packet.includedFiles),
+        "X-Packet-Files": JSON.stringify(
+          packet.includedFiles.map(toHeaderSafeAscii)
+        ),
       },
     });
   } catch (err) {

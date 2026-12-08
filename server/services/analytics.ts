@@ -625,16 +625,18 @@ export function getAnalyticsData(options?: {
 
       const appliedIndex = bucketFor(stage.appliedAtMs);
       if (appliedIndex !== null) weeks[appliedIndex].point.applied += 1;
-
-      const responseIndex = bucketFor(stage.responseAtMs);
-      if (responseIndex !== null) weeks[responseIndex].point.responses += 1;
-
-      const interviewIndex = bucketFor(stage.interviewAtMs);
-      if (interviewIndex !== null) weeks[interviewIndex].point.interviews += 1;
-
-      const offerIndex = bucketFor(stage.offerAtMs);
-      if (offerIndex !== null) weeks[offerIndex].point.offers += 1;
     }
+
+    // Later-stage events are bucketed from their own timestamps so applications
+    // without an applied timestamp still show up in the trend.
+    const responseIndex = bucketFor(stage.responseAtMs);
+    if (responseIndex !== null) weeks[responseIndex].point.responses += 1;
+
+    const interviewIndex = bucketFor(stage.interviewAtMs);
+    if (interviewIndex !== null) weeks[interviewIndex].point.interviews += 1;
+
+    const offerIndex = bucketFor(stage.offerAtMs);
+    if (offerIndex !== null) weeks[offerIndex].point.offers += 1;
 
     const profile = profileNames.get(row.search_profile_id) ?? null;
     const personaKey = profile?.personaId ?? "unassigned";

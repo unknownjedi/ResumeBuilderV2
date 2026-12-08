@@ -431,6 +431,9 @@ export const jobRequirements = sqliteTable(
     })
       .notNull()
       .default("not_reviewed"),
+    evidenceLinkIdsJson: text("evidence_link_ids_json")
+      .notNull()
+      .default("[]"),
     extractionConfidence: real("extraction_confidence"),
     analysisSource: text("analysis_source", {
       enum: ["deterministic", "ai", "manual"],

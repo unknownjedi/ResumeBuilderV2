@@ -1,7 +1,14 @@
 import { NextResponse } from "next/server";
 import { ZodError } from "zod";
 import { guardMutation, validateHostAndOrigin } from "@/server/security/host-origin";
+import {
+  bodyTooLargeResponse,
+  isRequestBodyTooLarge,
+  readBodyText,
+} from "@/app/api/_request-body";
 import { SourceServiceError } from "@/server/services/sources";
+
+const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
 
 export function checkLocalGet(req: Request): NextResponse | null {
   const hostCheck = validateHostAndOrigin(req);
@@ -24,8 +31,11 @@ export async function parseJsonBody(
 ): Promise<{ ok: true; data: unknown } | { ok: false; response: NextResponse }> {
   let rawText: string;
   try {
-    rawText = await req.text();
-  } catch {
+    rawText = await readBodyText(req, MAX_JSON_BODY_BYTES);
+  } catch (err) {
+    if (isRequestBodyTooLarge(err)) {
+      return { ok: false, response: bodyTooLargeResponse(MAX_JSON_BODY_BYTES) };
+    }
     return {
       ok: false,
       response: NextResponse.json(

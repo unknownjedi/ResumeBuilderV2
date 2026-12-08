@@ -19,6 +19,7 @@ import {
   normalizeWorkplaceType,
   parseFeedDateToIso,
   safeCanonicalUrl,
+  selectDetailEnrichmentWindow,
   stableHashId,
   throwIfHttpErrorStatus,
   validateStaticOrConfiguredUrl,
@@ -464,11 +465,14 @@ async function attachPhenomDetails(
     targets.push({ index, jobId });
   });
 
-  for (const skipped of targets.slice(limit)) {
-    markers.set(skipped.index, { deferred: true });
+  const selected = selectDetailEnrichmentWindow(targets, limit, config);
+  const selectedIndexes = new Set(selected.map((target) => target.index));
+  for (const target of targets) {
+    if (!selectedIndexes.has(target.index)) {
+      markers.set(target.index, { deferred: true });
+    }
   }
 
-  const selected = targets.slice(0, limit);
   let cursor = 0;
   const worker = async (): Promise<void> => {
     while (true) {
@@ -703,6 +707,7 @@ export const phenomConnector: JobSourceConnector = {
     let totalHits = 0;
     let covered = false;
     let truncated = false;
+    let stalled = false;
     let pageCount = 0;
 
     while (pageCount < PHENOM_MAX_PAGES) {
@@ -732,6 +737,10 @@ export const phenomConnector: JobSourceConnector = {
 
       if (page.jobs.length === 0) {
         covered = offset >= totalHits;
+        // An empty page below totalHits is a stalled/truncated cursor. Do not
+        // emit the same offset again: the worker would re-fetch it up to its
+        // page cap and the run would stay permanently partial.
+        if (!covered) stalled = true;
         break;
       }
 
@@ -740,7 +749,10 @@ export const phenomConnector: JobSourceConnector = {
         break;
       }
 
-      if (offset <= previousOffset) break;
+      if (offset <= previousOffset) {
+        stalled = true;
+        break;
+      }
 
       if (collectedJobs.length >= PHENOM_MAX_JOBS) {
         truncated = offset < totalHits;
@@ -758,8 +770,8 @@ export const phenomConnector: JobSourceConnector = {
 
     return {
       jobs,
-      nextCursor: covered || truncated ? undefined : String(offset),
-      isCompleteSnapshot: initialOffset === 0 && covered && !truncated,
+      nextCursor: covered || truncated || stalled ? undefined : String(offset),
+      isCompleteSnapshot: initialOffset === 0 && covered && !truncated && !stalled,
       fetchedAt,
     };
   },

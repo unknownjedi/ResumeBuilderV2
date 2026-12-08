@@ -46,6 +46,7 @@ export async function PATCH(
         claimId,
         text: input.text,
         userEditedState: effectiveUserEditedState,
+        verificationStatus: input.verificationStatus,
         evidenceRefs: input.evidenceRefs,
       },
       getDb()

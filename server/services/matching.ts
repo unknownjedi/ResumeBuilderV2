@@ -65,6 +65,13 @@ import {
 export const MATCHING_CALCULATION_VERSION = "1.0.0";
 export const MATCHING_WEIGHT_VERSION = "1.0.0";
 
+/**
+ * Number of most-recent match runs retained per (job, search profile). Older
+ * runs and their evidence rows are pruned after each recomputation so Discover
+ * keeps the latest run without unbounded table growth.
+ */
+export const MATCH_RUN_RETENTION_LIMIT = 5;
+
 export class MatchingServiceError extends Error {
   readonly code: string;
   readonly status: number;
@@ -145,6 +152,7 @@ export const UpdateRequirementOverrideSchema = z
     candidateResponse: z.enum(CANDIDATE_RESPONSES).optional(),
     userPriorityOverride: z.enum(REQUIREMENT_PRIORITIES).nullable().optional(),
     overrideState: z.enum(["active", "orphaned"]).optional(),
+    evidenceLinkIds: z.array(z.string().trim().min(1).max(128)).max(50).optional(),
     recomputeMatches: z.boolean().optional().default(true),
   })
   .strict();
@@ -274,7 +282,7 @@ const US_STATE_ABBR_TO_NAME: Record<string, string> = {
   hi: "hawaii", id: "idaho", il: "illinois", in: "indiana", ia: "iowa",
   ks: "kansas", ky: "kentucky", la: "louisiana", me: "maine", md: "maryland",
   ma: "massachusetts", mi: "michigan", mn: "minnesota", ms: "mississippi",
-  mo: "missouri", mt: "montana", ne: "nebraska", nv: "nevada", nh: "newhampshire",
+  mo: "missouri", mt: "montana", ne: "nebraska", nv: "nevada", nh: "new hampshire",
   nj: "new jersey", nm: "new mexico", ny: "new york", nc: "north carolina",
   nd: "north dakota", oh: "ohio", ok: "oklahoma", or: "oregon", pa: "pennsylvania",
   ri: "rhode island", sc: "south carolina", sd: "south dakota", tn: "tennessee",
@@ -284,6 +292,32 @@ const US_STATE_ABBR_TO_NAME: Record<string, string> = {
 
 const US_STATE_NAME_TO_ABBR = new Map<string, string>(
   Object.entries(US_STATE_ABBR_TO_NAME).map(([abbr, full]) => [full, abbr])
+);
+
+const CA_PROVINCE_ABBR_TO_NAME: Record<string, string> = {
+  ab: "alberta",
+  bc: "british columbia",
+  mb: "manitoba",
+  nb: "new brunswick",
+  nl: "newfoundland and labrador",
+  ns: "nova scotia",
+  nt: "northwest territories",
+  nu: "nunavut",
+  on: "ontario",
+  pe: "prince edward island",
+  qc: "quebec",
+  sk: "saskatchewan",
+  yt: "yukon",
+};
+
+const CA_PROVINCE_NAME_TO_ABBR = new Map<string, string>(
+  Object.entries(CA_PROVINCE_ABBR_TO_NAME).map(([abbr, full]) => [full, abbr])
+);
+
+const KNOWN_COUNTRY_CODES = new Set(
+  "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET EU FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS XK YE YT ZA ZM ZW".split(
+    " "
+  )
 );
 
 function isCanonicalSeniority(raw: string | null | undefined): raw is CanonicalSeniority {
@@ -392,23 +426,30 @@ function normalizeCountryCode(raw: string | null | undefined): string | null {
   const cleaned = raw.trim().toLowerCase().replace(/\s+/g, " ");
   if (!cleaned) return null;
   if (COUNTRY_ALIASES[cleaned]) return COUNTRY_ALIASES[cleaned];
-  if (/^[a-z]{2}$/i.test(cleaned)) return cleaned.toUpperCase();
+  if (/^[a-z]{2}$/i.test(cleaned)) {
+    const upper = cleaned.toUpperCase();
+    return KNOWN_COUNTRY_CODES.has(upper) ? upper : null;
+  }
   return null;
 }
 
 function normalizeRegionToken(raw: string): string {
-  const lower = raw.trim().toLowerCase().replace(/\./g, "");
-  return US_STATE_NAME_TO_ABBR.get(lower) ?? lower;
+  const lower = raw.trim().toLowerCase().replace(/\./g, "").replace(/\s+/g, " ");
+  return (
+    US_STATE_NAME_TO_ABBR.get(lower) ??
+    CA_PROVINCE_NAME_TO_ABBR.get(lower) ??
+    lower
+  );
 }
 
-interface ParsedLocation {
+export interface ParsedLocation {
   city: string | null;
   region: string | null;
   countryCode: string | null;
   isUnrestrictedRemote: boolean;
 }
 
-function parseLocationParts(
+export function parseLocationParts(
   rawLocation: string | null | undefined,
   fallbackCountryCode?: string | null
 ): ParsedLocation {
@@ -434,7 +475,10 @@ function parseLocationParts(
   cleaned = cleaned
     .replace(/\b(fully\s+remote|remote|hybrid|on[- ]?site|in[- ]?office)\b/gi, " ")
     .replace(/[()[\]]/g, " ")
-    .replace(/\s*[-–|]+\s*/g, ", ")
+    // Only spaced hyphens separate location parts; unspaced hyphens inside a
+    // token (Winston-Salem, Baden-Württemberg) are part of the city name.
+    .replace(/\s+[-–|]+\s+/g, ", ")
+    .replace(/\s*[–|]+\s*/g, ", ")
     .replace(/\s+/g, " ")
     .trim();
 
@@ -442,28 +486,49 @@ function parseLocationParts(
     .split(",")
     .map((s) => s.trim())
     .filter((s) => s.length > 0 && !/^(worldwide|global|anywhere)$/i.test(s));
+  const worldwideRemote = mentionsWorldwide;
 
   if (segments.length === 0) {
     return {
       city: null,
       region: null,
       countryCode: mentionsWorldwide ? null : explicitCountry,
-      isUnrestrictedRemote: mentionsRemote && !explicitCountry,
+      isUnrestrictedRemote:
+        mentionsWorldwide || (mentionsRemote && !explicitCountry),
     };
   }
 
   let countryCode = explicitCountry;
   const remaining = [...segments];
 
-  // Check last segment as country
-  const lastCountry = normalizeCountryCode(remaining[remaining.length - 1]);
-  if (lastCountry) {
-    countryCode = lastCountry;
-    remaining.pop();
-  }
+  // A trailing US state abbreviation (or full state/province name) is a region,
+  // not a country. This avoids mapping "San Francisco, CA" to Canada,
+  // "Indianapolis, IN" to India, or "Austin, TX" to an invented country.
+  const lastRaw = remaining[remaining.length - 1];
+  const lastLower = lastRaw.toLowerCase().replace(/\./g, "").replace(/\s+/g, " ");
+  const lastCountry = normalizeCountryCode(lastRaw);
+  const explicitMatchesLast =
+    explicitCountry !== null && lastCountry === explicitCountry;
+  const lastIsUsState = Boolean(
+    US_STATE_ABBR_TO_NAME[lastLower] || US_STATE_NAME_TO_ABBR.has(lastLower)
+  );
+  const lastIsCaProvince = Boolean(
+    CA_PROVINCE_ABBR_TO_NAME[lastLower] ||
+      CA_PROVINCE_NAME_TO_ABBR.has(lastLower)
+  );
 
   let region: string | null = null;
   let city: string | null = null;
+
+  if ((lastIsUsState || lastIsCaProvince) && !explicitMatchesLast) {
+    region = normalizeRegionToken(lastRaw);
+    countryCode = lastIsCaProvince ? "CA" : "US";
+    remaining.pop();
+  } else if (lastCountry) {
+    // Check last segment as country after state/province recognition.
+    countryCode = lastCountry;
+    remaining.pop();
+  }
 
   if (remaining.length >= 2) {
     region = normalizeRegionToken(remaining[remaining.length - 1]);
@@ -489,9 +554,9 @@ function parseLocationParts(
   return {
     city,
     region,
-    countryCode,
+    countryCode: mentionsWorldwide ? null : countryCode,
     isUnrestrictedRemote:
-      mentionsRemote && !city && !region && !countryCode,
+      worldwideRemote || (mentionsRemote && !city && !region && !countryCode),
   };
 }
 
@@ -1241,9 +1306,26 @@ function matchRequirementAgainstProfile(
         };
       }
 
-      const relevantExps = factWithSkill?.matchingExpIds.length
-        ? facts.experiences.filter((e) => factWithSkill.matchingExpIds.includes(e.id))
-        : facts.experiences;
+      const relevantExpIds = new Set<string>(
+        factWithSkill?.matchingExpIds ?? []
+      );
+      if (matchedSkill) {
+        for (const exp of facts.experiences) {
+          if (
+            facts.linkedSkillIdsByFact
+              .get(`experience:${exp.id}`)
+              ?.has(matchedSkill.id)
+          ) {
+            relevantExpIds.add(exp.id);
+          }
+        }
+      }
+      // Never borrow unrelated role tenure: when the skill is only present
+      // outside dated experience entries, there is no skill-specific duration.
+      const relevantExps =
+        relevantExpIds.size > 0
+          ? facts.experiences.filter((e) => relevantExpIds.has(e.id))
+          : [];
       const relevantDur = computeMergedExperienceYears(relevantExps, nowMs);
 
       const linkedType = matchedSkill ? "skill" : factWithSkill!.factType;
@@ -1629,6 +1711,30 @@ function detectRelocationRequired(
  * factor-by-factor breakdown, and renormalized priority score for `(jobId, searchProfileId)`,
  * persisting `match_runs` and `match_evidence` in a short synchronous transaction.
  */
+function pruneMatchRunsForPair(
+  db: AppDatabase,
+  jobId: string,
+  searchProfileId: string,
+  keep = MATCH_RUN_RETENTION_LIMIT
+): void {
+  const staleRuns = db
+    .select({ id: matchRuns.id })
+    .from(matchRuns)
+    .where(
+      and(
+        eq(matchRuns.jobId, jobId),
+        eq(matchRuns.searchProfileId, searchProfileId)
+      )
+    )
+    .orderBy(desc(matchRuns.createdAt))
+    .all()
+    .slice(Math.max(1, keep));
+  for (const run of staleRuns) {
+    db.delete(matchEvidence).where(eq(matchEvidence.matchRunId, run.id)).run();
+    db.delete(matchRuns).where(eq(matchRuns.id, run.id)).run();
+  }
+}
+
 export function computeJobMatch(
   input: ComputeJobMatchInput
 ): ComputeJobMatchResult {
@@ -2010,7 +2116,7 @@ export function computeJobMatch(
       hardFilters.locationHard ||
       hardFilters.workplaceHard;
     if (remoteHard) {
-      if (jobLoc.countryCode) {
+      if (jobLoc.countryCode && !jobLoc.isUnrestrictedRemote) {
         if (!configuredRemoteCountries.includes(jobLoc.countryCode)) {
           hardFilterReasons.push("remote_country_mismatch");
         }
@@ -2513,6 +2619,8 @@ export function computeJobMatch(
           .run();
       }
 
+      pruneMatchRunsForPair(db, job.id, searchProfileRow.id);
+
       return createdAtIso;
     })
     .immediate();
@@ -2685,7 +2793,13 @@ export function updateJobRequirementOverride(
       ? parsed.userPriorityOverride
       : existing.userPriorityOverride;
   const nextOverrideState = parsed.overrideState ?? existing.overrideState;
+  const existingEvidenceLinkIds = parseStringArrayJson(existing.evidenceLinkIdsJson);
+  const nextEvidenceLinkIds =
+    parsed.evidenceLinkIds !== undefined
+      ? Array.from(new Set(parsed.evidenceLinkIds))
+      : existingEvidenceLinkIds;
 
+  let recomputedCount = 0;
   sqlite
     .transaction(() => {
       db.update(jobRequirements)
@@ -2694,10 +2808,21 @@ export function updateJobRequirementOverride(
           userPriorityOverride: nextPriorityOverride,
           overrideState: nextOverrideState,
           overrideUpdatedAt: nowIso,
+          evidenceLinkIdsJson: JSON.stringify(nextEvidenceLinkIds),
           updatedAt: nowIso,
         })
         .where(eq(jobRequirements.id, existing.id))
         .run();
+      // Recompute in the same transaction: a failure must not leave the
+      // override committed while matches still reflect the previous state.
+      if (parsed.recomputeMatches) {
+        recomputedCount = recomputeMatchesForJob(
+          job.id,
+          db,
+          sqlite,
+          now
+        ).recomputedCount;
+      }
     })
     .immediate();
 
@@ -2707,13 +2832,12 @@ export function updateJobRequirementOverride(
     .where(eq(jobRequirements.id, existing.id))
     .get()!;
 
-  const recomputed = parsed.recomputeMatches
-    ? recomputeMatchesForJob(job.id, db, sqlite, now)
-    : null;
-
   return {
-    requirement: updated,
-    recomputedCount: recomputed?.recomputedCount ?? 0,
+    requirement: {
+      ...updated,
+      evidenceLinkIds: parseStringArrayJson(updated.evidenceLinkIdsJson),
+    },
+    recomputedCount,
   };
 }
 

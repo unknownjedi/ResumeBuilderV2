@@ -21,6 +21,7 @@ import {
   normalizeWorkplaceType,
   parseIso8601Date,
   safeCanonicalUrl,
+  selectDetailEnrichmentWindow,
   stableHashId,
   throwIfHttpErrorStatus,
 } from "../utils";
@@ -225,12 +226,21 @@ function readPostingsPayload(parsed: unknown): {
   }
 
   const rawTotal = parsed.totalFound;
-  const totalFound =
-    typeof rawTotal === "number" && Number.isFinite(rawTotal) && rawTotal >= 0
-      ? Math.trunc(rawTotal)
-      : parsed.content.length;
+  if (
+    typeof rawTotal !== "number" ||
+    !Number.isFinite(rawTotal) ||
+    rawTotal < 0
+  ) {
+    // Never substitute the page length: that would mark the first page as the
+    // whole board and let ingestion close every unlisted posting.
+    throw new ConnectorError(
+      "MALFORMED_RESPONSE",
+      "SmartRecruiters postings response is missing a valid numeric totalFound.",
+      { retryable: false }
+    );
+  }
 
-  return { items: parsed.content, totalFound };
+  return { items: parsed.content, totalFound: Math.trunc(rawTotal) };
 }
 
 function readPostingId(item: Record<string, unknown>): string | null {
@@ -379,9 +389,16 @@ async function attachPostingDetails(
     targets.push({ item: rawItem, postingId });
   }
 
-  const selected = targets.slice(0, SMART_RECRUITERS_MAX_DETAIL_FETCHES);
-  for (const skipped of targets.slice(SMART_RECRUITERS_MAX_DETAIL_FETCHES)) {
-    skipped.item.detailDeferred = true;
+  const selected = selectDetailEnrichmentWindow(
+    targets,
+    SMART_RECRUITERS_MAX_DETAIL_FETCHES,
+    config
+  );
+  const selectedItems = new Set(selected);
+  for (const target of targets) {
+    if (!selectedItems.has(target)) {
+      target.item.detailDeferred = true;
+    }
   }
 
   let cursor = 0;

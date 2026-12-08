@@ -65,12 +65,49 @@ export const PRIMARY_NAV_ITEMS: NavItem[] = [
   },
 ];
 
+const DISCOVER_NAV_ITEM = PRIMARY_NAV_ITEMS[1];
+
+/**
+ * Job detail pages live under `/jobs/<id>` but belong to the Discover section
+ * of the app (they are opened from the Discover ledger/drawer).
+ */
+export function isJobDetailPath(pathname: string): boolean {
+  return pathname === "/jobs" || pathname.startsWith("/jobs/");
+}
+
+/**
+ * Resolves which top-level nav item owns a pathname. Job detail routes are
+ * mapped to the Discover section instead of falling back to Overview so the
+ * rail highlight and the top-bar title stay truthful.
+ */
 export function resolveNavItem(pathname: string): NavItem {
   if (pathname === "/") {
     return PRIMARY_NAV_ITEMS[0];
+  }
+  if (isJobDetailPath(pathname)) {
+    return {
+      ...DISCOVER_NAV_ITEM,
+      label: "Job details",
+      shortDescription: "Inspect a job posting, requirements, and evidence",
+    };
   }
   const match = PRIMARY_NAV_ITEMS.find(
     (item) => item.href !== "/" && pathname.startsWith(item.href)
   );
   return match ?? PRIMARY_NAV_ITEMS[0];
+}
+
+/** Whether a top-level nav link should render as the active destination. */
+export function isNavItemActive(item: NavItem, pathname: string): boolean {
+  if (item.href === "/") {
+    return pathname === "/";
+  }
+  if (item.href === DISCOVER_NAV_ITEM.href) {
+    return (
+      pathname === item.href ||
+      pathname.startsWith(`${item.href}/`) ||
+      isJobDetailPath(pathname)
+    );
+  }
+  return pathname === item.href || pathname.startsWith(`${item.href}/`);
 }

@@ -145,8 +145,8 @@ export function OfferPanel({
   const [offers, setOffers] = React.useState<ApplicationOfferRecord[]>([]);
   const [comparison, setComparison] = React.useState<OfferComparisonGroup[]>([]);
   const [loadedAppId, setLoadedAppId] = React.useState<string | null>(null);
-  const loading = loadedAppId !== applicationId;
   const [error, setError] = React.useState<string | null>(null);
+  const loading = loadedAppId !== applicationId && error === null;
   const [formOpen, setFormOpen] = React.useState(false);
   const [editingId, setEditingId] = React.useState<string | null>(null);
   const [form, setForm] = React.useState<OfferFormState>(emptyForm);
@@ -155,19 +155,31 @@ export function OfferPanel({
 
   React.useEffect(() => {
     let active = true;
+    // Reset local state after the commit so switching applications never shows
+    // the previous application's offers or form.
+    queueMicrotask(() => {
+      if (!active) return;
+      setOffers([]);
+      setComparison([]);
+      setLoadedAppId(null);
+      setForm(emptyForm());
+      setFormOpen(false);
+      setEditingId(null);
+      setError(null);
+    });
     void listOffers(applicationId)
       .then((result) => {
         if (!active) return;
         setOffers(result.offers);
         setComparison(result.comparison);
         setError(null);
+        setLoadedAppId(applicationId);
       })
       .catch((err) => {
         if (!active) return;
+        setOffers([]);
+        setComparison([]);
         setError(err instanceof Error ? err.message : "Failed to load offers.");
-      })
-      .finally(() => {
-        if (active) setLoadedAppId(applicationId);
       });
     return () => {
       active = false;

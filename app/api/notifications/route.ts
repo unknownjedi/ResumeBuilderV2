@@ -14,28 +14,31 @@ import {
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+function listResponse(): NextResponse {
+  const result = listNotifications({
+    db: getDb(),
+    sqlite: getSqlite(),
+  });
+
+  return NextResponse.json({
+    ok: true,
+    notifications: result.notifications,
+    unreadCounts: result.unreadCounts,
+    unreadTotal: result.unreadTotal,
+  });
+}
+
+/**
+ * Read-only notification listing. Anything that mutates notification state
+ * (including the `refresh` evaluation) must go through POST so the mutation
+ * origin guard applies.
+ */
 export async function GET(req: Request): Promise<NextResponse> {
   const blocked = checkLocalGet(req);
   if (blocked) return blocked;
 
   try {
-    const url = new URL(req.url);
-    const refresh = url.searchParams.get("refresh");
-    if (refresh === "1" || refresh === "true") {
-      refreshNotifications({ db: getDb(), sqlite: getSqlite() });
-    }
-
-    const result = listNotifications({
-      db: getDb(),
-      sqlite: getSqlite(),
-    });
-
-    return NextResponse.json({
-      ok: true,
-      notifications: result.notifications,
-      unreadCounts: result.unreadCounts,
-      unreadTotal: result.unreadTotal,
-    });
+    return listResponse();
   } catch {
     return NextResponse.json(
       {
@@ -43,6 +46,31 @@ export async function GET(req: Request): Promise<NextResponse> {
         error: {
           code: "NOTIFICATIONS_INTERNAL_ERROR",
           message: "Failed to load notifications.",
+        },
+      },
+      { status: 500 }
+    );
+  }
+}
+
+/** Evaluates due notifications (a write) and returns the refreshed list. */
+export async function POST(req: Request): Promise<NextResponse> {
+  const blocked = checkLocalMutation(req);
+  if (blocked) return blocked;
+
+  const parsedBody = await parseJsonBody(req, { allowEmpty: true });
+  if (!parsedBody.ok) return parsedBody.response;
+
+  try {
+    refreshNotifications({ db: getDb(), sqlite: getSqlite() });
+    return listResponse();
+  } catch {
+    return NextResponse.json(
+      {
+        ok: false,
+        error: {
+          code: "NOTIFICATIONS_INTERNAL_ERROR",
+          message: "Failed to refresh notifications.",
         },
       },
       { status: 500 }

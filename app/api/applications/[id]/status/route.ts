@@ -46,6 +46,7 @@ export async function POST(
         coverLetterId: input.coverLetterId,
         answerIds: input.answerIds,
         confirmSubmission: input.confirmSubmission,
+        resetSnapshot: input.resetSnapshot,
         appliedAt: input.appliedAt,
       },
       getDb()

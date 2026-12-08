@@ -1,9 +1,11 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import BetterSqlite3 from "better-sqlite3";
 import { drizzle, type BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import { ensureAppDirectories } from "../files/paths";
 import * as schema from "./schema/index";
+import type { MaintenanceState } from "./schema/system";
 
 export type SqliteDatabase = InstanceType<typeof BetterSqlite3>;
 export type AppDatabase = BetterSQLite3Database<typeof schema>;
@@ -15,6 +17,53 @@ const globalForDb = globalThis as typeof globalThis & {
 
 let productionSqlite: SqliteDatabase | undefined;
 let productionDrizzle: AppDatabase | undefined;
+
+// File identity of the process-wide singleton database. Tracked so a singleton
+// opened before a restore/reset is detected and re-opened against the new
+// `database/app.sqlite` instead of silently reading the unlinked old inode.
+let singletonDatabasePath: string | null = null;
+let singletonDatabaseIno: number | bigint | null = null;
+
+function readFileInode(filePath: string): number | bigint | null {
+  try {
+    return fs.statSync(filePath).ino;
+  } catch {
+    return null;
+  }
+}
+
+function rememberSingletonDatabaseIdentity(filePath: string): void {
+  singletonDatabasePath = filePath;
+  singletonDatabaseIno = readFileInode(filePath);
+}
+
+function clearSingletonDatabaseIdentity(): void {
+  singletonDatabasePath = null;
+  singletonDatabaseIno = null;
+}
+
+/**
+ * Returns the path/inode recorded when the process singleton was opened, or
+ * null when no singleton is open. Used by the worker to verify that it is still
+ * connected to the live `database/app.sqlite` after maintenance.
+ */
+export function getOpenDatabaseIdentity(): {
+  filePath: string;
+  ino: number | bigint | null;
+} | null {
+  if (!singletonDatabasePath) {
+    return null;
+  }
+  return { filePath: singletonDatabasePath, ino: singletonDatabaseIno };
+}
+
+function singletonDatabaseFileReplaced(): boolean {
+  if (!singletonDatabasePath || singletonDatabaseIno === null) {
+    return false;
+  }
+  const diskIno = readFileInode(singletonDatabasePath);
+  return diskIno !== null && diskIno !== singletonDatabaseIno;
+}
 
 const SCHEMA_DDL = `
 -- 14.1 Career data
@@ -409,6 +458,7 @@ CREATE TABLE IF NOT EXISTS job_requirements (
   priority TEXT NOT NULL DEFAULT 'unspecified',
   machine_support_state TEXT NOT NULL DEFAULT 'not_found_in_profile',
   candidate_response TEXT NOT NULL DEFAULT 'not_reviewed',
+  evidence_link_ids_json TEXT NOT NULL DEFAULT '[]',
   extraction_confidence REAL,
   analysis_source TEXT NOT NULL DEFAULT 'deterministic',
   analysis_version TEXT NOT NULL,
@@ -1099,6 +1149,11 @@ const V2_ADDITIVE_COLUMN_MIGRATIONS: ReadonlyArray<{
     column: "resolved_keywords_json",
     definition: "TEXT NOT NULL DEFAULT '{}'",
   },
+  {
+    table: "job_requirements",
+    column: "evidence_link_ids_json",
+    definition: "TEXT NOT NULL DEFAULT '[]'",
+  },
   // jobs V2.1 extensions
   {
     table: "jobs",
@@ -1186,6 +1241,117 @@ function applyConnectionPragmas(sqlite: SqliteDatabase, isMemory: boolean): void
 }
 
 /**
+ * A maintenance operation without live-owner metadata is considered abandoned
+ * only after this long. Concurrent operations in the current process are
+ * protected by the PID recorded in the journal.
+ */
+const STALE_MAINTENANCE_AGE_MS = 10 * 60 * 1000;
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * Resets a `system_maintenance` row left behind by a crashed restore/reset back
+ * to `normal`, so the app does not stay frozen forever. A live owner process
+ * (same host, PID still running) is never disturbed; legacy rows without owner
+ * metadata are only reclaimed once they are clearly stale.
+ */
+export function reconcileStaleMaintenanceState(
+  sqlite: SqliteDatabase,
+  now: Date = new Date()
+): boolean {
+  const nowMs = now.getTime();
+  const nowIso = now.toISOString();
+  const tx = sqlite.transaction((): boolean => {
+    const row = sqlite
+      .prepare(
+        `SELECT state, updated_at, journal_json
+         FROM system_maintenance
+         WHERE id = 1`
+      )
+      .get() as
+      | {
+          state: MaintenanceState;
+          updated_at: string;
+          journal_json: string | null;
+        }
+      | undefined;
+
+    if (!row || row.state === "normal") {
+      return false;
+    }
+
+    let ownerPid: number | null = null;
+    let ownerHostname: string | null = null;
+    if (row.journal_json) {
+      try {
+        const journal = JSON.parse(row.journal_json) as {
+          ownerPid?: unknown;
+          ownerHostname?: unknown;
+        };
+        if (typeof journal.ownerPid === "number") {
+          ownerPid = journal.ownerPid;
+        }
+        if (typeof journal.ownerHostname === "string") {
+          ownerHostname = journal.ownerHostname;
+        }
+      } catch {
+        // Malformed journal: fall through to the age-based check.
+      }
+    }
+
+    const ownerIsCheckable =
+      ownerPid !== null && ownerHostname === os.hostname();
+    if (
+      ownerIsCheckable &&
+      ownerPid !== null &&
+      isProcessAlive(ownerPid)
+    ) {
+      return false;
+    }
+    if (!ownerIsCheckable) {
+      const updatedMs = Date.parse(row.updated_at);
+      if (!Number.isNaN(updatedMs) && nowMs - updatedMs < STALE_MAINTENANCE_AGE_MS) {
+        return false;
+      }
+    }
+
+    const result = sqlite
+      .prepare(
+        `UPDATE system_maintenance
+         SET state = 'normal',
+             request_id = NULL,
+             request_type = NULL,
+             requested_at = NULL,
+             worker_ack_at = NULL,
+             journal_json = ?,
+             updated_at = ?
+         WHERE id = 1 AND state = ? AND updated_at = ?`
+      )
+      .run(
+        JSON.stringify({
+          lastCompletedReason: "stale_maintenance_recovered",
+          finishedAt: nowIso,
+        }),
+        nowIso,
+        row.state,
+        row.updated_at
+      );
+
+    return result.changes === 1;
+  });
+
+  return tx.immediate();
+}
+
+/**
  * Idempotently creates all tables, unique/query indexes, FTS5 table + triggers,
  * additive V2 migrations, and default singleton/seed rows.
  */
@@ -1198,6 +1364,11 @@ export function ensureDatabaseInitialized(sqlite: SqliteDatabase): void {
       `INSERT OR IGNORE INTO system_maintenance (id, state, updated_at) VALUES (1, 'normal', ?)`
     )
     .run(nowIso);
+  try {
+    reconcileStaleMaintenanceState(sqlite);
+  } catch {
+    // Recovery is best-effort; a failure here must not prevent the app from opening.
+  }
 }
 
 /**
@@ -1233,13 +1404,33 @@ export function createSqliteConnection(dbPath?: string): SqliteDatabase {
 
 /**
  * Returns the process-appropriate SQLite singleton (globalThis cached in development).
+ *
+ * If `database/app.sqlite` was atomically replaced (restore/reset) while a
+ * singleton handle was still cached, the stale handle is closed and the live
+ * file is re-opened. This prevents the worker/MCP server from continuing to
+ * read and write the unlinked pre-maintenance inode.
  */
 export function getSqlite(): SqliteDatabase {
   if (process.env.NODE_ENV === "development") {
-    return (globalForDb.jobCopilotDb ??= createSqliteConnection());
+    if (
+      globalForDb.jobCopilotDb &&
+      (!globalForDb.jobCopilotDb.open || singletonDatabaseFileReplaced())
+    ) {
+      closeDatabase();
+    }
+    if (!globalForDb.jobCopilotDb) {
+      const opened = createSqliteConnection();
+      rememberSingletonDatabaseIdentity(ensureAppDirectories().databaseFile);
+      globalForDb.jobCopilotDb = opened;
+    }
+    return globalForDb.jobCopilotDb;
+  }
+  if (productionSqlite && (!productionSqlite.open || singletonDatabaseFileReplaced())) {
+    closeDatabase();
   }
   if (!productionSqlite) {
     productionSqlite = createSqliteConnection();
+    rememberSingletonDatabaseIdentity(ensureAppDirectories().databaseFile);
   }
   return productionSqlite;
 }
@@ -1262,6 +1453,7 @@ export function getDb(): AppDatabase {
  * Closes the cached SQLite connection if open.
  */
 export function closeDatabase(): void {
+  clearSingletonDatabaseIdentity();
   if (globalForDb.jobCopilotDb) {
     if (globalForDb.jobCopilotDb.open) {
       globalForDb.jobCopilotDb.close();

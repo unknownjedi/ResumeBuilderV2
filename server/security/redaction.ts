@@ -9,6 +9,12 @@ const SENSITIVE_KEY_EXACT = new Set([
   "x-api-key",
   "apikey",
   "api_key",
+  "accesskey",
+  "access_key",
+  "secretkey",
+  "secret_key",
+  "clientsecret",
+  "client_secret",
   "accesstoken",
   "access_token",
   "refreshtoken",
@@ -20,6 +26,13 @@ const SENSITIVE_KEY_EXACT = new Set([
   "secret",
   "password",
   "passwd",
+  "pwd",
+  "signature",
+  "sig",
+  "jwt",
+  "session",
+  "sessionid",
+  "session_id",
   "privatekey",
   "private_key",
   "encryptionkey",
@@ -93,13 +106,23 @@ const SAFE_TOKEN_METADATA_KEYS = new Set([
 
 const SENSITIVE_KEY_SUBSTRING_RE = /(api_?key|secret|password|passwd|cookie|oauth|credential|private_?key|encryption_?key|auth_?header|access_?token|refresh_?token|bearer)/i;
 
+// Query keys frequently used for credentials. Compound names accept `_`, `-`,
+// and their URL-encoded underscore (`%5f`) forms; the trailing `[]`/`[0]`
+// suffix covers array-shaped query parameters.
+const QUERY_SECRET_KEY_SOURCE =
+  "(?:x-api-key|api(?:_|-|%5f)?key|apikey|access(?:_|-|%5f)?token|refresh(?:_|-|%5f)?token|id(?:_|-|%5f)?token|auth(?:_|-|%5f)?token|client(?:_|-|%5f)?secret|private(?:_|-|%5f)?key|secret(?:_|-|%5f)?key|session(?:_|-|%5f)?id|authorization|bearer|token|secret|password|passwd|pwd|credential(?:s)?|signature|sig|session|jwt|code|auth|key)";
+const QUERY_SECRET_PATTERN = new RegExp(
+  `([?&#;]${QUERY_SECRET_KEY_SOURCE}(?:\\[[^\\]]*\\]|%5b[^&=%]*%5d)?=)[^&#;\\s]+`,
+  "gi"
+);
+
 const STRING_REDACTION_PATTERNS: Array<[RegExp, string]> = [
   [/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, `Bearer ${REDACTED}`],
   [/(?:sk-proj-|sk-ant-|sk-)[A-Za-z0-9_-]{12,}/g, REDACTED],
   [/AIza[0-9A-Za-z_-]{20,}/g, REDACTED],
   [/gh[pousr]_[A-Za-z0-9]{20,}/g, REDACTED],
   [/xox[baprs]-[A-Za-z0-9-]{10,}/g, REDACTED],
-  [/([?&](?:api_?key|token|access_token|refresh_token|code|secret|password|key)=)[^&\s]+/gi, `$1${REDACTED}`],
+  [QUERY_SECRET_PATTERN, `$1${REDACTED}`],
   [/(https?:\/\/)([^:@\s/]+):([^@\s/]+)@/gi, `$1${REDACTED}:${REDACTED}@`],
   [/((?:cookie|set-cookie|authorization|x-api-key)\s*[:=]\s*)[^\r\n;]+/gi, `$1${REDACTED}`],
   [/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, REDACTED_EMAIL],

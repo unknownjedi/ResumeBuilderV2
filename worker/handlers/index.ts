@@ -507,6 +507,13 @@ export async function handleSourceFetch(
   let latestEtag: string | null = sourceRow.lastEtag;
   let latestLastModified: string | null = sourceRow.lastModified;
   let latestFetchedAt = startedAt;
+  // Ingestion commits in its own transaction before run/source bookkeeping and
+  // SSE emission. Once true, later failures must not mark the source failed.
+  let ingestCommitted = false;
+  let ingestResult: ReturnType<typeof ingestSourceBatch> | null = null;
+  let runOutcome: "succeeded" | "partial" = "partial";
+  let baselineMatchedJobs = 0;
+  let completedAt = startedAt;
 
   try {
     do {
@@ -559,54 +566,75 @@ export async function handleSourceFetch(
       throw new TaskCancelledError();
     }
 
-    const completedAt = new Date().toISOString();
+    completedAt = new Date().toISOString();
 
     if (isNotModified) {
-      ctx.sqlite
-        .transaction(() => {
-          const latestSource =
-            db
-              .select({ enabled: jobSources.enabled })
-              .from(jobSources)
+      const finalizeNotModified = () => {
+        ctx.sqlite
+          .transaction(() => {
+            const latestSource =
+              db
+                .select({ enabled: jobSources.enabled })
+                .from(jobSources)
+                .where(eq(jobSources.id, sourceId))
+                .get() ?? sourceRow;
+
+            db.update(sourceRuns)
+              .set({
+                completedAt,
+                fetchedCount: 0,
+                newCount: 0,
+                updatedCount: 0,
+                closedCount: 0,
+                isCompleteSnapshot: false,
+                outcome: "skipped_not_modified",
+              })
+              .where(eq(sourceRuns.id, runId))
+              .run();
+
+            db.update(jobSources)
+              .set({
+                lastSuccessAt: completedAt,
+                consecutiveFailures: 0,
+                healthState: latestSource.enabled ? "healthy" : "paused",
+                lastErrorCode: null,
+                lastErrorDetail: null,
+                lastEtag: latestEtag,
+                lastModified: latestLastModified,
+                updatedAt: completedAt,
+              })
               .where(eq(jobSources.id, sourceId))
-              .get() ?? sourceRow;
-
-          db.update(sourceRuns)
-            .set({
-              completedAt,
-              fetchedCount: 0,
-              newCount: 0,
-              updatedCount: 0,
-              closedCount: 0,
-              isCompleteSnapshot: false,
-              outcome: "skipped_not_modified",
-            })
-            .where(eq(sourceRuns.id, runId))
-            .run();
-
-          db.update(jobSources)
-            .set({
-              lastSuccessAt: completedAt,
-              consecutiveFailures: 0,
-              healthState: latestSource.enabled ? "healthy" : "paused",
-              lastErrorCode: null,
-              lastErrorDetail: null,
-              lastEtag: latestEtag,
-              lastModified: latestLastModified,
-              updatedAt: completedAt,
-            })
-            .where(eq(jobSources.id, sourceId))
-            .run();
-
-          emitResourceUpdatedSync(
-            ctx.sqlite,
-            ctx.task,
-            "source",
+              .run();
+          })
+          .immediate();
+      };
+      finalizeNotModified();
+      try {
+        ctx.sqlite
+          .transaction(() => {
+            emitResourceUpdatedSync(
+              ctx.sqlite,
+              ctx.task,
+              "source",
+              sourceId,
+              completedAt
+            );
+          })
+          .immediate();
+      } catch (emitErr) {
+        logger.warn(
+          "source.fetch.emit_failed",
+          "Failed emitting source update after a not-modified run.",
+          {
+            taskId: ctx.task.id,
             sourceId,
-            completedAt
-          );
-        })
-        .immediate();
+            meta: {
+              error:
+                emitErr instanceof Error ? emitErr.message : "unknown_error",
+            },
+          }
+        );
+      }
 
       ctx.reportProgress({
         stage: "completed",
@@ -692,7 +720,7 @@ export async function handleSourceFetch(
       }
     }
 
-    const ingestResult = ingestSourceBatch({
+    const ingested = ingestSourceBatch({
       db,
       sqlite: ctx.sqlite,
       source: {
@@ -712,11 +740,12 @@ export async function handleSourceFetch(
       },
       now: new Date(completedAt),
     });
+    ingestResult = ingested;
+    ingestCommitted = true;
 
     // Run deterministic baseline matching for touched jobs before emitting job SSE updates
     // so UI refetches observe populated match_runs immediately.
-    let baselineMatchedJobs = 0;
-    if (ingestResult.touchedJobIds.length > 0) {
+    if (ingested.touchedJobIds.length > 0) {
       ctx.reportProgress({
         stage: "matching",
         percent: 90,
@@ -724,7 +753,7 @@ export async function handleSourceFetch(
         resourceId: sourceId,
       });
 
-      for (const touchedJobId of ingestResult.touchedJobIds) {
+      for (const touchedJobId of ingested.touchedJobIds) {
         if (ctx.isCancelled()) {
           break;
         }
@@ -749,87 +778,171 @@ export async function handleSourceFetch(
       }
     }
 
-    const runOutcome = allPagesCompleteSnapshot ? "succeeded" : "partial";
+    runOutcome = allPagesCompleteSnapshot ? "succeeded" : "partial";
 
-    ctx.sqlite
-      .transaction(() => {
-        const latestSource =
-          db
-            .select({
-              enabled: jobSources.enabled,
-              lastSuccessfulFullScanAt: jobSources.lastSuccessfulFullScanAt,
+    const finalizeSourceRun = () => {
+      ctx.sqlite
+        .transaction(() => {
+          const latestSource =
+            db
+              .select({
+                enabled: jobSources.enabled,
+                lastSuccessfulFullScanAt: jobSources.lastSuccessfulFullScanAt,
+              })
+              .from(jobSources)
+              .where(eq(jobSources.id, sourceId))
+              .get() ?? sourceRow;
+
+          const nextHealthState: SourceHealthState = !latestSource.enabled
+            ? "paused"
+            : allPagesCompleteSnapshot
+              ? "healthy"
+              : "degraded";
+
+          db.update(sourceRuns)
+            .set({
+              completedAt,
+              fetchedCount: ingested.fetchedCount,
+              newCount: ingested.newCount,
+              updatedCount: ingested.updatedCount,
+              closedCount: ingested.closedCount,
+              isCompleteSnapshot: allPagesCompleteSnapshot,
+              outcome: runOutcome,
             })
-            .from(jobSources)
+            .where(eq(sourceRuns.id, runId))
+            .run();
+
+          db.update(jobSources)
+            .set({
+              lastSuccessAt: completedAt,
+              lastSuccessfulFullScanAt: allPagesCompleteSnapshot
+                ? completedAt
+                : latestSource.lastSuccessfulFullScanAt,
+              consecutiveFailures: 0,
+              healthState: nextHealthState,
+              lastErrorCode: null,
+              lastErrorDetail: null,
+              lastEtag: latestEtag,
+              lastModified: latestLastModified,
+              updatedAt: completedAt,
+            })
             .where(eq(jobSources.id, sourceId))
-            .get() ?? sourceRow;
+            .run();
+        })
+        .immediate();
+    };
 
-        const nextHealthState: SourceHealthState = !latestSource.enabled
-          ? "paused"
-          : allPagesCompleteSnapshot
-            ? "healthy"
-            : "degraded";
-
-        db.update(sourceRuns)
-          .set({
-            completedAt,
-            fetchedCount: ingestResult.fetchedCount,
-            newCount: ingestResult.newCount,
-            updatedCount: ingestResult.updatedCount,
-            closedCount: ingestResult.closedCount,
-            isCompleteSnapshot: allPagesCompleteSnapshot,
-            outcome: runOutcome,
-          })
-          .where(eq(sourceRuns.id, runId))
-          .run();
-
-        db.update(jobSources)
-          .set({
-            lastSuccessAt: completedAt,
-            lastSuccessfulFullScanAt: allPagesCompleteSnapshot
-              ? completedAt
-              : latestSource.lastSuccessfulFullScanAt,
-            consecutiveFailures: 0,
-            healthState: nextHealthState,
-            lastErrorCode: null,
-            lastErrorDetail: null,
-            lastEtag: latestEtag,
-            lastModified: latestLastModified,
-            updatedAt: completedAt,
-          })
-          .where(eq(jobSources.id, sourceId))
-          .run();
-
-        emitResourceUpdatedSync(
-          ctx.sqlite,
-          ctx.task,
-          "source",
+    try {
+      finalizeSourceRun();
+    } catch (bookkeepingErr) {
+      // Ingest already committed. Never fall through to the failure path (which
+      // would increment consecutiveFailures/auto-disable a healthy source).
+      logger.error(
+        "source.fetch.bookkeeping_failed",
+        "Post-ingest run/source bookkeeping failed after a successful ingest.",
+        {
+          taskId: ctx.task.id,
           sourceId,
-          completedAt
+          meta: {
+            runId,
+            error:
+              bookkeepingErr instanceof Error
+                ? bookkeepingErr.message
+                : "unknown_error",
+          },
+        }
+      );
+      try {
+        ctx.sqlite
+          .prepare(
+            `UPDATE source_runs
+             SET completed_at = ?,
+                 fetched_count = ?,
+                 new_count = ?,
+                 updated_count = ?,
+                 closed_count = ?,
+                 is_complete_snapshot = ?,
+                 outcome = ?
+             WHERE id = ? AND outcome = 'running'`
+          )
+          .run(
+            completedAt,
+            ingested.fetchedCount,
+            ingested.newCount,
+            ingested.updatedCount,
+            ingested.closedCount,
+            allPagesCompleteSnapshot ? 1 : 0,
+            runOutcome,
+            runId
+          );
+      } catch (fallbackErr) {
+        logger.warn(
+          "source.fetch.bookkeeping_fallback_failed",
+          "Fallback source_run finalization also failed; startup reconciliation will repair it.",
+          {
+            taskId: ctx.task.id,
+            sourceId,
+            meta: {
+              runId,
+              error:
+                fallbackErr instanceof Error
+                  ? fallbackErr.message
+                  : "unknown_error",
+            },
+          }
         );
+      }
+    }
 
-        if (ingestResult.touchedJobIds.length > 0) {
-          if (ingestResult.touchedJobIds.length <= MAX_PER_JOB_SSE_EVENTS) {
-            for (const jobId of ingestResult.touchedJobIds) {
+    try {
+      ctx.sqlite
+        .transaction(() => {
+          emitResourceUpdatedSync(
+            ctx.sqlite,
+            ctx.task,
+            "source",
+            sourceId,
+            completedAt
+          );
+
+          if (ingested.touchedJobIds.length > 0) {
+            if (ingested.touchedJobIds.length <= MAX_PER_JOB_SSE_EVENTS) {
+              for (const jobId of ingested.touchedJobIds) {
+                emitResourceUpdatedSync(
+                  ctx.sqlite,
+                  ctx.task,
+                  "job",
+                  jobId,
+                  completedAt
+                );
+              }
+            } else {
               emitResourceUpdatedSync(
                 ctx.sqlite,
                 ctx.task,
                 "job",
-                jobId,
+                null,
                 completedAt
               );
             }
-          } else {
-            emitResourceUpdatedSync(
-              ctx.sqlite,
-              ctx.task,
-              "job",
-              null,
-              completedAt
-            );
           }
+        })
+        .immediate();
+    } catch (emitErr) {
+      logger.warn(
+        "source.fetch.emit_failed",
+        "Failed emitting source/job update events after ingestion.",
+        {
+          taskId: ctx.task.id,
+          sourceId,
+          meta: {
+            runId,
+            error:
+              emitErr instanceof Error ? emitErr.message : "unknown_error",
+          },
         }
-      })
-      .immediate();
+      );
+    }
 
     ctx.reportProgress({
       stage: "completed",
@@ -844,10 +957,10 @@ export async function handleSourceFetch(
       meta: {
         runId,
         outcome: runOutcome,
-        fetchedCount: ingestResult.fetchedCount,
-        newCount: ingestResult.newCount,
-        updatedCount: ingestResult.updatedCount,
-        closedCount: ingestResult.closedCount,
+        fetchedCount: ingested.fetchedCount,
+        newCount: ingested.newCount,
+        updatedCount: ingested.updatedCount,
+        closedCount: ingested.closedCount,
         baselineMatchedJobs,
         repair: repairResult
           ? {
@@ -867,7 +980,7 @@ export async function handleSourceFetch(
         runId,
         outcome: runOutcome,
         baselineMatchedJobs,
-        ...ingestResult,
+        ...ingested,
         repair: repairResult
           ? {
               repaired: repairResult.repaired,
@@ -880,21 +993,274 @@ export async function handleSourceFetch(
   } catch (err) {
     const failedAt = new Date().toISOString();
 
+    if (ingestCommitted && ingestResult) {
+      // The batch was already durably ingested. Any later failure (progress
+      // write, bookkeeping, matching) must not flip the source to failing or
+      // auto-disable it. Finalize the run best-effort and succeed the task.
+      const committedOutcome: "succeeded" | "partial" = allPagesCompleteSnapshot
+        ? "succeeded"
+        : "partial";
+      try {
+        ctx.sqlite
+          .prepare(
+            `UPDATE source_runs
+             SET completed_at = ?,
+                 fetched_count = ?,
+                 new_count = ?,
+                 updated_count = ?,
+                 closed_count = ?,
+                 is_complete_snapshot = ?,
+                 outcome = ?
+             WHERE id = ? AND outcome = 'running'`
+          )
+          .run(
+            failedAt,
+            ingestResult.fetchedCount,
+            ingestResult.newCount,
+            ingestResult.updatedCount,
+            ingestResult.closedCount,
+            allPagesCompleteSnapshot ? 1 : 0,
+            committedOutcome,
+            runId
+          );
+      } catch (finalizeErr) {
+        logger.warn(
+          "source.fetch.run_finalize_failed",
+          "Failed finalizing a committed source run after a later error.",
+          {
+            taskId: ctx.task.id,
+            sourceId,
+            meta: {
+              runId,
+              error:
+                finalizeErr instanceof Error
+                  ? finalizeErr.message
+                  : "unknown_error",
+            },
+          }
+        );
+      }
+      try {
+        ctx.sqlite
+          .transaction(() => {
+            emitResourceUpdatedSync(
+              ctx.sqlite,
+              ctx.task,
+              "source",
+              sourceId,
+              failedAt
+            );
+          })
+          .immediate();
+      } catch (emitErr) {
+        logger.warn(
+          "source.fetch.emit_failed",
+          "Failed emitting source update after a committed ingest error.",
+          {
+            taskId: ctx.task.id,
+            sourceId,
+            meta: {
+              runId,
+              error:
+                emitErr instanceof Error ? emitErr.message : "unknown_error",
+            },
+          }
+        );
+      }
+      logger.warn(
+        "source.fetch.post_ingest_error",
+        "Source ingest committed; later work failed without failing the source.",
+        {
+          taskId: ctx.task.id,
+          sourceId,
+          meta: {
+            runId,
+            error: err instanceof Error ? err.message : "unknown_error",
+          },
+        }
+      );
+      return {
+        resourceType: "source",
+        resourceId: sourceId,
+        resultSummary: {
+          sourceId,
+          runId,
+          outcome: committedOutcome,
+          ...ingestResult,
+        },
+      };
+    }
+
     if (err instanceof TaskCancelledError) {
+      try {
+        ctx.sqlite
+          .transaction(() => {
+            db.update(sourceRuns)
+              .set({
+                completedAt: failedAt,
+                fetchedCount: normalizedJobs.length,
+                isCompleteSnapshot: false,
+                outcome: normalizedJobs.length > 0 ? "partial" : "failed",
+                errorCode: "TASK_CANCELLED",
+                errorDetail: "Source fetch cancelled at checkpoint.",
+              })
+              .where(eq(sourceRuns.id, runId))
+              .run();
+          })
+          .immediate();
+      } catch (cancelBookkeepingErr) {
+        logger.warn(
+          "source.fetch.cancel_bookkeeping_failed",
+          "Failed finalizing a cancelled source run.",
+          {
+            taskId: ctx.task.id,
+            sourceId,
+            meta: {
+              runId,
+              error:
+                cancelBookkeepingErr instanceof Error
+                  ? cancelBookkeepingErr.message
+                  : "unknown_error",
+            },
+          }
+        );
+      }
+
+      try {
+        ctx.sqlite
+          .transaction(() => {
+            emitResourceUpdatedSync(
+              ctx.sqlite,
+              ctx.task,
+              "source",
+              sourceId,
+              failedAt
+            );
+          })
+          .immediate();
+      } catch {
+        // Emitting is best-effort; cancellation still propagates.
+      }
+
+      throw err;
+    }
+
+    const classified = classifySourceFetchError(err);
+    let autoDisableAfterFailures = Number.MAX_SAFE_INTEGER;
+    try {
+      autoDisableAfterFailures =
+        getSettings(db).discovery.autoDisableAfterFailures;
+    } catch (settingsErr) {
+      logger.warn(
+        "source.fetch.failure_settings_failed",
+        "Could not read source failure settings; not auto-disabling.",
+        {
+          taskId: ctx.task.id,
+          sourceId,
+          meta: {
+            runId,
+            error:
+              settingsErr instanceof Error
+                ? settingsErr.message
+                : "unknown_error",
+          },
+        }
+      );
+    }
+    let nextFailures = 0;
+
+    try {
       ctx.sqlite
         .transaction(() => {
+          const latestSource =
+            db
+              .select({
+                enabled: jobSources.enabled,
+                consecutiveFailures: jobSources.consecutiveFailures,
+              })
+              .from(jobSources)
+              .where(eq(jobSources.id, sourceId))
+              .get() ?? sourceRow;
+
+          nextFailures = latestSource.consecutiveFailures + 1;
+          const transition = computeSourceFailureTransition(
+            Boolean(latestSource.enabled),
+            nextFailures,
+            autoDisableAfterFailures,
+            classified.retryable
+          );
+
           db.update(sourceRuns)
             .set({
               completedAt: failedAt,
               fetchedCount: normalizedJobs.length,
               isCompleteSnapshot: false,
               outcome: normalizedJobs.length > 0 ? "partial" : "failed",
-              errorCode: "TASK_CANCELLED",
-              errorDetail: "Source fetch cancelled at checkpoint.",
+              errorCode: classified.errorCode,
+              errorDetail: classified.errorMessage,
             })
             .where(eq(sourceRuns.id, runId))
             .run();
 
+          db.update(jobSources)
+            .set({
+              enabled: transition.enabled,
+              consecutiveFailures: nextFailures,
+              healthState: transition.healthState,
+              lastErrorCode: classified.errorCode,
+              lastErrorDetail: classified.errorMessage,
+              updatedAt: failedAt,
+            })
+            .where(eq(jobSources.id, sourceId))
+            .run();
+        })
+        .immediate();
+    } catch (failureBookkeepingErr) {
+      // Never let bookkeeping replace the real task error, and never leave the
+      // run "running" if the update failed.
+      logger.error(
+        "source.fetch.failure_bookkeeping_failed",
+        "Failed recording a source fetch failure.",
+        {
+          taskId: ctx.task.id,
+          sourceId,
+          meta: {
+            runId,
+            error:
+              failureBookkeepingErr instanceof Error
+                ? failureBookkeepingErr.message
+                : "unknown_error",
+          },
+        }
+      );
+      try {
+        ctx.sqlite
+          .prepare(
+            `UPDATE source_runs
+             SET completed_at = ?,
+                 fetched_count = ?,
+                 is_complete_snapshot = 0,
+                 outcome = ?,
+                 error_code = ?,
+                 error_detail = ?
+             WHERE id = ? AND outcome = 'running'`
+          )
+          .run(
+            failedAt,
+            normalizedJobs.length,
+            normalizedJobs.length > 0 ? "partial" : "failed",
+            classified.errorCode,
+            classified.errorMessage,
+            runId
+          );
+      } catch {
+        // Startup reconciliation finalizes anything still running.
+      }
+    }
+
+    try {
+      ctx.sqlite
+        .transaction(() => {
           emitResourceUpdatedSync(
             ctx.sqlite,
             ctx.task,
@@ -904,67 +1270,20 @@ export async function handleSourceFetch(
           );
         })
         .immediate();
-
-      throw err;
-    }
-
-    const classified = classifySourceFetchError(err);
-    const settings = getSettings(db);
-    let nextFailures = 0;
-
-    ctx.sqlite
-      .transaction(() => {
-        const latestSource =
-          db
-            .select({
-              enabled: jobSources.enabled,
-              consecutiveFailures: jobSources.consecutiveFailures,
-            })
-            .from(jobSources)
-            .where(eq(jobSources.id, sourceId))
-            .get() ?? sourceRow;
-
-        nextFailures = latestSource.consecutiveFailures + 1;
-        const transition = computeSourceFailureTransition(
-          Boolean(latestSource.enabled),
-          nextFailures,
-          settings.discovery.autoDisableAfterFailures,
-          classified.retryable
-        );
-
-        db.update(sourceRuns)
-          .set({
-            completedAt: failedAt,
-            fetchedCount: normalizedJobs.length,
-            isCompleteSnapshot: false,
-            outcome: normalizedJobs.length > 0 ? "partial" : "failed",
-            errorCode: classified.errorCode,
-            errorDetail: classified.errorMessage,
-          })
-          .where(eq(sourceRuns.id, runId))
-          .run();
-
-        db.update(jobSources)
-          .set({
-            enabled: transition.enabled,
-            consecutiveFailures: nextFailures,
-            healthState: transition.healthState,
-            lastErrorCode: classified.errorCode,
-            lastErrorDetail: classified.errorMessage,
-            updatedAt: failedAt,
-          })
-          .where(eq(jobSources.id, sourceId))
-          .run();
-
-        emitResourceUpdatedSync(
-          ctx.sqlite,
-          ctx.task,
-          "source",
+    } catch (emitErr) {
+      logger.warn(
+        "source.fetch.emit_failed",
+        "Failed emitting source update after a source fetch failure.",
+        {
+          taskId: ctx.task.id,
           sourceId,
-          failedAt
-        );
-      })
-      .immediate();
+          meta: {
+            runId,
+            error: emitErr instanceof Error ? emitErr.message : "unknown_error",
+          },
+        }
+      );
+    }
 
     let repairResult: Awaited<ReturnType<typeof repairSource>> | null = null;
     if (!classified.retryable) {

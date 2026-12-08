@@ -25,7 +25,12 @@ function resolveAppDataDir(env: NodeJS.ProcessEnv = process.env): string {
 
 async function main(): Promise<void> {
   const appDataDir = resolveAppDataDir();
-  const browsersPath = path.join(appDataDir, "runtime", "playwright-browsers");
+  // Respect an explicit override (E2E/CI points this at a pre-installed
+  // Chromium); otherwise use the managed per-workspace runtime directory.
+  const explicitBrowsersPath = process.env.PLAYWRIGHT_BROWSERS_PATH?.trim();
+  const browsersPath =
+    explicitBrowsersPath ||
+    path.join(appDataDir, "runtime", "playwright-browsers");
   const isPosix = process.platform !== "win32";
 
   fs.mkdirSync(browsersPath, {
@@ -40,7 +45,20 @@ async function main(): Promise<void> {
   process.env.PLAYWRIGHT_BROWSERS_PATH = browsersPath;
 
   const workerModule = await import("./index");
-  workerModule.startWorker();
+  const worker = workerModule.startWorker();
+  // `startWorker` already catches loop failures, but bootstrap must never let a
+  // rejected `done` promise become an unhandled rejection that kills the process.
+  void worker.done.catch((err) => {
+    console.error(
+      JSON.stringify({
+        ts: new Date().toISOString(),
+        component: "worker-bootstrap",
+        level: "error",
+        message: "Worker loop failed",
+        errorCode: err instanceof Error ? err.name : "WORKER_LOOP_ERROR",
+      })
+    );
+  });
 }
 
 void main().catch((err) => {

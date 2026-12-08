@@ -325,6 +325,17 @@ export function claimNextTask(
   const allowedTaskTypes = options?.allowedTaskTypes;
 
   const tx = sqlite.transaction((): BackgroundTask | null => {
+    // 0. Never hand out work while maintenance is requested or in progress.
+    // Reading the state inside this transaction closes the race where a task
+    // could be claimed after `beginMaintenance` starts quiescing but before it
+    // is promoted to the blocking state.
+    const maintenance = sqlite
+      .prepare(`SELECT state FROM system_maintenance WHERE id = 1`)
+      .get() as { state?: string } | undefined;
+    if (maintenance && maintenance.state !== "normal") {
+      return null;
+    }
+
     // 1. Finalize expired running tasks that were already marked for cancellation.
     const expiredCancelled = sqlite
       .prepare(
@@ -363,7 +374,44 @@ export function claimNextTask(
       });
     }
 
-    // 2. Finalize expired running tasks that have exhausted max_attempts.
+    // 2. Finalize queued tasks whose cancellation was requested but never
+    // finalized (legacy rows left behind by a failed attempt).
+    const cancelledQueued = sqlite
+      .prepare(
+        `SELECT ${SELECT_TASK_COLUMNS}
+         FROM background_tasks
+         WHERE status = 'queued'
+           AND cancel_requested_at IS NOT NULL`
+      )
+      .all() as BackgroundTaskRow[];
+
+    for (const row of cancelledQueued) {
+      sqlite
+        .prepare(
+          `UPDATE background_tasks
+           SET status = 'cancelled',
+               lease_owner = NULL,
+               lease_expires_at = NULL,
+               completed_at = ?,
+               updated_at = ?
+           WHERE id = ? AND status = 'queued'`
+        )
+        .run(nowIso, nowIso, row.id);
+
+      emitTaskEvent(sqlite, {
+        taskId: row.id,
+        taskType: row.task_type,
+        eventType: "task.cancelled",
+        status: "cancelled",
+        progressStage: row.progress_stage,
+        progressPercent: row.progress_percent,
+        resourceType: row.resource_type,
+        resourceId: row.resource_id,
+        occurredAt: nowIso,
+      });
+    }
+
+    // 3. Finalize expired running tasks that have exhausted max_attempts.
     const expiredExhausted = sqlite
       .prepare(
         `SELECT ${SELECT_TASK_COLUMNS}
@@ -403,7 +451,7 @@ export function claimNextTask(
       });
     }
 
-    // 3. Select next eligible queued task or reclaimable expired lease.
+    // 4. Select next eligible queued task or reclaimable expired lease.
     const typeFilter =
       allowedTaskTypes && allowedTaskTypes.length > 0
         ? `AND task_type IN (${allowedTaskTypes.map(() => "?").join(", ")})`
@@ -418,7 +466,7 @@ export function claimNextTask(
         `SELECT ${SELECT_TASK_COLUMNS}
          FROM background_tasks
          WHERE (
-           (status = 'queued' AND run_after <= ?)
+           (status = 'queued' AND run_after <= ? AND cancel_requested_at IS NULL)
            OR (
              status = 'running'
              AND lease_expires_at IS NOT NULL
@@ -712,8 +760,37 @@ export function completeTaskFailure(
     }
 
     const shouldRetry = retryable && existing.attempts < existing.max_attempts;
+    const cancellationRequested = existing.cancel_requested_at !== null;
 
-    if (shouldRetry) {
+    if (cancellationRequested) {
+      // Cancellation wins over retry: a failed attempt must not resurrect a task
+      // the user already cancelled, and the queued claim skips cancel-marked rows.
+      sqlite
+        .prepare(
+          `UPDATE background_tasks
+           SET status = 'cancelled',
+               lease_owner = NULL,
+               lease_expires_at = NULL,
+               error_code = ?,
+               error_message = ?,
+               completed_at = ?,
+               updated_at = ?
+           WHERE id = ? AND status = 'running' AND lease_owner = ?`
+        )
+        .run(errorCode, errorMessage, nowIso, nowIso, taskId, workerId);
+
+      emitTaskEvent(sqlite, {
+        taskId: existing.id,
+        taskType: existing.task_type,
+        eventType: "task.cancelled",
+        status: "cancelled",
+        progressStage: existing.progress_stage,
+        progressPercent: existing.progress_percent,
+        resourceType: existing.resource_type,
+        resourceId: existing.resource_id,
+        occurredAt: nowIso,
+      });
+    } else if (shouldRetry) {
       const delayMs = computeRetryDelayMs(existing.attempts, failure.random);
       const runAfterIso = new Date(now.getTime() + delayMs).toISOString();
 

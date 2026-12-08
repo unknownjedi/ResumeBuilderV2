@@ -2,8 +2,15 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import {
+  bodyTooLargeResponse,
+  isRequestBodyTooLarge,
+  readBodyFormData,
+  readBodyText,
+} from "@/app/api/_request-body";
 import { checkLocalMutation } from "@/app/api/jobs/_helpers";
 import { assertPathWithin, ensureAppDirectories, writeSecureFile } from "@/server/files/paths";
+import { logger } from "@/server/logging/logger";
 import {
   BackupServiceError,
   MAX_BACKUP_ARCHIVE_BYTES,
@@ -13,6 +20,9 @@ import {
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+
+const MAX_VALIDATE_JSON_BYTES = 64 * 1024;
+const MAX_VALIDATE_MULTIPART_BYTES = MAX_BACKUP_ARCHIVE_BYTES + 1024 * 1024;
 
 const ValidateByFilenameSchema = z
   .object({
@@ -31,7 +41,10 @@ export async function POST(req: Request): Promise<NextResponse> {
     let targetArchivePath: string;
 
     if (contentType.includes("multipart/form-data")) {
-      const formData = await req.formData();
+      const formData = await readBodyFormData(
+        req,
+        MAX_VALIDATE_MULTIPART_BYTES
+      );
       const uploaded = formData.get("file");
       if (!(uploaded instanceof File)) {
         throw new BackupServiceError(
@@ -56,7 +69,13 @@ export async function POST(req: Request): Promise<NextResponse> {
       writeSecureFile(tempUploadPath, bytes);
       targetArchivePath = tempUploadPath;
     } else {
-      const rawJson: unknown = await req.json().catch(() => null);
+      const rawText = await readBodyText(req, MAX_VALIDATE_JSON_BYTES);
+      let rawJson: unknown = null;
+      try {
+        rawJson = rawText.trim() ? JSON.parse(rawText) : null;
+      } catch {
+        rawJson = null;
+      }
       const parsed = ValidateByFilenameSchema.parse(rawJson);
       targetArchivePath = resolveBackupArchivePath(parsed.filename);
     }
@@ -75,6 +94,9 @@ export async function POST(req: Request): Promise<NextResponse> {
       },
     });
   } catch (err) {
+    if (isRequestBodyTooLarge(err)) {
+      return bodyTooLargeResponse(MAX_VALIDATE_MULTIPART_BYTES);
+    }
     if (err instanceof BackupServiceError) {
       return NextResponse.json(
         { ok: false, error: { code: err.code, message: err.message } },
@@ -93,13 +115,20 @@ export async function POST(req: Request): Promise<NextResponse> {
         { status: 400 }
       );
     }
+    logger.error(
+      "restore.validate.failed",
+      "Unexpected failure validating a backup archive.",
+      {
+        errorCode: "RESTORE_VALIDATE_ERROR",
+        meta: { reason: err instanceof Error ? err.message : String(err) },
+      }
+    );
     return NextResponse.json(
       {
         ok: false,
         error: {
           code: "RESTORE_VALIDATE_ERROR",
-          message:
-            err instanceof Error ? err.message : "Failed to validate backup archive.",
+          message: "Failed to validate backup archive.",
         },
       },
       { status: 500 }

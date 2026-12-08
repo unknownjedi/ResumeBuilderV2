@@ -271,11 +271,18 @@ export async function updateSearchProfile(
   return normalized;
 }
 
-export async function deleteSearchProfile(id: string): Promise<void> {
-  const response = await fetch(`/api/search-profiles/${encodeURIComponent(id)}`, {
-    method: "DELETE",
-    headers: { Accept: "application/json" },
-  });
+export async function deleteSearchProfile(
+  id: string,
+  options?: { confirmMaterials?: boolean }
+): Promise<void> {
+  const query = options?.confirmMaterials ? "?confirmMaterials=1" : "";
+  const response = await fetch(
+    `/api/search-profiles/${encodeURIComponent(id)}${query}`,
+    {
+      method: "DELETE",
+      headers: { Accept: "application/json" },
+    }
+  );
   const data = await parseJsonSafe(response);
   if (!response.ok) {
     throw new Error(

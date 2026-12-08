@@ -317,64 +317,82 @@ export async function deleteSource(id: string): Promise<void> {
   }
 }
 
+/**
+ * Normalizes a source test response. The route spreads the service result at the
+ * root (`valid`, `message`, `errorCode`, `sampleCount`/`jobCount`/`fetchedCount`,
+ * `detectedFormat`/`format`), but also accepts a nested `result` envelope and
+ * older `{validation}` shapes so diagnostics are never dropped.
+ */
+export function normalizeSourceTestResponse(
+  id: string,
+  httpOk: boolean,
+  data: unknown
+): SourceTestResult {
+  const root = asRecord(data) ?? {};
+  const result = asRecord(root.result) ?? root;
+  const validation = asRecord(result.validation) ?? asRecord(root.validation);
+  const errorRec = asRecord(root.error);
+
+  if (!httpOk) {
+    return {
+      ok: false,
+      sourceId: id,
+      message: extractApiErrorMessage(data, "Source validation failed."),
+      sampleCount: null,
+      detectedFormat: null,
+      errorCode:
+        (typeof errorRec?.code === "string" ? errorRec.code : null) ??
+        (typeof result.errorCode === "string" ? result.errorCode : null),
+    };
+  }
+
+  const valid =
+    typeof result.valid === "boolean"
+      ? result.valid
+      : typeof result.ok === "boolean"
+        ? result.ok
+        : true;
+  const sampleCount =
+    typeof result.sampleCount === "number"
+      ? result.sampleCount
+      : typeof result.jobCount === "number"
+        ? result.jobCount
+        : typeof result.fetchedCount === "number"
+          ? result.fetchedCount
+          : null;
+  const detectedFormat =
+    (typeof result.detectedFormat === "string" && result.detectedFormat) ||
+    (typeof result.format === "string" && result.format) ||
+    (typeof validation?.format === "string" && validation.format) ||
+    null;
+
+  return {
+    ok: valid,
+    sourceId: id,
+    message:
+      (typeof result.message === "string" && result.message) ||
+      (typeof validation?.errorMessage === "string" &&
+        validation.errorMessage) ||
+      (valid
+        ? "Source responded with valid public job listings."
+        : "Source validation did not return supported job listings."),
+    sampleCount,
+    detectedFormat,
+    errorCode:
+      (typeof result.errorCode === "string" ? result.errorCode : null) ??
+      (typeof validation?.errorCode === "string"
+        ? validation.errorCode
+        : null),
+  };
+}
+
 export async function testSource(id: string): Promise<SourceTestResult> {
   const response = await fetch(`/api/sources/${encodeURIComponent(id)}/test`, {
     method: "POST",
     headers: { Accept: "application/json" },
   });
   const data = await parseJsonSafe(response);
-  const root = asRecord(data);
-  const result = asRecord(root?.result) ?? root;
-
-  if (!response.ok) {
-    const errRec = asRecord(root?.error);
-    return {
-      ok: false,
-      sourceId: id,
-      message: extractApiErrorMessage(
-        data,
-        `Source validation failed (HTTP ${response.status}).`
-      ),
-      sampleCount: null,
-      detectedFormat: null,
-      errorCode: typeof errRec?.code === "string" ? errRec.code : null,
-    };
-  }
-
-  const valid =
-    typeof result?.valid === "boolean"
-      ? result.valid
-      : typeof result?.ok === "boolean"
-        ? result.ok
-        : true;
-  const sampleCount =
-    typeof result?.sampleCount === "number"
-      ? result.sampleCount
-      : typeof result?.jobCount === "number"
-        ? result.jobCount
-        : typeof result?.fetchedCount === "number"
-          ? result.fetchedCount
-          : null;
-
-  return {
-    ok: valid,
-    sourceId: id,
-    message:
-      typeof result?.message === "string" && result.message
-        ? result.message
-        : valid
-          ? "Source responded with valid public job listings."
-          : "Source validation did not return supported job listings.",
-    sampleCount,
-    detectedFormat:
-      typeof result?.detectedFormat === "string"
-        ? result.detectedFormat
-        : typeof result?.format === "string"
-          ? result.format
-          : null,
-    errorCode:
-      typeof result?.errorCode === "string" ? result.errorCode : null,
-  };
+  return normalizeSourceTestResponse(id, response.ok, data);
 }
 
 export async function runSourceScan(id: string): Promise<SourceRunTaskResponse> {

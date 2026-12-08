@@ -35,6 +35,7 @@ import {
 } from "../documents/preview-cache";
 import { renderResumeHtml } from "../documents/resume-renderer";
 import { ensureAppDirectories, writeSecureFile } from "../files/paths";
+import { logger } from "../logging/logger";
 import { redactPaths, redactString, redactValue } from "../security/redaction";
 import {
   createOrPrepareApplication,
@@ -742,6 +743,30 @@ export function createPjcMcpHandlers(options: PjcMcpContextOptions = {}) {
   const resolveSqlite = () => options.sqlite ?? getSqlite();
   const transport: McpToolTransport = options.transport ?? "stdio";
 
+  /**
+   * Persists the audit row without letting telemetry failures change the outcome
+   * of the tool call: a successful operation must stay successful even if the
+   * audit insert fails (for example on SQLITE_BUSY / SQLITE_FULL).
+   */
+  function recordMcpToolRunSafely(params: Parameters<typeof recordMcpToolRun>[0]): void {
+    try {
+      recordMcpToolRun(params);
+    } catch (err) {
+      logger.warn(
+        "mcp.audit_write_failed",
+        "Failed to persist MCP tool run telemetry.",
+        {
+          errorCode: "MCP_AUDIT_WRITE_FAILED",
+          meta: {
+            toolName: params.toolName,
+            transport: params.transport,
+            reason: err instanceof Error ? err.message : String(err),
+          },
+        }
+      );
+    }
+  }
+
   async function runAudited<T>(
     toolName: string,
     args: Record<string, unknown>,
@@ -750,7 +775,7 @@ export function createPjcMcpHandlers(options: PjcMcpContextOptions = {}) {
     const startMs = Date.now();
     try {
       const result = await fn();
-      recordMcpToolRun({
+      recordMcpToolRunSafely({
         toolName,
         transport,
         status: "succeeded",
@@ -762,7 +787,7 @@ export function createPjcMcpHandlers(options: PjcMcpContextOptions = {}) {
       return result;
     } catch (err) {
       const errorCode = resolveErrorCode(err);
-      recordMcpToolRun({
+      recordMcpToolRunSafely({
         toolName,
         transport,
         status: isRejectionError(err) ? "rejected" : "failed",
@@ -1217,6 +1242,18 @@ export function createPjcMcpHandlers(options: PjcMcpContextOptions = {}) {
             403
           );
         }
+        // Validate the requested status before touching the application so an
+        // invalid call cannot create or mutate a prepared application.
+        if (
+          args.status !== undefined &&
+          !APPLICATION_STATUSES.includes(args.status as ApplicationStatus)
+        ) {
+          throw new McpToolGuardError(
+            "INVALID_APPLICATION_STATUS",
+            `Invalid application status: ${args.status}`,
+            400
+          );
+        }
         const db = resolveDb();
         const canonicalJob = resolveCanonicalJobRow(db, args.jobId);
         const searchProfile = resolveEffectiveSearchProfile(
@@ -1255,13 +1292,6 @@ export function createPjcMcpHandlers(options: PjcMcpContextOptions = {}) {
         );
 
         if (args.status && args.status !== detail.status) {
-          if (!APPLICATION_STATUSES.includes(args.status as ApplicationStatus)) {
-            throw new McpToolGuardError(
-              "INVALID_APPLICATION_STATUS",
-              `Invalid application status: ${args.status}`,
-              400
-            );
-          }
           return transitionApplicationStatus(
             {
               applicationId: detail.id,

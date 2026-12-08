@@ -72,10 +72,22 @@ const AI_ROLE_TOKEN_ALIASES = [
   "deep",
 ];
 
+/**
+ * Canonicalizes compound role words so "Full Stack", "Full-Stack" and
+ * "Fullstack" all compare as the same token on both the profile and job side.
+ */
+function normalizeCompoundRoleText(text: string): string {
+  return text
+    .replace(/\bfull[\s_-]*stack\b/gi, "fullstack")
+    .replace(/\bfront[\s_-]*end\b/gi, "frontend")
+    .replace(/\bback[\s_-]*end\b/gi, "backend")
+    .replace(/\bback[\s_-]*office\b/gi, "backoffice");
+}
+
 export function deriveRoleCoreTokens(titles: readonly string[]): string[] {
   const tokens = new Set<string>();
   for (const rawTitle of titles) {
-    const title = rawTitle.toLowerCase();
+    const title = normalizeCompoundRoleText(rawTitle.toLowerCase());
     if (
       /\bai\b|\bml\b|machine learning|\bllm\b|genai|deep learning/.test(title)
     ) {
@@ -86,11 +98,6 @@ export function deriveRoleCoreTokens(titles: readonly string[]): string[] {
       if (token.length < 2) continue;
       if (GENERIC_ROLE_TOKENS.has(token)) continue;
       tokens.add(token);
-      if (token === "full-stack" || token === "fullstack") {
-        tokens.add("full-stack");
-        tokens.add("fullstack");
-        tokens.add("full stack");
-      }
     }
   }
   return Array.from(tokens);
@@ -117,11 +124,15 @@ export function matchesRoleKeywords(
     excludedKeywords?: readonly string[];
   }
 ): boolean {
-  const titleLower = candidate.title.toLowerCase().trim();
-  const tagsLower = candidate.tags.map((t) => t.toLowerCase());
+  const titleLower = normalizeCompoundRoleText(
+    candidate.title.toLowerCase().trim()
+  );
+  const tagsLower = candidate.tags.map((t) =>
+    normalizeCompoundRoleText(t.toLowerCase())
+  );
   const titleAndTags = `${titleLower}\n${tagsLower.join(" ")}`;
   const targetTitles = (options.targetTitles ?? []).map((t) =>
-    t.toLowerCase().trim()
+    normalizeCompoundRoleText(t.toLowerCase().trim())
   );
   const targetText = targetTitles.join(" ");
 
@@ -150,7 +161,9 @@ export function matchesRoleKeywords(
     if (title.length >= 3 && titleLower.includes(title)) return true;
   }
 
-  const coreTokens = options.roleCoreTokens ?? [];
+  const coreTokens = (options.roleCoreTokens ?? []).map((token) =>
+    normalizeCompoundRoleText(token)
+  );
   if (coreTokens.length > 0) {
     if (
       coreTokens.some((token) => {

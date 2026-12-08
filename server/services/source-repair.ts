@@ -9,8 +9,11 @@ import { parseLeverSiteIdentifier } from "../connectors/lever";
 import { PHENOM_ALLOWED_HOSTS, parsePhenomHost } from "../connectors/phenom";
 import { parseRssFeed } from "../connectors/rss-feed";
 import { extractJsonBlobs } from "../connectors/scrape-recipe";
+import { extractStructuredJobsFromDocument } from "../connectors/generic-careers";
+import { getConnectorForSourceType } from "../connectors/index";
 import { parseSmartRecruitersCompanySlug } from "../connectors/smartrecruiters";
 import { isRecord, isRestrictedAutomatedSourceUrl } from "../connectors/utils";
+import type { SourceConfig, ValidationResult } from "../connectors/types";
 import { parseWorkableSlug } from "../connectors/workable";
 import { parseWorkdayReference } from "../connectors/workday";
 import {
@@ -142,6 +145,19 @@ interface Runtime {
   timeoutMs: number;
   nowIso: string;
   robots: RobotsChecker;
+  /**
+   * A detected ATS board that failed its live validation. When no other repair
+   * plan verifies, this is recorded as `needs_review` instead of reclassifying
+   * the source to a dead board.
+   */
+  pendingAtsReview?: {
+    sourceType: SourceType;
+    sourceIdentifier: string;
+    baseUrl: string;
+    resolvedUrl: string;
+    errorCode: string | null;
+    errorMessage: string | null;
+  };
 }
 
 interface ApiHit {
@@ -211,20 +227,67 @@ function isHttpUrl(raw: string): boolean {
 interface RobotsRule {
   type: "allow" | "disallow";
   pattern: string;
-  regex: RegExp;
 }
 
 interface RobotsRules {
   rules: RobotsRule[];
 }
 
-function robotsPatternToRegex(pattern: string): RegExp {
+const MAX_ROBOTS_PATTERN_LENGTH = 512;
+const MAX_ROBOTS_PATH_LENGTH = 4_096;
+const MAX_ROBOTS_RULES = 1_000;
+
+/**
+ * Linear-time glob matcher for robots.txt rules.
+ *
+ * Robots patterns only support `*` (any sequence) and a trailing `$` (end
+ * anchor). Translating them to regular expressions lets a hostile robots.txt
+ * trigger catastrophic backtracking, so matching is done with the classic
+ * two-pointer wildcard algorithm and bounded input lengths instead.
+ */
+export function robotsPatternMatches(pattern: string, path: string): boolean {
+  if (pattern.length > MAX_ROBOTS_PATTERN_LENGTH) return false;
   const anchorEnd = pattern.endsWith("$");
   const body = anchorEnd ? pattern.slice(0, -1) : pattern;
-  const escaped = body
-    .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
-    .replace(/\*/g, ".*");
-  return new RegExp(`^${escaped}${anchorEnd ? "$" : ""}`);
+  const target =
+    path.length > MAX_ROBOTS_PATH_LENGTH
+      ? path.slice(0, MAX_ROBOTS_PATH_LENGTH)
+      : path;
+
+  // A non-anchored rule matches as a prefix, which is the same as matching the
+  // pattern followed by an implicit `*`.
+  const effective = anchorEnd ? body : `${body}*`;
+  let patternIndex = 0;
+  let pathIndex = 0;
+  let starIndex = -1;
+  let starMatchIndex = 0;
+
+  while (pathIndex < target.length) {
+    if (
+      patternIndex < effective.length &&
+      effective[patternIndex] === "*"
+    ) {
+      starIndex = patternIndex;
+      starMatchIndex = pathIndex;
+      patternIndex++;
+    } else if (
+      patternIndex < effective.length &&
+      effective[patternIndex] === target[pathIndex]
+    ) {
+      patternIndex++;
+      pathIndex++;
+    } else if (starIndex >= 0) {
+      patternIndex = starIndex + 1;
+      pathIndex = ++starMatchIndex;
+    } else {
+      return false;
+    }
+  }
+
+  while (patternIndex < effective.length && effective[patternIndex] === "*") {
+    patternIndex++;
+  }
+  return patternIndex === effective.length;
 }
 
 function parseRobotsTxt(text: string): RobotsRules {
@@ -264,10 +327,11 @@ function parseRobotsTxt(text: string): RobotsRules {
     }
 
     if (!groupMatches || value === "") continue;
+    if (value.length > MAX_ROBOTS_PATTERN_LENGTH) continue;
+    if (rules.length >= MAX_ROBOTS_RULES) break;
     rules.push({
       type: key,
       pattern: value,
-      regex: robotsPatternToRegex(value),
     });
   }
 
@@ -277,7 +341,7 @@ function parseRobotsTxt(text: string): RobotsRules {
 function isRobotsPathAllowed(rules: RobotsRules, path: string): boolean {
   let best: RobotsRule | null = null;
   for (const rule of rules.rules) {
-    if (!rule.regex.test(path)) continue;
+    if (!robotsPatternMatches(rule.pattern, path)) continue;
     if (
       !best ||
       rule.pattern.length > best.pattern.length ||
@@ -376,11 +440,28 @@ async function fetchDocument(
       return null;
     }
 
+    // `safeFetchPublicUrl` follows redirects itself, so the configured URL
+    // passing the restricted/robots checks says nothing about where the
+    // response actually came from. Re-check the final URL before using it.
+    const finalUrl = response.url;
+    if (!isHttpUrl(finalUrl) || isRestrictedAutomatedSourceUrl(finalUrl)) {
+      return null;
+    }
+    let finalParsed: URL;
+    try {
+      finalParsed = new URL(finalUrl);
+    } catch {
+      return null;
+    }
+    if (!(await runtime.robots.allowed(finalParsed))) {
+      return null;
+    }
+
     const text = response.text();
     if (!text.trim()) return null;
 
     return {
-      url: response.url,
+      url: finalUrl,
       status: response.status,
       contentType: response.headers.get("content-type"),
       text,
@@ -534,18 +615,6 @@ function containsJobPosting(value: unknown): boolean {
   if (!isRecord(value)) return false;
   if (hasJobPostingType(value["@type"])) return true;
   return Object.values(value).some((entry) => containsJobPosting(entry));
-}
-
-function countJobPostings(value: unknown): number {
-  if (Array.isArray(value)) {
-    return value.reduce((total, entry) => total + countJobPostings(entry), 0);
-  }
-  if (!isRecord(value)) return 0;
-  let count = hasJobPostingType(value["@type"]) ? 1 : 0;
-  for (const entry of Object.values(value)) {
-    count += countJobPostings(entry);
-  }
-  return count;
 }
 
 function isJobList(
@@ -813,6 +882,56 @@ function detectAts(html: string, finalUrl: string): AtsTarget | null {
   }
 
   return null;
+}
+
+/**
+ * Confirms a detected ATS board is actually live before the source is
+ * reclassified. `validate` performs a real fetch of the board's API/page.
+ */
+async function validateAtsTarget(
+  runtime: Runtime,
+  ats: AtsTarget
+): Promise<ValidationResult> {
+  try {
+    const connector = getConnectorForSourceType(ats.sourceType);
+    const config: SourceConfig = {
+      id: runtime.row.id,
+      sourceType: ats.sourceType,
+      displayName: runtime.row.displayName,
+      companyName: runtime.companyName,
+      sourceIdentifier: ats.sourceIdentifier,
+      baseUrl: ats.baseUrl,
+      config: {},
+      fetchImpl: runtime.fetchImpl,
+      lookup: runtime.lookup,
+      timeoutMs: runtime.timeoutMs,
+    };
+
+    const validation = await connector.validate(config);
+    if (!validation.valid) return validation;
+
+    // Connector validation for ATS types only checks URL shape/DNS, so perform
+    // a real bounded fetch of the board before persisting the reclassification.
+    await connector.fetch({
+      ...config,
+      lastEtag: null,
+      lastModified: null,
+    });
+    return validation;
+  } catch (err) {
+    return {
+      valid: false,
+      errorCode:
+        err && typeof err === "object" && "code" in err
+          ? ((err as { code?: ValidationResult["errorCode"] }).code ??
+            "MALFORMED_RESPONSE")
+          : "MALFORMED_RESPONSE",
+      errorMessage:
+        err instanceof Error
+          ? err.message
+          : "The detected ATS board could not be fetched.",
+    };
+  }
 }
 
 // ---------------------------------------------------------------- embedded JSON
@@ -1313,23 +1432,21 @@ async function findStructuredPlan(
   page: FetchedPage
 ): Promise<RepairPlan | null> {
   // Schema.org JobPosting JSON-LD -> generic_career_page (preferred).
-  const blobs = extractJsonBlobs(page.text.slice(0, MAX_HTML_BYTES));
-  let postingCount = 0;
-  for (const blob of blobs) {
-    if (!blob.name.startsWith("ld_json")) continue;
-    postingCount += countJobPostings(blob.value);
+  // Count with the *same* extractor the generic-careers connector uses, so
+  // "verified" here means the connector can actually extract these postings.
+  let postings: Record<string, unknown>[] = [];
+  try {
+    postings = extractStructuredJobsFromDocument(
+      page.text,
+      page.url,
+      page.contentType
+    )
+      .filter((job) => job.kind === "jsonld")
+      .map((job) => job.item);
+  } catch {
+    postings = [];
   }
-
-  if (postingCount === 0) {
-    const trimmed = page.text.trim();
-    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-      try {
-        postingCount = countJobPostings(JSON.parse(trimmed) as unknown);
-      } catch {
-        // not JSON
-      }
-    }
-  }
+  const postingCount = postings.length;
 
   if (postingCount > 0) {
     return {
@@ -1341,7 +1458,10 @@ async function findStructuredPlan(
       confidence: "high",
       itemCount: postingCount,
       scrapeConfig: { method: "json_ld", url: page.url },
-      sampleTitles: [],
+      sampleTitles: postings
+        .map((item) => nonEmpty(item.title))
+        .filter((title): title is string => Boolean(title))
+        .slice(0, 5),
       detectedPlatform: null,
       fetchMethod: "json_ld",
     };
@@ -1440,23 +1560,35 @@ async function analyzePage(
 ): Promise<RepairPlan | null> {
   const ats = detectAts(page.text, page.url);
   if (ats) {
-    return {
-      method: "ats_embed",
+    const validation = await validateAtsTarget(runtime, ats);
+    if (validation.valid) {
+      return {
+        method: "ats_embed",
+        sourceType: ats.sourceType,
+        sourceIdentifier: ats.sourceIdentifier,
+        baseUrl: ats.baseUrl,
+        resolvedUrl: page.url,
+        confidence: "high",
+        itemCount: 0,
+        scrapeConfig: {
+          method: "ats_embed",
+          platform: ats.sourceType,
+          slug: ats.sourceIdentifier,
+          url: ats.baseUrl,
+        },
+        sampleTitles: [],
+        detectedPlatform: ats.sourceType,
+        fetchMethod: "ats_api",
+      };
+    }
+
+    runtime.pendingAtsReview = {
       sourceType: ats.sourceType,
       sourceIdentifier: ats.sourceIdentifier,
       baseUrl: ats.baseUrl,
       resolvedUrl: page.url,
-      confidence: "high",
-      itemCount: 0,
-      scrapeConfig: {
-        method: "ats_embed",
-        platform: ats.sourceType,
-        slug: ats.sourceIdentifier,
-        url: ats.baseUrl,
-      },
-      sampleTitles: [],
-      detectedPlatform: ats.sourceType,
-      fetchMethod: "ats_api",
+      errorCode: validation.errorCode ?? null,
+      errorMessage: validation.errorMessage ?? null,
     };
   }
 
@@ -1506,21 +1638,53 @@ function unchanged(runtime: Runtime, message: string): SourceRepairResult {
   };
 }
 
+function isUniqueConstraintError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    /UNIQUE constraint failed|SQLITE_CONSTRAINT/i.test(err.message)
+  );
+}
+
+/**
+ * Records a detected-but-dead ATS board as `needs_review` without changing the
+ * source type/URL. This keeps the user informed instead of silently persisting
+ * a reclassification that the connector cannot fetch.
+ */
+function persistAtsNeedsReview(runtime: Runtime): void {
+  const review = runtime.pendingAtsReview;
+  if (!review) return;
+  const nextConfig: Record<string, unknown> = {
+    ...runtime.config,
+    resolutionStatus: "needs_review",
+    atsDetectionPendingReview: {
+      ...review,
+      detectedAt: runtime.nowIso,
+    },
+    lastRepairAttemptAt: runtime.nowIso,
+  };
+  runtime.db
+    .update(jobSources)
+    .set({ configJson: JSON.stringify(nextConfig), updatedAt: runtime.nowIso })
+    .where(eq(jobSources.id, runtime.row.id))
+    .run();
+}
+
 function persistPlan(runtime: Runtime, plan: RepairPlan): SourceRepairResult {
   const { db, row, config } = runtime;
 
+  const fallbackIdentifier = row.sourceIdentifier ?? null;
   let sourceIdentifier = plan.sourceIdentifier;
+
   if (plan.sourceType === "scrape_recipe" || plan.sourceType === "rss_feed") {
-    sourceIdentifier = row.sourceIdentifier ?? null;
+    sourceIdentifier = fallbackIdentifier;
   } else if (plan.sourceType === "generic_career_page") {
-    const candidate = sourceIdentifier ?? normalizePortalHostPath(plan.baseUrl);
-    if (candidate) {
-      const conflict = findConflictingSource(db, plan.sourceType, candidate, row.id);
-      sourceIdentifier = conflict ? (row.sourceIdentifier ?? null) : candidate;
-    } else {
-      sourceIdentifier = row.sourceIdentifier ?? null;
-    }
-  } else if (sourceIdentifier) {
+    sourceIdentifier =
+      plan.sourceIdentifier ??
+      normalizePortalHostPath(plan.baseUrl) ??
+      fallbackIdentifier;
+  }
+
+  if (sourceIdentifier) {
     const conflict = findConflictingSource(
       db,
       plan.sourceType,
@@ -1528,10 +1692,32 @@ function persistPlan(runtime: Runtime, plan: RepairPlan): SourceRepairResult {
       row.id
     );
     if (conflict) {
-      return unchanged(
-        runtime,
-        `Detected ${plan.sourceType}/${sourceIdentifier}, but source "${conflict.displayName}" (${conflict.id}) already represents that board. No duplicate source was created.`
-      );
+      const identifierOptional =
+        plan.sourceType === "generic_career_page" ||
+        plan.sourceType === "scrape_recipe" ||
+        plan.sourceType === "rss_feed";
+      if (!identifierOptional) {
+        return unchanged(
+          runtime,
+          `Detected ${plan.sourceType}/${sourceIdentifier}, but source "${conflict.displayName}" (${conflict.id}) already represents that board. No duplicate source was created.`
+        );
+      }
+
+      // Reclassifying can collide with an existing row of the target type
+      // (e.g. greenhouse/acme -> rss_feed/acme). These types do not require an
+      // identifier, so drop it rather than throwing a UNIQUE constraint error.
+      const fallback = row.sourceIdentifier ?? null;
+      if (fallback && fallback.toLowerCase() !== sourceIdentifier.toLowerCase()) {
+        const fallbackConflict = findConflictingSource(
+          db,
+          plan.sourceType,
+          fallback,
+          row.id
+        );
+        sourceIdentifier = fallbackConflict ? null : fallback;
+      } else {
+        sourceIdentifier = null;
+      }
     }
   }
 
@@ -1562,21 +1748,35 @@ function persistPlan(runtime: Runtime, plan: RepairPlan): SourceRepairResult {
     nextConfig.scrapeSampleTitles = plan.sampleTitles.join(" | ");
   }
 
-  db.update(jobSources)
-    .set({
-      sourceType: plan.sourceType,
-      sourceIdentifier,
-      baseUrl: plan.baseUrl,
-      configJson: JSON.stringify(nextConfig),
-      enabled: true,
-      healthState: "untested",
-      consecutiveFailures: 0,
-      lastErrorCode: null,
-      lastErrorDetail: null,
-      updatedAt: runtime.nowIso,
-    })
-    .where(eq(jobSources.id, row.id))
-    .run();
+  try {
+    db.update(jobSources)
+      .set({
+        sourceType: plan.sourceType,
+        sourceIdentifier,
+        baseUrl: plan.baseUrl,
+        configJson: JSON.stringify(nextConfig),
+        enabled: true,
+        healthState: "untested",
+        consecutiveFailures: 0,
+        lastErrorCode: null,
+        lastErrorDetail: null,
+        // The repaired URL/config is a different resource: cached conditional
+        // validators must not suppress its first fetch with a 304.
+        lastEtag: null,
+        lastModified: null,
+        updatedAt: runtime.nowIso,
+      })
+      .where(eq(jobSources.id, row.id))
+      .run();
+  } catch (err) {
+    if (isUniqueConstraintError(err)) {
+      return unchanged(
+        runtime,
+        `Detected ${plan.sourceType}, but another source already uses that identifier. No duplicate source was created.`
+      );
+    }
+    throw err;
+  }
 
   return {
     repaired: true,
@@ -1786,6 +1986,17 @@ export async function repairSource(
     if (plan) {
       return persistPlan(runtime, plan);
     }
+  }
+
+  if (runtime.pendingAtsReview) {
+    const review = runtime.pendingAtsReview;
+    persistAtsNeedsReview(runtime);
+    return unchanged(
+      runtime,
+      `Detected ${review.sourceType}/${review.sourceIdentifier}, but the board did not respond to a live check (${
+        review.errorMessage ?? review.errorCode ?? "unknown error"
+      }). Marked for review; the source was not reclassified.`
+    );
   }
 
   return unchanged(

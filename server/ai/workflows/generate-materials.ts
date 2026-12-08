@@ -197,13 +197,16 @@ export function canonicalizeApplicationPromptKey(promptKey: string): string {
  * whitespace insensitive) without changing the stored display text.
  */
 export function normalizeApplicationPromptText(promptText: string): string {
-  return promptText
+  const normalized = promptText
     .normalize("NFKC")
     .toLowerCase()
     .replace(/[\u2018\u2019]/g, "'")
-    .replace(/[^a-z0-9]+/g, " ")
+    // Keep letters/numbers/marks in every script so non-Latin prompts do not
+    // all collapse to the same empty key.
+    .replace(/[^\p{L}\p{N}\p{M}]+/gu, " ")
     .trim()
     .replace(/\s+/g, " ");
+  return normalized || promptText.trim().toLowerCase();
 }
 
 function normalizeApplicationPromptInput(
@@ -1175,14 +1178,14 @@ const AiEvidenceRefInputSchema = z.object({
 
 const AiResumeBulletOutputSchema = z.object({
   text: z.string().trim().min(1).max(600),
-  evidenceRefs: z.array(AiEvidenceRefInputSchema).min(1),
+  evidenceRefs: z.array(AiEvidenceRefInputSchema).min(1).max(20),
 });
 
 const AiResumeTailoringOutputSchema = z.object({
   summary: z
     .object({
       text: z.string().trim().min(1).max(1200),
-      evidenceRefs: z.array(AiEvidenceRefInputSchema).min(1),
+      evidenceRefs: z.array(AiEvidenceRefInputSchema).min(1).max(20),
     })
     .nullable()
     .optional(),
@@ -1193,6 +1196,7 @@ const AiResumeTailoringOutputSchema = z.object({
         bullets: z.array(AiResumeBulletOutputSchema).min(1).max(8),
       })
     )
+    .max(30)
     .default([]),
   projects: z
     .array(
@@ -1201,8 +1205,24 @@ const AiResumeTailoringOutputSchema = z.object({
         bullets: z.array(AiResumeBulletOutputSchema).min(1).max(6),
       })
     )
+    .max(30)
     .default([]),
+  // Explicit opt-out: the model is allowed to say "the deterministic draft
+  // already fits and needs no changes". Without either real content or this
+  // flag, an arbitrary object/envelope must not be treated as a success.
+  noChanges: z.boolean().optional(),
 });
+
+function aiTailoringOutputHasContent(
+  output: z.infer<typeof AiResumeTailoringOutputSchema>
+): boolean {
+  return (
+    Boolean(output.summary) ||
+    output.experiences.length > 0 ||
+    output.projects.length > 0 ||
+    output.noChanges === true
+  );
+}
 
 const RESUME_TAILORING_SYSTEM_PROMPT = [
   "You are a factual resume tailoring assistant.",
@@ -1500,6 +1520,14 @@ export async function generateTailoredResume(
           db,
         });
 
+        if (!aiTailoringOutputHasContent(aiResult.data)) {
+          throw new MaterialsGenerationError(
+            "AI_UNAVAILABLE",
+            502,
+            "AI provider returned no usable resume changes."
+          );
+        }
+
         const bulletLimits = new Map<string, number>();
         for (const section of finalDoc.sections) {
           if (section.type !== "experience" && section.type !== "projects") {
@@ -1523,36 +1551,50 @@ export async function generateTailoredResume(
           catalog,
           bulletLimits
         );
-        const aiValidation = validateStructuredResumeFactuality(
-          candidateDoc,
-          catalog
-        );
-
-        if (!aiValidation.valid) {
+        const mergeChangedDocument =
+          JSON.stringify(candidateDoc) !== JSON.stringify(finalDoc);
+        if (!mergeChangedDocument || aiResult.data.noChanges === true) {
           if (mode === "ai_required") {
             throw new MaterialsGenerationError(
-              "FACTUALITY_VALIDATION_FAILED",
-              422,
-              `AI-generated resume failed factuality validation: ${aiValidation.violations.join("; ")}`
+              "AI_UNAVAILABLE",
+              502,
+              "AI provider returned no usable resume changes."
             );
           }
-          logger.warn(
-            "materials.resume.ai_factuality_fallback",
-            "AI-tailored resume failed factuality validation; falling back to verified deterministic synthesis.",
-            {
-              taskId: input.taskId,
-              errorCode: "FACTUALITY_FAILED",
-              meta: { violationCount: aiValidation.violations.length },
-            }
-          );
-          fallbackReason = `AI output failed factuality validation (${aiValidation.violations.length} violation(s)): ${aiValidation.violations
-            .slice(0, 3)
-            .join("; ")}; fell back to verified deterministic synthesis.`;
+          fallbackReason =
+            "AI provider returned no usable resume changes; used verified deterministic synthesis.";
         } else {
-          finalDoc = candidateDoc;
-          modelProvider = aiResult.provider;
-          modelName = aiResult.model;
-          usedAi = true;
+          const aiValidation = validateStructuredResumeFactuality(
+            candidateDoc,
+            catalog
+          );
+
+          if (!aiValidation.valid) {
+            if (mode === "ai_required") {
+              throw new MaterialsGenerationError(
+                "FACTUALITY_VALIDATION_FAILED",
+                422,
+                `AI-generated resume failed factuality validation: ${aiValidation.violations.join("; ")}`
+              );
+            }
+            logger.warn(
+              "materials.resume.ai_factuality_fallback",
+              "AI-tailored resume failed factuality validation; falling back to verified deterministic synthesis.",
+              {
+                taskId: input.taskId,
+                errorCode: "FACTUALITY_FAILED",
+                meta: { violationCount: aiValidation.violations.length },
+              }
+            );
+            fallbackReason = `AI output failed factuality validation (${aiValidation.violations.length} violation(s)): ${aiValidation.violations
+              .slice(0, 3)
+              .join("; ")}; fell back to verified deterministic synthesis.`;
+          } else {
+            finalDoc = candidateDoc;
+            modelProvider = aiResult.provider;
+            modelName = aiResult.model;
+            usedAi = true;
+          }
         }
       } catch (err) {
         if (mode === "ai_required") {
@@ -1745,7 +1787,8 @@ function buildDeterministicCoverLetter(params: {
 
 function validateCoverLetterFactuality(
   content: CoverLetterContent,
-  catalog: VerifiedFactCatalog
+  catalog: VerifiedFactCatalog,
+  allowedNumericText = ""
 ): FactualityValidationResult {
   const violations: string[] = [];
   const parsed = CoverLetterContentSchema.safeParse(content);
@@ -1766,6 +1809,9 @@ function validateCoverLetterFactuality(
         evidenceRefs: para.evidenceRefs,
         catalog,
         claimLabel: `cover letter paragraph "${para.id}"`,
+        // The job title/company are part of the legitimate request context and
+        // may contain numeric tokens (e.g. "37signals", "Engineer 10").
+        allowedNumericText,
       })
     );
   }
@@ -1816,6 +1862,10 @@ export async function generateCoverLetterDraft(
     input.length ?? searchProfile?.resumePreferences.coverLetterLength ?? "medium";
   const tone =
     input.tone ?? searchProfile?.resumePreferences.coverLetterTone ?? "professional";
+
+  // Job title/company are request context, not candidate facts, so figures in
+  // them must not be treated as fabricated candidate metrics.
+  const allowedNumericText = [job.title, job.companyName].join(" | ");
 
   const deterministicContent = buildDeterministicCoverLetter({
     profile: careerProfile,
@@ -1892,7 +1942,7 @@ export async function generateCoverLetterDraft(
           })),
         };
 
-        const validation = validateCoverLetterFactuality(hydrated, catalog);
+        const validation = validateCoverLetterFactuality(hydrated, catalog, allowedNumericText);
         if (!validation.valid) {
           if (mode === "ai_required") {
             throw new MaterialsGenerationError(
@@ -1938,7 +1988,7 @@ export async function generateCoverLetterDraft(
     }
   }
 
-  const finalCheck = validateCoverLetterFactuality(finalContent, catalog);
+  const finalCheck = validateCoverLetterFactuality(finalContent, catalog, allowedNumericText);
   if (!finalCheck.valid) {
     throw new MaterialsGenerationError(
       "FACTUALITY_VALIDATION_FAILED",
@@ -2286,13 +2336,15 @@ function buildDeterministicApplicationAnswer(params: {
 }
 
 const AiApplicationAnswersOutputSchema = z.object({
-  answers: z.array(
-    z.object({
-      promptKey: z.string().trim().min(1),
-      answerText: z.string().trim().min(1).max(3000),
-      evidenceRefs: z.array(AiEvidenceRefInputSchema).min(1),
-    })
-  ),
+  answers: z
+    .array(
+      z.object({
+        promptKey: z.string().trim().min(1),
+        answerText: z.string().trim().min(1).max(3000),
+        evidenceRefs: z.array(AiEvidenceRefInputSchema).min(1),
+      })
+    )
+    .max(200),
 });
 
 const APPLICATION_ANSWERS_SYSTEM_PROMPT = [
@@ -2460,6 +2512,14 @@ export async function generateApplicationAnswersDraft(
               withheldReason: null,
             });
           }
+        }
+
+        if (mode === "ai_required" && aiAnswersMap.size === 0) {
+          throw new MaterialsGenerationError(
+            "AI_UNAVAILABLE",
+            502,
+            "AI provider returned no usable application answers in ai_required mode."
+          );
         }
 
         if (violations.length > 0) {

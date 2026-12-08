@@ -193,7 +193,7 @@ describe("Slice 3 Connectors, Ingestion, Closure & Deduplication", () => {
     expect(manualLinkedIn.canonicalUrl).toBe("https://www.linkedin.com/jobs/view/999");
   });
 
-  it("handles immediate closure on a complete snapshot, reopening, FTS5 search, duplicate candidates, and transactional merge", async () => {
+  it("handles two-stage closure on complete snapshots, reopening, FTS5 search, duplicate candidates, and transactional merge", async () => {
     const { db, sqlite } = createTestDatabase();
     try {
       const src = createSource(
@@ -246,16 +246,30 @@ describe("Slice 3 Connectors, Ingestion, Closure & Deduplication", () => {
       expect(firstIngest.newCount).toBe(1);
       const job1Id = firstIngest.touchedJobIds[0];
 
-      // Missing from a complete ATS snapshot means the employer removed it,
-      // so it closes immediately.
+      // Section 7.7: a single missing complete snapshot is not proof of removal.
+      // The first miss marks the job possibly_closed; only a second miss after
+      // the source's refresh interval closes it.
       const t1 = new Date("2026-11-20T06:00:00.000Z");
-      ingestSourceBatch({
+      const firstMiss = ingestSourceBatch({
         db,
         sqlite,
         source: sourceMeta,
         now: t1,
         batch: { isCompleteSnapshot: true, fetchedAt: t1.toISOString(), jobs: [] },
       });
+      expect(firstMiss.possiblyClosedCount).toBe(1);
+      expect(firstMiss.closedCount).toBe(0);
+      expect(getJobDetail(job1Id, db)?.job.status).toBe("possibly_closed");
+
+      const t2 = new Date("2026-11-20T12:00:00.000Z");
+      const secondMiss = ingestSourceBatch({
+        db,
+        sqlite,
+        source: sourceMeta,
+        now: t2,
+        batch: { isCompleteSnapshot: true, fetchedAt: t2.toISOString(), jobs: [] },
+      });
+      expect(secondMiss.closedCount).toBe(1);
       expect(getJobDetail(job1Id, db)?.job.status).toBe("closed");
 
       // Reappears -> reopened, preserving original firstSeenAt
@@ -380,7 +394,7 @@ describe("Slice 3 Connectors, Ingestion, Closure & Deduplication", () => {
     }
   });
 
-  it("auto-resolves pending duplicates by keeping the latest-created job", async () => {
+  it("bulk auto-resolve leaves non-exact duplicate pairs for human review", async () => {
     const { db, sqlite } = createTestDatabase();
     try {
       const first = await ingestManualJob(
@@ -422,13 +436,23 @@ describe("Slice 3 Connectors, Ingestion, Closure & Deduplication", () => {
       const candidates = listDuplicateCandidates(db);
       expect(candidates.length).toBeGreaterThanOrEqual(1);
 
+      // Section 7.8: company+title+location and fuzzy candidates require human
+      // review, so the bulk action must not re-parent anything.
       const result = autoResolveDuplicateCandidates(db, sqlite);
-      expect(result.resolved).toBeGreaterThanOrEqual(1);
+      expect(result.resolved).toBe(0);
+      expect(result.requiresReview).toBeGreaterThanOrEqual(1);
       expect(result.failed).toBe(0);
-      const keptJobId = result.results.find(
-        (item) => item.status === "merged"
-      )?.keepJobId;
-      expect(keptJobId).toBe(secondId);
+      expect(getJobDetail(firstId, db)?.job.id).toBe(firstId);
+      expect(getJobDetail(secondId, db)?.job.id).toBe(secondId);
+
+      // The explicit human path still merges the reviewed pair.
+      const reviewed = mergeDuplicateCandidate(
+        candidates[0].id,
+        { keepJobId: secondId },
+        db,
+        sqlite
+      );
+      expect(reviewed.keepJobId).toBe(secondId);
       expect(getJobDetail(firstId, db)?.job.id).toBe(secondId);
     } finally {
       sqlite.close();

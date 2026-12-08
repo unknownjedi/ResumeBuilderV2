@@ -536,23 +536,40 @@ export function OverviewWorkbench() {
   >(null);
   const [digestSaving, setDigestSaving] = React.useState(false);
 
-  const fetchOverview = React.useCallback(
-    async (quiet = false) => {
-      if (!quiet) setLoading(true);
-      setError(null);
-      try {
-        const data = await getOverview(activeProfileId);
-        setOverview(data);
-      } catch (err) {
-        setError(
-          err instanceof Error ? err.message : "Could not load overview."
-        );
-      } finally {
-        setLoading(false);
+  const requestIdRef = React.useRef(0);
+  const activeProfileIdRef = React.useRef(activeProfileId);
+  React.useEffect(() => {
+    activeProfileIdRef.current = activeProfileId;
+  }, [activeProfileId]);
+
+  const fetchOverview = React.useCallback(async (quiet = false) => {
+    const requestId = ++requestIdRef.current;
+    const profileId = activeProfileIdRef.current;
+    if (!quiet) setLoading(true);
+    setError(null);
+    try {
+      const data = await getOverview(profileId);
+      if (
+        requestId !== requestIdRef.current ||
+        profileId !== activeProfileIdRef.current
+      ) {
+        return;
       }
-    },
-    [activeProfileId]
-  );
+      setOverview(data);
+    } catch (err) {
+      if (
+        requestId !== requestIdRef.current ||
+        profileId !== activeProfileIdRef.current
+      ) {
+        return;
+      }
+      setError(
+        err instanceof Error ? err.message : "Could not load overview."
+      );
+    } finally {
+      if (requestId === requestIdRef.current) setLoading(false);
+    }
+  }, []);
 
   const overviewRefreshTimerRef = React.useRef<number | null>(null);
   const scheduleOverviewRefresh = React.useCallback(() => {
@@ -570,6 +587,16 @@ export function OverviewWorkbench() {
       }
     };
   }, []);
+
+  // A pending debounced refresh was scheduled for the previous profile; drop it
+  // and invalidate any in-flight response so stale data cannot land.
+  React.useEffect(() => {
+    if (overviewRefreshTimerRef.current !== null) {
+      window.clearTimeout(overviewRefreshTimerRef.current);
+      overviewRefreshTimerRef.current = null;
+    }
+    requestIdRef.current += 1;
+  }, [activeProfileId]);
 
   const handleQuickFollowup = React.useCallback(
     async (followup: OverviewDueFollowup, note: string) => {
@@ -826,7 +853,9 @@ export function OverviewWorkbench() {
     item: OverviewRecommendationItem,
     nextState: "saved" | "dismissed" | "active"
   ) => {
-    const previous = overview;
+    const previousUserState = item.userState;
+    const previousIndex =
+      overview?.recommendations.findIndex((r) => r.jobId === item.jobId) ?? -1;
     setPendingStateIds((prev) => ({ ...prev, [item.jobId]: true }));
 
     setOverview((prev) => {
@@ -863,7 +892,33 @@ export function OverviewWorkbench() {
         searchProfileId: activeProfileId ?? overview?.activeProfileId,
       });
     } catch (err) {
-      setOverview(previous);
+      // Roll back only this row; concurrent successful updates and SSE
+      // refreshes for other rows must not be clobbered.
+      setOverview((prev) => {
+        if (!prev) return prev;
+        const existingIndex = prev.recommendations.findIndex(
+          (r) => r.jobId === item.jobId
+        );
+        if (existingIndex >= 0) {
+          return {
+            ...prev,
+            recommendations: prev.recommendations.map((r) =>
+              r.jobId === item.jobId
+                ? { ...r, userState: previousUserState }
+                : r
+            ),
+          };
+        }
+        if (nextState !== "dismissed") return prev;
+        const restored = { ...item, userState: previousUserState };
+        const insertAt =
+          previousIndex >= 0
+            ? Math.min(previousIndex, prev.recommendations.length)
+            : prev.recommendations.length;
+        const recommendations = [...prev.recommendations];
+        recommendations.splice(insertAt, 0, restored);
+        return { ...prev, recommendations };
+      });
       toast({
         title: "Could not update job state",
         description: err instanceof Error ? err.message : "Request failed.",

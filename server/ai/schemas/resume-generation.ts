@@ -8,7 +8,7 @@ import {
   expandSkillAliases,
   textContainsSkillAlias,
 } from "../workflows/analyze-job";
-import type { FullCareerProfile } from "../../services/profile";
+import { normalizeSkillKey, type FullCareerProfile } from "../../services/profile";
 
 export const RESUME_PROMPT_VERSION = "resume_v1" as const;
 export const COVER_LETTER_PROMPT_VERSION = "cover_letter_v1" as const;
@@ -233,7 +233,7 @@ export type CoverLetterParagraph = z.infer<typeof CoverLetterParagraphSchema>;
 
 export const CoverLetterContentSchema = z.object({
   greeting: z.string().trim().min(1),
-  paragraphs: z.array(CoverLetterParagraphSchema).min(1),
+  paragraphs: z.array(CoverLetterParagraphSchema).min(1).max(20),
   closing: z.string().trim().min(1),
   signature: z.string().trim().min(1),
 });
@@ -634,20 +634,15 @@ function isNumericTokenSupportedByCorpus(
             : 1_000_000_000_000;
     if (Number.isFinite(base)) {
       const expanded = String(Math.round(base * mult));
-      candidates.add(`${currency}${expanded}`);
-      candidates.add(expanded);
-    }
-    if (currency) {
-      candidates.add(`${numStr}${suffix}`);
-    }
-  }
-
-  // Allow currency-prefixed exact figure to match bare figure if currency symbol appears separately
-  const currencyMatch = normToken.match(/^([$€£¥₹])(\d+(?:\.\d+)?)$/);
-  if (currencyMatch) {
-    const [, currency, numStr] = currencyMatch;
-    if (normalizedCorpus.includes(currency)) {
-      candidates.add(numStr);
+      if (currency) {
+        // Currency magnitudes must match the same magnitude adjacent to the
+        // same symbol; "$" elsewhere plus "2" elsewhere is not "$2m".
+        candidates.add(`${currency}${numStr}${suffix}`);
+        candidates.add(`${currency}${expanded}`);
+      } else {
+        candidates.add(expanded);
+        candidates.add(`${numStr}${suffix}`);
+      }
     }
   }
 
@@ -677,6 +672,12 @@ export function validateClaimAgainstCatalog(params: {
   catalog: VerifiedFactCatalog;
   claimLabel: string;
   enforceEvidenceForGenerated?: boolean;
+  /**
+   * Additional numeric context that is explicitly part of the request (for
+   * example a job title/company quoted in a cover letter) and therefore may
+   * legitimately contribute figures that are not candidate facts.
+   */
+  allowedNumericText?: string;
 }): string[] {
   const violations: string[] = [];
   const {
@@ -686,6 +687,7 @@ export function validateClaimAgainstCatalog(params: {
     catalog,
     claimLabel,
     enforceEvidenceForGenerated = true,
+    allowedNumericText = "",
   } = params;
 
   const citedCorpusParts: string[] = [];
@@ -714,7 +716,10 @@ export function validateClaimAgainstCatalog(params: {
 
   if (userEditedState === "generated" && citedCorpusParts.length > 0) {
     const rawCorpus = citedCorpusParts.join(" | ");
-    const combinedCorpus = normalizeNumericCorpus(rawCorpus);
+    const numericCorpusSource = allowedNumericText
+      ? `${rawCorpus} | ${allowedNumericText}`
+      : rawCorpus;
+    const combinedCorpus = normalizeNumericCorpus(numericCorpusSource);
     const numericTokens = extractNumericClaims(text);
     for (const token of numericTokens) {
       if (!isNumericTokenSupportedByCorpus(token, combinedCorpus)) {
@@ -907,10 +912,24 @@ export function validateStructuredResumeFactuality(
     for (const group of section.skillGroups) {
       for (const skillItem of group.items) {
         const expectedSkillKey = makeFactCatalogKey("skill", skillItem.factId);
-        if (!catalog.byKey[expectedSkillKey]) {
+        const skillFact = catalog.byKey[expectedSkillKey];
+        if (!skillFact) {
           violations.push(
             `Skill "${skillItem.name}" in group "${group.id}" references unverified or non-existent skill "${expectedSkillKey}".`
           );
+        } else {
+          // The factId alone is not enough: the rendered label must also be the
+          // verified skill's canonical name or a known alias. Otherwise an
+          // arbitrary/fabricated label could be displayed as verified.
+          const allowedLabels = new Set<string>([normalizeSkillKey(skillFact.label)]);
+          for (const alias of expandSkillAliases(skillFact.label)) {
+            allowedLabels.add(normalizeSkillKey(alias));
+          }
+          if (!allowedLabels.has(normalizeSkillKey(skillItem.name))) {
+            violations.push(
+              `Skill "${skillItem.name}" in group "${group.id}" does not match verified skill label "${skillFact.label}".`
+            );
+          }
         }
         for (const ref of skillItem.evidenceRefs) {
           const key = makeFactCatalogKey(ref.factType, ref.factId);

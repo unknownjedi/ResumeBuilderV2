@@ -60,13 +60,18 @@ export const UpdateExclusionSchema = z
   })
   .strict();
 
-/** Lowercases and collapses punctuation/whitespace for stable comparisons. */
+/**
+ * Normalizes an exclusion value for stable comparisons.
+ *
+ * Uses Unicode-aware normalization (NFKC) and keeps letters/numbers from any
+ * script, so non-Latin rules ("データ", "工程师", "мéнеджер") survive instead of
+ * collapsing to an empty string.
+ */
 export function normalizeExclusionValue(value: string): string {
   return value
+    .normalize("NFKC")
     .toLowerCase()
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^a-z0-9+#. ]/g, " ")
+    .replace(/[^\p{L}\p{N}\p{M}+#. ]/gu, " ")
     .replace(/(^|\s)\./g, " ")
     .replace(/\.(?=\s|$)/g, " ")
     .replace(/\s+/g, " ")
@@ -80,7 +85,13 @@ function containsNormalized(haystack: string | null | undefined, needle: string)
   // Word-boundary-ish match: avoid "java" matching "javascript".
   const padded = ` ${normalized} `;
   const target = ` ${needle} `;
-  return padded.includes(target) || normalized === needle;
+  if (padded.includes(target) || normalized === needle) {
+    return true;
+  }
+  // Scripts that do not separate words with spaces (CJK, Thai, ...) cannot be
+  // matched with whitespace padding; fall back to a direct substring match for
+  // non-ASCII needles. ASCII rules keep the stricter token boundary above.
+  return /[^\x00-\x7F]/.test(needle) && normalized.includes(needle);
 }
 
 export function listExclusions(
@@ -130,6 +141,20 @@ export function createExclusion(
     )
     .get();
   if (existing) {
+    // Creating a rule that already exists should be idempotent, but a disabled
+    // duplicate must not silently stay inactive: re-enable it explicitly.
+    if (input.enabled && !existing.enabled) {
+      db.update(searchProfileExclusions)
+        .set({ enabled: true, value: input.value })
+        .where(eq(searchProfileExclusions.id, existing.id))
+        .run();
+      const reenabled = db
+        .select()
+        .from(searchProfileExclusions)
+        .where(eq(searchProfileExclusions.id, existing.id))
+        .get();
+      return { ...reenabled!, enabled: Boolean(reenabled!.enabled) };
+    }
     return { ...existing, enabled: Boolean(existing.enabled) };
   }
   const nowIso = now().toISOString();
@@ -171,6 +196,7 @@ export function updateExclusion(
     );
   }
   const nextValue = input.value ?? existing.value;
+  const nextKind = input.kind ?? existing.kind;
   const normalizedValue =
     input.value !== undefined
       ? normalizeExclusionValue(input.value)
@@ -182,9 +208,31 @@ export function updateExclusion(
       "Exclusion value must contain at least one letter or digit."
     );
   }
+
+  // Re-check uniqueness before writing so the unique index never surfaces as a
+  // generic 500. Renaming a rule onto an existing rule is a clear conflict.
+  const duplicate = db
+    .select({ id: searchProfileExclusions.id })
+    .from(searchProfileExclusions)
+    .where(
+      and(
+        eq(searchProfileExclusions.searchProfileId, searchProfileId),
+        eq(searchProfileExclusions.kind, nextKind),
+        eq(searchProfileExclusions.normalizedValue, normalizedValue)
+      )
+    )
+    .get();
+  if (duplicate && duplicate.id !== exclusionId) {
+    throw new ExclusionServiceError(
+      "EXCLUSION_ALREADY_EXISTS",
+      409,
+      "An exclusion rule with this kind and value already exists."
+    );
+  }
+
   db.update(searchProfileExclusions)
     .set({
-      kind: input.kind ?? existing.kind,
+      kind: nextKind,
       value: nextValue,
       normalizedValue,
       enabled:

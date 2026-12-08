@@ -1,4 +1,9 @@
 import { NextResponse } from "next/server";
+import {
+  bodyTooLargeResponse,
+  isRequestBodyTooLarge,
+  readBodyFormData,
+} from "@/app/api/_request-body";
 import { importResumeDocument } from "@/server/ai/workflows/parse-resume";
 import { logger } from "@/server/logging/logger";
 import { guardMutation } from "@/server/security/host-origin";
@@ -63,8 +68,11 @@ export async function POST(req: Request): Promise<NextResponse> {
 
   let formData: FormData;
   try {
-    formData = await req.formData();
-  } catch {
+    formData = await readBodyFormData(req, MAX_MULTIPART_CONTENT_LENGTH);
+  } catch (err) {
+    if (isRequestBodyTooLarge(err)) {
+      return bodyTooLargeResponse(MAX_MULTIPART_CONTENT_LENGTH);
+    }
     return NextResponse.json(
       {
         ok: false,

@@ -281,6 +281,19 @@ export function parseEpochMsToIso(value: unknown): string | null {
 }
 
 /**
+ * Converts an epoch timestamp expressed in seconds or milliseconds into an
+ * ISO-8601 UTC string. 10-digit values are treated as seconds (a common shape
+ * in career-site APIs) and normalized to milliseconds first.
+ */
+export function parseEpochMsOrSecondsToIso(value: unknown): string | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    return null;
+  }
+  const milliseconds = value < 100_000_000_000 ? value * 1_000 : value;
+  return parseEpochMsToIso(milliseconds);
+}
+
+/**
  * Parses ISO-8601 or RFC 2822 feed dates (e.g., RSS pubDate or Atom published).
  */
 export function parseFeedDateToIso(value: unknown): string | null {
@@ -522,6 +535,65 @@ export function stableHashId(prefix: string, ...parts: Array<string | null | und
   const input = parts.map((p) => p ?? "").join("\u0000");
   const digest = crypto.createHash("sha256").update(input).digest("hex").slice(0, 24);
   return `${prefix}:${digest}`;
+}
+
+const DETAIL_WINDOW_DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Chooses the starting index of the per-refresh detail-enrichment window.
+ *
+ * Boards larger than the detail budget would otherwise re-fetch the same
+ * leading slice on every refresh and never enrich the remainder. The start is
+ * derived from an explicit `detailCursor`/`detailOffset` config value or from
+ * the current UTC day multiplied by the window size, so each scheduled refresh
+ * advances the window and all slices are covered over time. It is deterministic
+ * within a day and bounded to the board size.
+ */
+export function resolveDetailWindowStart(
+  total: number,
+  limit: number,
+  config: SourceConfig
+): number {
+  if (!Number.isFinite(total) || !Number.isFinite(limit) || limit <= 0) return 0;
+  if (total <= limit) return 0;
+
+  const deferred = total - limit;
+  // Keep the historical first-slice behaviour when at most one item would be
+  // deferred; rotation only matters for boards with a meaningful remainder.
+  if (deferred <= 1) return 0;
+
+  const bag = isRecord(config.config) ? config.config : {};
+  const explicit = bag.detailCursor ?? bag.detailOffset;
+  if (typeof explicit === "number" && Number.isFinite(explicit)) {
+    const start = Math.trunc(explicit) % total;
+    return start >= 0 ? start : start + total;
+  }
+
+  const day = Math.floor(Date.now() / DETAIL_WINDOW_DAY_MS);
+  const windowCount = Math.max(1, Math.ceil(total / Math.max(1, Math.trunc(limit))));
+  return (day % windowCount) * Math.max(1, Math.trunc(limit));
+}
+
+/**
+ * Returns the subset of `targets` that this refresh should enrich. The result
+ * is a cyclic window starting at `resolveDetailWindowStart`, preserving source
+ * order within the window.
+ */
+export function selectDetailEnrichmentWindow<T>(
+  targets: readonly T[],
+  limit: number,
+  config: SourceConfig
+): T[] {
+  if (limit <= 0 || targets.length === 0) return [];
+  if (targets.length <= limit) return [...targets];
+
+  const start = resolveDetailWindowStart(targets.length, limit, config);
+  const windowSize = Math.min(Math.trunc(limit), targets.length);
+  const selected: T[] = [];
+  for (let offset = 0; offset < windowSize; offset++) {
+    selected.push(targets[(start + offset) % targets.length]);
+  }
+  return selected;
 }
 
 export function safeCanonicalUrl(value: unknown): string | null {

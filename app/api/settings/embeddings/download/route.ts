@@ -62,6 +62,9 @@ export async function POST(req: Request): Promise<NextResponse> {
   const blocked = guardMutation(req);
   if (blocked) return blocked;
 
+  // Claim the download slot synchronously, before the first `await`. A double
+  // click (or retry) that arrives while the module import / model download is
+  // still in progress must see the guard, not race past it.
   if (downloadInFlight) {
     return jsonError(
       "DOWNLOAD_IN_PROGRESS",
@@ -69,44 +72,44 @@ export async function POST(req: Request): Promise<NextResponse> {
       409
     );
   }
-
-  const paths = ensureAppDirectories();
-  const modelDir = paths.modelsRuntime;
-  try {
-    fs.mkdirSync(modelDir, { recursive: true, mode: 0o700 });
-  } catch (err) {
-    return jsonError(
-      "MODEL_DIR_UNAVAILABLE",
-      `Could not create the local model directory: ${toShortMessage(err)}`,
-      500
-    );
-  }
-
-  let mod: TransformersModuleShape;
-  try {
-    const moduleName = ["@huggingface", "transformers"].join("/");
-    mod = (await import(
-      /* webpackIgnore: true */ /* turbopackIgnore: true */ moduleName
-    )) as TransformersModuleShape;
-  } catch {
-    return jsonError(
-      "TRANSFORMERS_UNAVAILABLE",
-      "The optional @huggingface/transformers package is not installed. " +
-        "Install optional dependencies (npm install) and try again, or keep using the TF-IDF fallback.",
-      503
-    );
-  }
-
-  if (typeof mod.pipeline !== "function") {
-    return jsonError(
-      "TRANSFORMERS_UNAVAILABLE",
-      "The installed @huggingface/transformers package does not expose a pipeline() function.",
-      503
-    );
-  }
-
   downloadInFlight = true;
+
   try {
+    const paths = ensureAppDirectories();
+    const modelDir = paths.modelsRuntime;
+    try {
+      fs.mkdirSync(modelDir, { recursive: true, mode: 0o700 });
+    } catch (err) {
+      return jsonError(
+        "MODEL_DIR_UNAVAILABLE",
+        `Could not create the local model directory: ${toShortMessage(err)}`,
+        500
+      );
+    }
+
+    let mod: TransformersModuleShape;
+    try {
+      const moduleName = ["@huggingface", "transformers"].join("/");
+      mod = (await import(
+        /* webpackIgnore: true */ /* turbopackIgnore: true */ moduleName
+      )) as TransformersModuleShape;
+    } catch {
+      return jsonError(
+        "TRANSFORMERS_UNAVAILABLE",
+        "The optional @huggingface/transformers package is not installed. " +
+          "Install optional dependencies (npm install) and try again, or keep using the TF-IDF fallback.",
+        503
+      );
+    }
+
+    if (typeof mod.pipeline !== "function") {
+      return jsonError(
+        "TRANSFORMERS_UNAVAILABLE",
+        "The installed @huggingface/transformers package does not expose a pipeline() function.",
+        503
+      );
+    }
+
     if (mod.env) {
       mod.env.allowRemoteModels = true;
       mod.env.allowLocalModels = true;
@@ -146,6 +149,7 @@ export async function POST(req: Request): Promise<NextResponse> {
       502
     );
   } finally {
+    // Only the request that claimed the slot reaches this point.
     downloadInFlight = false;
   }
 }

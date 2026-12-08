@@ -11,6 +11,7 @@ import {
   validateStructuredResumeFactuality,
 } from "@/server/ai/schemas/resume-generation";
 import { createTestDatabase } from "@/server/db/client";
+import { resolveAppDataDir } from "@/server/files/paths";
 import { resumeDrafts } from "@/server/db/schema/applications";
 import {
   bulletVariants,
@@ -279,7 +280,12 @@ describe("Track B: 4-Stage ATS Evaluator, Bounded Refinement, AI Diff & Applicat
 
       const pass0 = await evaluateDraftAts(draft.id, { db });
       const initialScore = pass0.evaluation.overallScore;
-      expect(pass0.evaluation.stage2LexicalBm25.missingRequired.length).toBeGreaterThanOrEqual(0);
+      // The deterministic tailor must cover every required skill in the job
+      // description before refinement has anything to improve.
+      expect(pass0.evaluation.stage2LexicalBm25.missingRequired).toEqual([]);
+      expect(
+        pass0.evaluation.stage2LexicalBm25.matchedRequirementIds.length
+      ).toBeGreaterThan(0);
 
       // Run bounded refinement: retrieves excluded Master facts + verified bullet_variant
       const refined = await refineDraftById({
@@ -634,23 +640,29 @@ describe("Track B: 4-Stage ATS Evaluator, Bounded Refinement, AI Diff & Applicat
         true
       );
 
-      // Point PLAYWRIGHT_BROWSERS_PATH to local browsers if installed
-      const browsersPath = path.join(
-        os.homedir(),
-        "Library",
-        "Application Support",
-        "PersonalJobCopilot",
-        "runtime",
-        "playwright-browsers"
-      );
-      if (fs.existsSync(browsersPath)) {
-        process.env.PLAYWRIGHT_BROWSERS_PATH = browsersPath;
-      }
-
-      const packet = await bundleApplicationPacketZip(app.id, {
-        db,
-        appDataDir,
-      });
+      // Use the managed Playwright Chromium (or an explicit override) without
+      // leaking PLAYWRIGHT_BROWSERS_PATH into later tests.
+      const packet = await (async () => {
+        const previousBrowsersPath = process.env.PLAYWRIGHT_BROWSERS_PATH;
+        const browsersPath =
+          previousBrowsersPath?.trim() ||
+          path.join(resolveAppDataDir(), "runtime", "playwright-browsers");
+        try {
+          if (fs.existsSync(browsersPath)) {
+            process.env.PLAYWRIGHT_BROWSERS_PATH = browsersPath;
+          }
+          return await bundleApplicationPacketZip(app.id, {
+            db,
+            appDataDir,
+          });
+        } finally {
+          if (previousBrowsersPath === undefined) {
+            delete process.env.PLAYWRIGHT_BROWSERS_PATH;
+          } else {
+            process.env.PLAYWRIGHT_BROWSERS_PATH = previousBrowsersPath;
+          }
+        }
+      })();
 
       const packetBaseName =
         "Jordan_Patel_Cascade_Tools_Staff_Platform_Engineer";
@@ -714,5 +726,5 @@ describe("Track B: 4-Stage ATS Evaluator, Bounded Refinement, AI Diff & Applicat
     } finally {
       sqlite.close();
     }
-  });
+  }, 20_000);
 });

@@ -906,19 +906,16 @@ function isMetricTokenSupportedByCorpus(
             : 1_000_000_000_000;
     if (Number.isFinite(base)) {
       const expanded = String(Math.round(base * mult));
-      candidates.add(`${currency}${expanded}`);
-      candidates.add(expanded);
-    }
-    if (currency) {
-      candidates.add(`${numStr}${suffix}`);
-    }
-  }
-
-  const currencyMatch = compact.match(/^([$€£¥₹])(\d+(?:\.\d+)?)$/);
-  if (currencyMatch) {
-    const [, currency, numStr] = currencyMatch;
-    if (normalizedCorpus.includes(currency)) {
-      candidates.add(numStr);
+      if (currency) {
+        // A currency magnitude must match the exact same magnitude adjacent to
+        // the same currency symbol. Merely having "$" and "2" somewhere in the
+        // corpus is not evidence for a "$2M" claim.
+        candidates.add(`${currency}${numStr}${suffix}`);
+        candidates.add(`${currency}${expanded}`);
+      } else {
+        candidates.add(expanded);
+        candidates.add(`${numStr}${suffix}`);
+      }
     }
   }
 

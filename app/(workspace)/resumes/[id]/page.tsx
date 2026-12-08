@@ -8,5 +8,5 @@ export default async function ResumeDetailPage({
   params,
 }: ResumeDetailPageProps) {
   const { id } = await params;
-  return <ResumeStudio draftId={decodeURIComponent(id)} />;
+  return <ResumeStudio draftId={id} />;
 }

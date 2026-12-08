@@ -22,14 +22,13 @@ import { Button } from "@/components/ui/button";
 import { useToast } from "@/components/ui/toast";
 import { cn } from "@/components/ui/cn";
 import { PRIMARY_NAV_ITEMS } from "./nav-items";
+import {
+  normalizePaletteJobResults,
+  type PaletteJobResult,
+} from "./command-palette-jobs";
 import { useWorkspace } from "./workspace-context";
 
-interface JobSearchResult {
-  id: string;
-  title: string;
-  company: string;
-  location?: string | null;
-}
+type JobSearchResult = PaletteJobResult;
 
 interface PaletteOption {
   id: string;
@@ -146,27 +145,8 @@ export function CommandPalette() {
           return;
         }
         const data: unknown = await res.json();
-        const raw = Array.isArray(data)
-          ? data
-          : data &&
-              typeof data === "object" &&
-              Array.isArray((data as { items?: unknown }).items)
-            ? (data as { items: unknown[] }).items
-            : [];
-
-        const parsed: JobSearchResult[] = raw
-          .filter(
-            (item): item is JobSearchResult =>
-              Boolean(
-                item &&
-                  typeof item === "object" &&
-                  typeof (item as { id?: unknown }).id === "string" &&
-                  typeof (item as { title?: unknown }).title === "string" &&
-                  typeof (item as { company?: unknown }).company === "string"
-              )
-          )
-          .slice(0, 6);
-        setJobResults(parsed);
+        if (controller.signal.aborted) return;
+        setJobResults(normalizePaletteJobResults(data, 6));
       } catch {
         if (!controller.signal.aborted) {
           setJobResults([]);

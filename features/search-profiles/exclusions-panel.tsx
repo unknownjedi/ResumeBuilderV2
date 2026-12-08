@@ -85,6 +85,7 @@ export function ExclusionsPanel({ profileId }: ExclusionsPanelProps) {
     try {
       setRules(await listExclusions(profileId));
     } catch (err) {
+      setRules([]);
       setError(
         err instanceof Error ? err.message : "Could not load exclusion rules."
       );
@@ -101,6 +102,7 @@ export function ExclusionsPanel({ profileId }: ExclusionsPanelProps) {
       })
       .catch((err) => {
         if (active) {
+          setRules([]);
           setError(
             err instanceof Error ? err.message : "Could not load exclusion rules."
           );
@@ -153,7 +155,6 @@ export function ExclusionsPanel({ profileId }: ExclusionsPanelProps) {
 
   const handleToggle = async (rule: SearchProfileExclusion, enabled: boolean) => {
     setBusyRuleIds((prev) => ({ ...prev, [rule.id]: true }));
-    const previous = rules;
     setRules((prev) =>
       prev.map((item) => (item.id === rule.id ? { ...item, enabled } : item))
     );
@@ -163,7 +164,12 @@ export function ExclusionsPanel({ profileId }: ExclusionsPanelProps) {
         prev.map((item) => (item.id === rule.id ? updated : item))
       );
     } catch (err) {
-      setRules(previous);
+      // Restore only this rule so other successful toggles are preserved.
+      setRules((prev) =>
+        prev.map((item) =>
+          item.id === rule.id ? { ...item, enabled: rule.enabled } : item
+        )
+      );
       toast({
         title: "Could not update rule",
         description: err instanceof Error ? err.message : "Request failed.",
@@ -180,12 +186,15 @@ export function ExclusionsPanel({ profileId }: ExclusionsPanelProps) {
 
   const handleDelete = async (rule: SearchProfileExclusion) => {
     setBusyRuleIds((prev) => ({ ...prev, [rule.id]: true }));
-    const previous = rules;
     setRules((prev) => prev.filter((item) => item.id !== rule.id));
     try {
       await deleteExclusion(profileId, rule.id);
     } catch (err) {
-      setRules(previous);
+      // Reinsert only the failed rule instead of restoring a stale list.
+      setRules((prev) => {
+        if (prev.some((item) => item.id === rule.id)) return prev;
+        return [...prev, rule];
+      });
       toast({
         title: "Could not remove rule",
         description: err instanceof Error ? err.message : "Request failed.",

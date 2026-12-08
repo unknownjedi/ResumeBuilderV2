@@ -29,6 +29,7 @@ const SearchJobsQuerySchema = z.object({
   status: z.string().optional(),
   salaryPresent: z.enum(["true", "false"]).optional(),
   postedSince: z.string().trim().min(1).max(64).optional(),
+  postedUnknown: z.enum(["true", "1"]).optional(),
   firstSeenSince: z.string().trim().min(1).max(64).optional(),
   discoveryState: z
     .enum([...USER_JOB_DISCOVERY_STATES, "unreviewed", "active", "all"])
@@ -69,6 +70,7 @@ export async function GET(req: Request): Promise<NextResponse> {
       status: rawStatus.length > 0 ? rawStatus.join(",") : undefined,
       salaryPresent: sp.get("salaryPresent") ?? undefined,
       postedSince: sp.get("postedSince") ?? undefined,
+      postedUnknown: sp.get("postedUnknown") ?? undefined,
       firstSeenSince: sp.get("firstSeenSince") ?? undefined,
       discoveryState: sp.get("discoveryState") ?? undefined,
       matchStatus: sp.get("matchStatus") ?? undefined,
@@ -129,6 +131,7 @@ export async function GET(req: Request): Promise<NextResponse> {
             ? undefined
             : parsed.salaryPresent === "true",
         postedSince: parsed.postedSince,
+        postedUnknown: parsed.postedUnknown !== undefined,
         firstSeenSince: parsed.firstSeenSince,
         discoveryState: parsed.discoveryState,
         matchStatus: parsed.matchStatus,

@@ -106,13 +106,13 @@ export const ResumeImportExtractionSchema = z
     headline: ExtractedProfileFieldSchema.nullable().optional(),
     summary: ExtractedProfileFieldSchema.nullable().optional(),
     location: ExtractedProfileFieldSchema.nullable().optional(),
-    experiences: z.array(ExtractedExperienceSchema).default([]),
-    projects: z.array(ExtractedProjectSchema).default([]),
-    achievements: z.array(ExtractedAchievementSchema).default([]),
-    skills: z.array(ExtractedSkillSchema).default([]),
-    education: z.array(ExtractedEducationSchema).default([]),
-    certifications: z.array(ExtractedCertificationSchema).default([]),
-    languages: z.array(ExtractedLanguageSchema).default([]),
+    experiences: z.array(ExtractedExperienceSchema).max(50).default([]),
+    projects: z.array(ExtractedProjectSchema).max(50).default([]),
+    achievements: z.array(ExtractedAchievementSchema).max(100).default([]),
+    skills: z.array(ExtractedSkillSchema).max(250).default([]),
+    education: z.array(ExtractedEducationSchema).max(25).default([]),
+    certifications: z.array(ExtractedCertificationSchema).max(50).default([]),
+    languages: z.array(ExtractedLanguageSchema).max(25).default([]),
   })
   .strict();
 

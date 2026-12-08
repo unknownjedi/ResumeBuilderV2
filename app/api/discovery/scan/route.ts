@@ -1,5 +1,10 @@
 import { NextResponse } from "next/server";
 import { ZodError } from "zod";
+import {
+  bodyTooLargeResponse,
+  isRequestBodyTooLarge,
+  readBodyText,
+} from "@/app/api/_request-body";
 import { getDb, getSqlite } from "@/server/db/client";
 import { guardMutation, validateHostAndOrigin } from "@/server/security/host-origin";
 import {
@@ -33,10 +38,14 @@ export async function POST(req: Request): Promise<NextResponse> {
   const blocked = guardMutation(req);
   if (blocked) return blocked;
 
+  const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
   let rawText = "";
   try {
-    rawText = await req.text();
-  } catch {
+    rawText = await readBodyText(req, MAX_JSON_BODY_BYTES);
+  } catch (err) {
+    if (isRequestBodyTooLarge(err)) {
+      return bodyTooLargeResponse(MAX_JSON_BODY_BYTES);
+    }
     return NextResponse.json(
       {
         ok: false,

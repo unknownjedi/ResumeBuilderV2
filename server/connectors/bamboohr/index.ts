@@ -21,6 +21,7 @@ import {
   normalizeWorkplaceType,
   parseIso8601Date,
   safeCanonicalUrl,
+  selectDetailEnrichmentWindow,
   stableHashId,
   throwIfHttpErrorStatus,
   validateStaticOrConfiguredUrl,
@@ -264,9 +265,16 @@ async function attachBambooHrDetails(
     targets.push({ item: rawItem, jobId });
   }
 
-  const selected = targets.slice(0, BAMBOO_HR_MAX_DETAIL_FETCHES);
-  for (const skipped of targets.slice(BAMBOO_HR_MAX_DETAIL_FETCHES)) {
-    skipped.item.detailDeferred = true;
+  const selected = selectDetailEnrichmentWindow(
+    targets,
+    BAMBOO_HR_MAX_DETAIL_FETCHES,
+    config
+  );
+  const selectedItems = new Set(selected);
+  for (const target of targets) {
+    if (!selectedItems.has(target)) {
+      target.item.detailDeferred = true;
+    }
   }
 
   let index = 0;

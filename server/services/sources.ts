@@ -7,6 +7,7 @@ import { getConnectorForSourceType } from "../connectors/index";
 import type { SourceConfig, ValidationResult } from "../connectors/types";
 import {
   DEFAULT_CONNECTOR_USER_AGENT,
+  isRecord,
   isRestrictedAutomatedSourceUrl,
 } from "../connectors/utils";
 import {
@@ -273,6 +274,39 @@ function validateSafeUrlSyntax(rawUrl: string | null | undefined): string | null
   return parsed.toString();
 }
 
+/**
+ * Enforces the fields a source type needs before it can be fetched. The same
+ * rules apply on create and update so a fetchable source can never be left in a
+ * state that the scheduler would repeatedly fail on.
+ */
+function assertRequiredSourceFields(
+  sourceType: SourceType,
+  baseUrl: string | null,
+  sourceIdentifier: string | null
+): void {
+  if (
+    (sourceType === "generic_career_page" ||
+      sourceType === "scrape_recipe" ||
+      sourceType === "rss_feed" ||
+      sourceType === "json_feed") &&
+    !baseUrl
+  ) {
+    throw new SourceServiceError(
+      "VALIDATION_ERROR",
+      400,
+      `baseUrl is required for ${sourceType} sources.`
+    );
+  }
+
+  if (FETCHABLE_SOURCE_TYPES.has(sourceType) && !sourceIdentifier && !baseUrl) {
+    throw new SourceServiceError(
+      "VALIDATION_ERROR",
+      400,
+      `sourceIdentifier or baseUrl is required for ${sourceType} sources.`
+    );
+  }
+}
+
 function validateRefreshInterval(
   sourceType: SourceType,
   requestedMinutes?: number
@@ -437,33 +471,7 @@ export function createSource(
     );
   }
 
-  if (
-    (input.sourceType === "generic_career_page" ||
-      input.sourceType === "scrape_recipe" ||
-      input.sourceType === "rss_feed" ||
-      input.sourceType === "json_feed") &&
-    !baseUrl
-  ) {
-    throw new SourceServiceError(
-      "VALIDATION_ERROR",
-      400,
-      `baseUrl is required for ${input.sourceType} sources.`
-    );
-  }
-
-  if (
-    (input.sourceType === "greenhouse" ||
-      input.sourceType === "lever" ||
-      input.sourceType === "ashby") &&
-    !sourceIdentifier &&
-    !baseUrl
-  ) {
-    throw new SourceServiceError(
-      "VALIDATION_ERROR",
-      400,
-      `sourceIdentifier or baseUrl is required for ${input.sourceType} sources.`
-    );
-  }
+  assertRequiredSourceFields(input.sourceType, baseUrl, sourceIdentifier);
 
   const nowIso = new Date().toISOString();
   const nextConfig: Record<string, unknown> = {
@@ -497,7 +505,9 @@ export function createSource(
         );
       }
 
-      // Reactivate previously archived source while preserving lineage
+      // Reactivate the archived source but do not inherit its rejected/pending
+      // approval or its stale failure history. This is an explicit create/update
+      // action, so it must be schedulable immediately.
       const enabled = input.enabled ?? true;
       db.update(jobSources)
         .set({
@@ -507,7 +517,14 @@ export function createSource(
           configJson: JSON.stringify(nextConfig),
           enabled,
           refreshIntervalMinutes,
+          approvalStatus: "approved",
           healthState: enabled ? "untested" : "paused",
+          consecutiveFailures: 0,
+          lastErrorCode: null,
+          lastErrorDetail: null,
+          lastAttemptAt: null,
+          lastEtag: null,
+          lastModified: null,
           updatedAt: nowIso,
         })
         .where(eq(jobSources.id, existing.id))
@@ -614,6 +631,10 @@ export function updateSource(
       ? input.sourceIdentifier
       : existing.sourceIdentifier;
 
+  // Validate the merged row, not just the patch: a fetchable source must keep
+  // the location fields its connector needs even when the caller clears them.
+  assertRequiredSourceFields(existing.sourceType, nextBaseUrl, nextIdentifier);
+
   if (nextIdentifier !== null && nextIdentifier !== existing.sourceIdentifier) {
     const dup = db
       .select({ id: jobSources.id })
@@ -654,6 +675,10 @@ export function updateSource(
   }
 
   const nowIso = new Date().toISOString();
+  const contentChanged =
+    nextBaseUrl !== existing.baseUrl ||
+    nextIdentifier !== existing.sourceIdentifier ||
+    input.config !== undefined;
 
   db.update(jobSources)
     .set({
@@ -666,6 +691,9 @@ export function updateSource(
       enabled: nextEnabled,
       refreshIntervalMinutes: nextRefreshInterval,
       healthState: nextHealthState,
+      // Conditional request validators refer to the previous resource: a new
+      // URL/config must not receive a 304 for content we have never seen.
+      ...(contentChanged ? { lastEtag: null, lastModified: null } : {}),
       updatedAt: nowIso,
     })
     .where(eq(jobSources.id, id))
@@ -770,6 +798,29 @@ export function deleteSource(
 }
 
 /**
+ * Best-effort human-readable format label for the source test UI. Prefers the
+ * recipe/fetch metadata persisted on the source over the raw source type.
+ */
+function detectSourceFormat(
+  row: typeof jobSources.$inferSelect,
+  config: Record<string, unknown>
+): string | null {
+  const scrapeConfig = isRecord(config.scrapeConfig) ? config.scrapeConfig : null;
+  const candidates = [
+    scrapeConfig?.method,
+    config.fetchMethod,
+    config.scrapeMethod,
+    config.format,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+  return row.sourceType;
+}
+
+/**
  * Validates a configured source via its connector without holding any SQLite transaction open
  * across network calls, then persists updated health state.
  */
@@ -783,6 +834,13 @@ export async function testSource(
   }
 ): Promise<{
   valid: boolean;
+  message: string;
+  errorCode: string | null;
+  sampleCount: number | null;
+  jobCount: number | null;
+  fetchedCount: number | null;
+  detectedFormat: string | null;
+  format: string | null;
   validation: ValidationResult;
   source: SerializedSource;
 }> {
@@ -840,6 +898,47 @@ export async function testSource(
   const safeErrorDetail = sanitizeSourceErrorText(validation.errorMessage);
   const settings = getSettings(db);
 
+  // A validation probe only proves the endpoint answers. Pull a real sample so
+  // the UI can show the actual listing count and format, and surface the
+  // connector's fetch error when the source cannot be ingested.
+  const detectedFormat = detectSourceFormat(row, sourceConfig.config ?? {});
+  let sampleCount: number | null = null;
+  let fetchErrorCode: string | null = null;
+  let fetchErrorMessage: string | null = null;
+
+  if (validation.valid) {
+    try {
+      const batch = await connector.fetch({
+        ...sourceConfig,
+        // A test must exercise the current content, not a stale 304.
+        lastEtag: null,
+        lastModified: null,
+      });
+      sampleCount = batch.jobs.length;
+    } catch (err) {
+      fetchErrorCode =
+        err && typeof err === "object" && "code" in err
+          ? String((err as { code?: unknown }).code ?? "") || null
+          : null;
+      fetchErrorMessage =
+        err instanceof Error
+          ? err.message
+          : "Source validation could not fetch any listings.";
+    }
+  }
+
+  const valid = validation.valid && fetchErrorMessage === null;
+  const errorCode = fetchErrorCode ?? validation.errorCode ?? null;
+  const errorDetail = sanitizeSourceErrorText(
+    fetchErrorMessage ?? safeErrorDetail ?? undefined
+  );
+  const message = valid
+    ? `Source responded with ${sampleCount ?? 0} public job listing${
+        (sampleCount ?? 0) === 1 ? "" : "s"
+      }${detectedFormat ? ` (${detectedFormat})` : ""}.`
+    : (errorDetail ??
+      "Source validation did not return supported job listings.");
+
   const updated = db.transaction((tx) => {
     const latest =
       tx
@@ -849,10 +948,10 @@ export async function testSource(
         .get() ?? row;
 
     let nextEnabled = Boolean(latest.enabled);
-    const nextFailures = validation.valid ? 0 : latest.consecutiveFailures + 1;
+    const nextFailures = valid ? 0 : latest.consecutiveFailures + 1;
     let nextHealth: SourceHealthState;
 
-    if (validation.valid) {
+    if (valid) {
       nextHealth = nextEnabled ? "healthy" : "paused";
     } else {
       const transition = computeSourceFailureTransition(
@@ -869,13 +968,11 @@ export async function testSource(
       .set({
         enabled: nextEnabled,
         lastAttemptAt: nowIso,
-        lastSuccessAt: validation.valid ? nowIso : latest.lastSuccessAt,
+        lastSuccessAt: valid ? nowIso : latest.lastSuccessAt,
         consecutiveFailures: nextFailures,
         healthState: nextHealth,
-        lastErrorCode: validation.valid
-          ? null
-          : validation.errorCode ?? "VALIDATION_FAILED",
-        lastErrorDetail: validation.valid ? null : safeErrorDetail,
+        lastErrorCode: valid ? null : errorCode ?? "VALIDATION_FAILED",
+        lastErrorDetail: valid ? null : errorDetail,
         updatedAt: nowIso,
       })
       .where(eq(jobSources.id, sourceId))
@@ -889,10 +986,19 @@ export async function testSource(
   });
 
   return {
-    valid: validation.valid,
+    valid,
+    message,
+    errorCode,
+    sampleCount,
+    jobCount: sampleCount,
+    fetchedCount: sampleCount,
+    detectedFormat,
+    format: detectedFormat,
     validation: {
       ...validation,
-      errorMessage: safeErrorDetail ?? undefined,
+      valid,
+      errorCode: (errorCode ?? undefined) as ValidationResult["errorCode"],
+      errorMessage: errorDetail ?? undefined,
     },
     source: serializeSourceRow(updated),
   };
@@ -1993,10 +2099,149 @@ function resolveOrCreateCompanyRecord(
   return id;
 }
 
+function isUniqueConstraintError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    /UNIQUE constraint failed|SQLITE_CONSTRAINT/i.test(err.message)
+  );
+}
+
+function findSourceByTypeAndIdentifier(
+  db: AppDatabase,
+  sourceType: SourceType,
+  sourceIdentifier: string
+): typeof jobSources.$inferSelect | null {
+  return (
+    db
+      .select()
+      .from(jobSources)
+      .where(
+        and(
+          eq(jobSources.sourceType, sourceType),
+          sql`lower(${jobSources.sourceIdentifier}) = ${sourceIdentifier.toLowerCase()}`
+        )
+      )
+      .get() ?? null
+  );
+}
+
+/**
+ * When no explicit preference is supplied, reuse the matching watchlist entry's
+ * `autoScan` setting so discovery never enables a source the user asked to keep
+ * manual.
+ */
+function resolveWatchlistAutoScan(
+  db: AppDatabase,
+  companyName: string
+): boolean {
+  const normalized =
+    normalizeCompanyName(companyName) || companyName.trim().toLowerCase();
+  if (!normalized) return true;
+  const watch = db
+    .select({ autoScan: schema.companyWatchlist.autoScan })
+    .from(schema.companyWatchlist)
+    .where(eq(schema.companyWatchlist.normalizedCompanyName, normalized))
+    .get();
+  return watch ? Boolean(watch.autoScan) : true;
+}
+
+/**
+ * Reuses an archived source instead of returning `source: null`, which would
+ * leave the watchlist permanently unresolved because archived rows are hidden
+ * from the default source list. Approval/failure/validator state is reset.
+ */
+function reactivateArchivedDiscoveredSource(params: {
+  db: AppDatabase;
+  row: typeof jobSources.$inferSelect;
+  config: Record<string, unknown>;
+  resolvedPortal: ResolvedCareerPortal;
+  sourceIdentifier: string | null;
+  normalizedUrl: string;
+  autoScan: boolean;
+  settings: AppSettings;
+  nowIso: string;
+}): UpsertDiscoveredCompanySourceResult {
+  const {
+    db,
+    row,
+    config,
+    resolvedPortal,
+    sourceIdentifier,
+    normalizedUrl,
+    autoScan,
+    settings,
+    nowIso,
+  } = params;
+  const autoEnable =
+    autoScan && settings.discovery.promotionMode === "auto_enable";
+  const minRule = SOURCE_REFRESH_RULES[resolvedPortal.sourceType].minMinutes;
+  const refreshIntervalMinutes = Math.max(
+    minRule,
+    settings.discovery.defaultIntervalMinutes
+  );
+  const nextConfig: Record<string, unknown> = { ...config, archived: false };
+  delete nextConfig.archivedAt;
+
+  try {
+    db.update(jobSources)
+      .set({
+        sourceType: resolvedPortal.sourceType,
+        displayName: resolvedPortal.displayName,
+        sourceIdentifier,
+        baseUrl: normalizedUrl,
+        configJson: JSON.stringify(nextConfig),
+        enabled: autoEnable,
+        refreshIntervalMinutes,
+        approvalStatus: autoEnable ? "approved" : "pending",
+        healthState: autoEnable ? "untested" : "paused",
+        consecutiveFailures: 0,
+        lastErrorCode: null,
+        lastErrorDetail: null,
+        lastAttemptAt: null,
+        lastEtag: null,
+        lastModified: null,
+        updatedAt: nowIso,
+      })
+      .where(eq(jobSources.id, row.id))
+      .run();
+  } catch (err) {
+    if (!isUniqueConstraintError(err)) throw err;
+    const conflict = sourceIdentifier
+      ? findSourceByTypeAndIdentifier(
+          db,
+          resolvedPortal.sourceType,
+          sourceIdentifier
+        )
+      : null;
+    return {
+      created: false,
+      promoted: false,
+      reason: "already_exists",
+      source: conflict ? serializeSourceRow(conflict) : null,
+    };
+  }
+
+  const reactivated = db
+    .select()
+    .from(jobSources)
+    .where(eq(jobSources.id, row.id))
+    .get()!;
+  return {
+    created: false,
+    promoted: false,
+    reason: "already_exists",
+    source: serializeSourceRow(reactivated),
+  };
+}
+
 /**
  * Deduplicates and upserts a discovered company career portal into `job_sources`
- * with daily (`1440m` default) refresh interval, `origin = 'discovery_scan'`,
- * promotion mode (`auto_enable` vs `pending` review queue), and scan/total caps.
+ * with `origin = 'discovery_scan'`, promotion mode (`auto_enable` vs `pending`
+ * review queue), and scan/total caps.
+ *
+ * `autoScan` reflects the watchlist preference for the company. When it is
+ * false the discovered source is created disabled/pending (and an existing
+ * discovered source is paused) instead of being enabled on a daily schedule.
  */
 export function upsertDiscoveredCompanySource(params: {
   resolvedPortal: ResolvedCareerPortal;
@@ -2004,11 +2249,15 @@ export function upsertDiscoveredCompanySource(params: {
   scanId?: string | null;
   settings?: AppSettings;
   db?: AppDatabase;
+  autoScan?: boolean;
 }): UpsertDiscoveredCompanySourceResult {
   const db = params.db ?? getDb();
   const settings = params.settings ?? getSettings(db);
   const { resolvedPortal, companyName } = params;
   const scanId = params.scanId ?? null;
+  const autoScan =
+    params.autoScan ?? resolveWatchlistAutoScan(db, companyName);
+  const nowIso = new Date().toISOString();
 
   if (isNonOriginalCareerPortalUrl(resolvedPortal.baseUrl)) {
     return {
@@ -2025,120 +2274,171 @@ export function upsertDiscoveredCompanySource(params: {
     normalizePortalHostPath(normalizedUrl);
   const incomingHostPath = normalizePortalHostPath(normalizedUrl);
 
-  const allSources = db.select().from(jobSources).all();
-  for (const row of allSources) {
-    const cfg = parseConfigJson(row.configJson);
+  return db.transaction((tx) => {
+    const allSources = tx.select().from(jobSources).all();
+    for (const row of allSources) {
+      const cfg = parseConfigJson(row.configJson);
 
-    const sameTypeAndId =
-      sourceIdentifier !== null &&
-      row.sourceType === resolvedPortal.sourceType &&
-      row.sourceIdentifier?.toLowerCase() === sourceIdentifier.toLowerCase();
+      const sameTypeAndId =
+        sourceIdentifier !== null &&
+        row.sourceType === resolvedPortal.sourceType &&
+        row.sourceIdentifier?.toLowerCase() === sourceIdentifier.toLowerCase();
 
-    const rowHostPath = normalizePortalHostPath(row.baseUrl);
-    const sameHostPath =
-      incomingHostPath !== null &&
-      rowHostPath !== null &&
-      rowHostPath === incomingHostPath;
+      const rowHostPath = normalizePortalHostPath(row.baseUrl);
+      const sameHostPath =
+        incomingHostPath !== null &&
+        rowHostPath !== null &&
+        rowHostPath === incomingHostPath;
 
-    if (sameTypeAndId || sameHostPath) {
-      if (isArchivedConfig(cfg)) {
+      if (sameTypeAndId || sameHostPath) {
+        if (isArchivedConfig(cfg)) {
+          return reactivateArchivedDiscoveredSource({
+            db: tx as unknown as AppDatabase,
+            row,
+            config: cfg,
+            resolvedPortal,
+            sourceIdentifier,
+            normalizedUrl,
+            autoScan,
+            settings,
+            nowIso,
+          });
+        }
+
+        if (!autoScan && row.origin === "discovery_scan") {
+          tx.update(jobSources)
+            .set({
+              enabled: false,
+              healthState: "paused",
+              updatedAt: nowIso,
+            })
+            .where(eq(jobSources.id, row.id))
+            .run();
+          const paused = tx
+            .select()
+            .from(jobSources)
+            .where(eq(jobSources.id, row.id))
+            .get()!;
+          return {
+            created: false,
+            promoted: false,
+            reason:
+              row.approvalStatus === "rejected" ? "rejected" : "already_exists",
+            source: serializeSourceRow(paused),
+          };
+        }
+
         return {
           created: false,
           promoted: false,
-          reason: "already_exists",
+          reason:
+            row.approvalStatus === "rejected" ? "rejected" : "already_exists",
+          source: serializeSourceRow(row),
+        };
+      }
+    }
+
+    if (scanId) {
+      const scanCount = allSources.filter((s) => {
+        const cfg = parseConfigJson(s.configJson);
+        return !isArchivedConfig(cfg) && s.discoveredViaScanId === scanId;
+      }).length;
+      if (scanCount >= settings.discovery.maxNewSourcesPerScan) {
+        return {
+          created: false,
+          promoted: false,
+          reason: "scan_cap_reached",
           source: null,
         };
       }
-      return {
-        created: false,
-        promoted: false,
-        reason: row.approvalStatus === "rejected" ? "rejected" : "already_exists",
-        source: serializeSourceRow(row),
-      };
     }
-  }
 
-  if (scanId) {
-    const scanCount = allSources.filter((s) => {
+    const autoTotalCount = allSources.filter((s) => {
       const cfg = parseConfigJson(s.configJson);
-      return !isArchivedConfig(cfg) && s.discoveredViaScanId === scanId;
+      return (
+        !isArchivedConfig(cfg) &&
+        s.origin === "discovery_scan" &&
+        s.approvalStatus !== "rejected"
+      );
     }).length;
-    if (scanCount >= settings.discovery.maxNewSourcesPerScan) {
+    if (autoTotalCount >= settings.discovery.maxAutoSourcesTotal) {
       return {
         created: false,
         promoted: false,
-        reason: "scan_cap_reached",
+        reason: "total_cap_reached",
         source: null,
       };
     }
-  }
 
-  const autoTotalCount = allSources.filter((s) => {
-    const cfg = parseConfigJson(s.configJson);
-    return (
-      !isArchivedConfig(cfg) &&
-      s.origin === "discovery_scan" &&
-      s.approvalStatus !== "rejected"
+    const autoEnable =
+      autoScan && settings.discovery.promotionMode === "auto_enable";
+    const minRule = SOURCE_REFRESH_RULES[resolvedPortal.sourceType].minMinutes;
+    const refreshIntervalMinutes = Math.max(
+      minRule,
+      settings.discovery.defaultIntervalMinutes
     );
-  }).length;
-  if (autoTotalCount >= settings.discovery.maxAutoSourcesTotal) {
+    const companyId = resolveOrCreateCompanyRecord(
+      companyName,
+      normalizedUrl,
+      resolvedPortal.sourceType,
+      tx as unknown as AppDatabase
+    );
+    const id = crypto.randomUUID();
+
+    try {
+      tx.insert(jobSources)
+        .values({
+          id,
+          sourceType: resolvedPortal.sourceType,
+          displayName: resolvedPortal.displayName,
+          companyId,
+          sourceIdentifier,
+          baseUrl: normalizedUrl,
+          configJson: JSON.stringify({
+            archived: false,
+            resolutionMethod: resolvedPortal.resolutionMethod,
+          }),
+          enabled: autoEnable,
+          refreshIntervalMinutes,
+          healthState: autoEnable ? "untested" : "paused",
+          consecutiveFailures: 0,
+          origin: "discovery_scan",
+          discoveredViaScanId: scanId,
+          approvalStatus: autoEnable ? "approved" : "pending",
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        })
+        .run();
+    } catch (err) {
+      // Another discovery/watchlist run may have inserted the same
+      // (type, identifier) between our in-transaction scan and this insert.
+      if (!isUniqueConstraintError(err) || !sourceIdentifier) throw err;
+      const raced = findSourceByTypeAndIdentifier(
+        tx as unknown as AppDatabase,
+        resolvedPortal.sourceType,
+        sourceIdentifier
+      );
+      if (!raced) throw err;
+      return {
+        created: false,
+        promoted: false,
+        reason:
+          raced.approvalStatus === "rejected" ? "rejected" : "already_exists",
+        source: serializeSourceRow(raced),
+      };
+    }
+
+    const createdRow = tx
+      .select()
+      .from(jobSources)
+      .where(eq(jobSources.id, id))
+      .get()!;
+
     return {
-      created: false,
-      promoted: false,
-      reason: "total_cap_reached",
-      source: null,
+      created: true,
+      promoted: true,
+      reason: "created",
+      source: serializeSourceRow(createdRow),
     };
-  }
-
-  const autoEnable = settings.discovery.promotionMode === "auto_enable";
-  const minRule = SOURCE_REFRESH_RULES[resolvedPortal.sourceType].minMinutes;
-  const refreshIntervalMinutes = Math.max(
-    minRule,
-    settings.discovery.defaultIntervalMinutes
-  );
-  const companyId = resolveOrCreateCompanyRecord(
-    companyName,
-    normalizedUrl,
-    resolvedPortal.sourceType,
-    db
-  );
-  const nowIso = new Date().toISOString();
-  const id = crypto.randomUUID();
-
-  db.insert(jobSources)
-    .values({
-      id,
-      sourceType: resolvedPortal.sourceType,
-      displayName: resolvedPortal.displayName,
-      companyId,
-      sourceIdentifier,
-      baseUrl: normalizedUrl,
-      configJson: JSON.stringify({
-        archived: false,
-        resolutionMethod: resolvedPortal.resolutionMethod,
-      }),
-      enabled: autoEnable,
-      refreshIntervalMinutes,
-      healthState: autoEnable ? "untested" : "paused",
-      consecutiveFailures: 0,
-      origin: "discovery_scan",
-      discoveredViaScanId: scanId,
-      approvalStatus: autoEnable ? "approved" : "pending",
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    })
-    .run();
-
-  const createdRow = db
-    .select()
-    .from(jobSources)
-    .where(eq(jobSources.id, id))
-    .get()!;
-
-  return {
-    created: true,
-    promoted: true,
-    reason: "created",
-    source: serializeSourceRow(createdRow),
-  };
+  });
 }

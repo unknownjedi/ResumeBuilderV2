@@ -344,6 +344,13 @@ export interface ImportJobInput {
   workplaceType?: WorkplaceType;
   employmentType?: string;
   searchProfileId?: string | null;
+  canonicalUrl?: string | null;
+  applyUrl?: string | null;
+  employerPostedAt?: string | null;
+  salaryMin?: number | null;
+  salaryMax?: number | null;
+  salaryCurrency?: string | null;
+  salaryPeriod?: SalaryPeriod | null;
 }
 
 export interface WatchlistSourceSummary {
@@ -385,6 +392,7 @@ export interface ImportJobResponseExclusion {
 export interface ImportJobResponse {
   job: JobDetailItem;
   duplicateCandidates: DuplicateCandidateItem[];
+  duplicateCandidatesCreated: number;
   created: boolean;
   exclusion: ImportJobResponseExclusion | null;
 }

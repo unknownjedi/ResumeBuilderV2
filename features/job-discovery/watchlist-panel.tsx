@@ -194,7 +194,8 @@ export function WatchlistPanel({ onSourceAttached }: WatchlistPanelProps) {
   };
 
   const handleToggleAutoScan = async (item: WatchlistItem, autoScan: boolean) => {
-    const previous = items;
+    if (busyIds[item.id]) return;
+    setBusy(item.id, true);
     setItems((prev) =>
       prev.map((entry) => (entry.id === item.id ? { ...entry, autoScan } : entry))
     );
@@ -204,17 +205,28 @@ export function WatchlistPanel({ onSourceAttached }: WatchlistPanelProps) {
         prev.map((entry) => (entry.id === item.id ? updated : entry))
       );
     } catch (err) {
-      setItems(previous);
+      // Restore only this company's previous flag.
+      setItems((prev) =>
+        prev.map((entry) =>
+          entry.id === item.id
+            ? { ...entry, autoScan: item.autoScan }
+            : entry
+        )
+      );
       toast({
         title: "Could not update watchlist",
         description: err instanceof Error ? err.message : "Request failed.",
         tone: "danger",
       });
+    } finally {
+      setBusy(item.id, false);
     }
   };
 
   const handleDelete = async (item: WatchlistItem) => {
-    const previous = items;
+    if (busyIds[item.id]) return;
+    setBusy(item.id, true);
+    const previousIndex = items.findIndex((entry) => entry.id === item.id);
     setItems((prev) => prev.filter((entry) => entry.id !== item.id));
     try {
       await deleteWatchlistCompany(item.id);
@@ -224,12 +236,24 @@ export function WatchlistPanel({ onSourceAttached }: WatchlistPanelProps) {
         tone: "neutral",
       });
     } catch (err) {
-      setItems(previous);
+      // Re-insert only the row that failed to delete.
+      setItems((prev) => {
+        if (prev.some((entry) => entry.id === item.id)) return prev;
+        const insertAt =
+          previousIndex >= 0
+            ? Math.min(previousIndex, prev.length)
+            : prev.length;
+        const next = [...prev];
+        next.splice(insertAt, 0, item);
+        return next;
+      });
       toast({
         title: "Could not remove company",
         description: err instanceof Error ? err.message : "Request failed.",
         tone: "danger",
       });
+    } finally {
+      setBusy(item.id, false);
     }
   };
 

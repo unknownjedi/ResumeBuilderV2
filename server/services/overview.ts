@@ -45,6 +45,7 @@ import {
   type SearchProfileRecord,
 } from "./search-profiles";
 import { getSettings, type AppSettingsRecord } from "./settings";
+import { isSchedulableSourceType } from "../../worker/source-schedule";
 
 export class OverviewServiceError extends Error {
   readonly code: string;
@@ -114,6 +115,15 @@ export interface OverviewRecommendationItem {
   applicationStatus: ApplicationStatus | null;
   canonicalUrl: string | null;
   applyUrl: string | null;
+  requirementCounts: OverviewRequirementCounts | null;
+}
+
+export interface OverviewRequirementCounts {
+  supported: number;
+  partiallySupported: number;
+  notFoundInProfile: number;
+  ambiguous: number;
+  total: number;
 }
 
 export interface OverviewNeedsAttention {
@@ -124,6 +134,7 @@ export interface OverviewNeedsAttention {
   duplicateCandidatesCount: number;
   dueFollowupsCount: number;
   staleApplicationsCount: number;
+  profileNeedsReviewCount: number;
   counts: {
     draftsAwaitingReview: number;
     applicationsReadyToSubmit: number;
@@ -131,6 +142,7 @@ export interface OverviewNeedsAttention {
     pendingDuplicates: number;
     dueFollowups: number;
     staleApplications: number;
+    profileNeedsReviewCount: number;
   };
   draftsAwaitingReview: Array<{
     draftId: string;
@@ -267,13 +279,6 @@ export interface OverviewData {
 
 const MAX_OVERVIEW_RECOMMENDATIONS = 10;
 const MAX_ATTENTION_ITEMS = 10;
-const SCHEDULABLE_SOURCE_TYPES = new Set<SourceType>([
-  "greenhouse",
-  "lever",
-  "ashby",
-  "generic_career_page",
-]);
-
 interface OpenJobRow {
   id: string;
   company_id: string | null;
@@ -675,6 +680,48 @@ function loadLatestAtsForOverview(
   };
 }
 
+function loadRequirementCounts(
+  sqlite: SqliteDatabase,
+  jobId: string
+): OverviewRequirementCounts | null {
+  const rows = sqlite
+    .prepare(
+      `SELECT machine_support_state AS state, COUNT(*) AS cnt
+       FROM job_requirements
+       WHERE job_id = ?
+       GROUP BY machine_support_state`
+    )
+    .all(jobId) as Array<{ state: string; cnt: number }>;
+
+  const counts: OverviewRequirementCounts = {
+    supported: 0,
+    partiallySupported: 0,
+    notFoundInProfile: 0,
+    ambiguous: 0,
+    total: 0,
+  };
+  for (const row of rows) {
+    const cnt = row.cnt ?? 0;
+    switch (row.state) {
+      case "supported":
+        counts.supported += cnt;
+        break;
+      case "partially_supported":
+        counts.partiallySupported += cnt;
+        break;
+      case "ambiguous":
+        counts.ambiguous += cnt;
+        break;
+      case "not_found_in_profile":
+      default:
+        counts.notFoundInProfile += cnt;
+        break;
+    }
+    counts.total += cnt;
+  }
+  return counts.total > 0 ? counts : null;
+}
+
 function computeNeedsAttention(
   sqlite: SqliteDatabase,
   settings: AppSettingsRecord,
@@ -797,6 +844,19 @@ function computeNeedsAttention(
     )
     .get() as { cnt: number };
 
+  const profileReviewCountRow = sqlite
+    .prepare(
+      `SELECT
+        (SELECT COUNT(*) FROM experiences WHERE verification_status = 'needs_review') +
+        (SELECT COUNT(*) FROM projects WHERE verification_status = 'needs_review') +
+        (SELECT COUNT(*) FROM achievements WHERE verification_status = 'needs_review') +
+        (SELECT COUNT(*) FROM skills WHERE verification_status = 'needs_review') +
+        (SELECT COUNT(*) FROM education WHERE verification_status = 'needs_review') +
+        (SELECT COUNT(*) FROM certifications WHERE verification_status = 'needs_review') +
+        (SELECT COUNT(*) FROM languages WHERE verification_status = 'needs_review') AS cnt`
+    )
+    .get() as { cnt: number };
+
   const nowIso = now.toISOString();
   const nowMs = now.getTime();
 
@@ -901,6 +961,7 @@ function computeNeedsAttention(
   const duplicatesCount = duplicateCountRow?.cnt ?? 0;
   const dueFollowupsCount = dueFollowupCountRow?.cnt ?? 0;
   const staleApplicationsCount = staleAppCountRow?.cnt ?? 0;
+  const profileNeedsReviewCount = profileReviewCountRow?.cnt ?? 0;
 
   return {
     totalCount:
@@ -908,13 +969,15 @@ function computeNeedsAttention(
       readyAppsCount +
       sourceFailuresCount +
       dueFollowupsCount +
-      staleApplicationsCount,
+      staleApplicationsCount +
+      profileNeedsReviewCount,
     draftsAwaitingReviewCount: draftsCount,
     applicationsReadyCount: readyAppsCount,
     sourceFailuresCount,
     duplicateCandidatesCount: duplicatesCount,
     dueFollowupsCount,
     staleApplicationsCount,
+    profileNeedsReviewCount,
     counts: {
       draftsAwaitingReview: draftsCount,
       applicationsReadyToSubmit: readyAppsCount,
@@ -922,6 +985,7 @@ function computeNeedsAttention(
       pendingDuplicates: duplicatesCount,
       dueFollowups: dueFollowupsCount,
       staleApplications: staleApplicationsCount,
+      profileNeedsReviewCount,
     },
     draftsAwaitingReview: draftRows.map((r) => ({
       draftId: r.draft_id,
@@ -1054,7 +1118,7 @@ function computeScanSummary(
       failingSourcesCount++;
     }
 
-    if (SCHEDULABLE_SOURCE_TYPES.has(source.sourceType)) {
+    if (isSchedulableSourceType(source.sourceType)) {
       schedulableSourcesCount++;
       const intervalMs = Math.max(1, source.refreshIntervalMinutes) * 60_000;
       const lastAttemptMs = source.lastAttemptAt
@@ -1506,6 +1570,7 @@ export function getOverviewData(options?: {
         applicationStatus: row.application_status ?? null,
         canonicalUrl: row.canonical_url,
         applyUrl: row.apply_url,
+        requirementCounts: loadRequirementCounts(sqlite, row.id),
       };
     }
   );

@@ -30,6 +30,8 @@ import {
 export interface ExtractedJsonLdJob {
   kind: "jsonld";
   pageUrl: string;
+  /** Stable position of the posting in the source document (when known). */
+  index?: number;
   item: Record<string, unknown>;
 }
 
@@ -97,27 +99,38 @@ function collectSchemaJobPostings(
   results: Record<string, unknown>[],
   seen: Set<unknown>
 ): void {
-  if (node === null || typeof node !== "object" || seen.has(node)) {
-    return;
-  }
-  seen.add(node);
+  // Walk arbitrary JSON-LD containers (ItemList.itemListElement, offers,
+  // @graph, plain nested objects/arrays) instead of only arrays and @graph.
+  // A node budget and the `seen` set keep a hostile document from pinning the
+  // worker with a huge or cyclic structure.
+  const MAX_NODES = 50_000;
+  const stack: unknown[] = [node];
+  let visited = 0;
 
-  if (Array.isArray(node)) {
-    for (const item of node) {
-      collectSchemaJobPostings(item, results, seen);
+  while (stack.length > 0) {
+    if (visited++ >= MAX_NODES) return;
+
+    const current = stack.pop();
+    if (current === null || typeof current !== "object" || seen.has(current)) {
+      continue;
     }
-    return;
-  }
+    seen.add(current);
 
-  if (!isRecord(node)) return;
+    if (Array.isArray(current)) {
+      for (const item of current) stack.push(item);
+      continue;
+    }
 
-  if (isJobPostingType(node["@type"])) {
-    results.push(node);
-  }
+    if (!isRecord(current)) continue;
 
-  if (Array.isArray(node["@graph"])) {
-    for (const graphItem of node["@graph"]) {
-      collectSchemaJobPostings(graphItem, results, seen);
+    if (isJobPostingType(current["@type"])) {
+      results.push(current);
+    }
+
+    for (const value of Object.values(current)) {
+      if (value !== null && typeof value === "object") {
+        stack.push(value);
+      }
     }
   }
 }
@@ -303,9 +316,10 @@ export function extractStructuredJobsFromDocument(
         { retryable: false }
       );
     }
-    return postings.map((item) => ({
+    return postings.map((item, index) => ({
       kind: "jsonld",
       pageUrl,
+      index,
       item,
     }));
   }
@@ -340,9 +354,10 @@ export function extractStructuredJobsFromDocument(
   });
 
   if (postings.length > 0) {
-    return postings.map((item) => ({
+    return postings.map((item, index) => ({
       kind: "jsonld",
       pageUrl,
+      index,
       item,
     }));
   }
@@ -501,9 +516,11 @@ function normalizeJsonLdJob(
     nonEmptyString(config.displayName) ??
     "Unknown Company";
 
-  const canonicalUrl =
-    resolveMaybeRelativeUrl(jp.url, entry.pageUrl) ??
-    canonicalizeJobUrl(entry.pageUrl);
+  const explicitUrl = resolveMaybeRelativeUrl(jp.url, entry.pageUrl);
+  // Do not fall back to the shared listing page URL: several postings on one
+  // page would then share a canonical URL and overwrite each other during
+  // ingestion.
+  const canonicalUrl = explicitUrl;
 
   let identifierValue: string | null = null;
   if (typeof jp.identifier === "string") {
@@ -516,8 +533,14 @@ function normalizeJsonLdJob(
 
   const externalId =
     identifierValue ??
-    canonicalUrl ??
-    stableHashId("jsonld", title, companyName, entry.pageUrl);
+    explicitUrl ??
+    stableHashId(
+      "jsonld",
+      entry.pageUrl,
+      String(entry.index ?? 0),
+      title,
+      companyName
+    );
 
   const rawDesc = nonEmptyString(jp.description);
   const { descriptionText, descriptionHtmlSanitized } = normalizeDescription(
@@ -702,7 +725,9 @@ export const genericCareersConnector: JobSourceConnector = {
 
     return {
       jobs: extractedJobs,
-      isCompleteSnapshot: true,
+      // A single career-page document (JSON-LD or RSS/Atom) is a window, not a
+      // proven-complete board inventory.
+      isCompleteSnapshot: false,
       fetchedAt,
       sourceEtag: response.headers.get("etag") ?? undefined,
       sourceLastModified: response.headers.get("last-modified") ?? undefined,

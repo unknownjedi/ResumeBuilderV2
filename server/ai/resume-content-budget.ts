@@ -132,21 +132,40 @@ function scoreSkillName(
   return scoreTextOverlap(item.name, ctx);
 }
 
+function isUserLockedBullet(bullet: ResumeBullet): boolean {
+  return (
+    bullet.userEditedState === "user_edited" ||
+    bullet.userEditedState === "user_verified"
+  );
+}
+
+function renumberBullets(bullets: ResumeBullet[]): ResumeBullet[] {
+  return bullets.map((bullet, index) => ({ ...bullet, sortOrder: index }));
+}
+
 function trimBullets(
   bullets: ResumeBullet[],
   limit: number,
   ctx: JobRelevanceContext
 ): ResumeBullet[] {
-  if (bullets.length === 0 || limit <= 0) return [];
-  const ranked = bullets
+  if (bullets.length === 0) return [];
+  // User-locked claims are never removed by page-budget fitting. When the
+  // budget cannot accommodate them we keep every locked bullet and report the
+  // over-budget document instead of silently dropping user-authored content.
+  const locked = bullets.filter(isUserLockedBullet);
+  const generated = bullets.filter((bullet) => !isUserLockedBullet(bullet));
+  if (limit <= 0) return renumberBullets(locked);
+  const remaining = Math.max(0, Math.max(1, limit) - locked.length);
+  const rankedGenerated = generated
     .map((bullet, index) => ({
       bullet,
       index,
       score: scoreTextOverlap(bullet.text, ctx),
     }))
     .sort((a, b) => b.score - a.score || a.index - b.index)
-    .slice(0, Math.max(1, limit));
-  return ranked.map(({ bullet }, index) => ({ ...bullet, sortOrder: index }));
+    .slice(0, remaining)
+    .map(({ bullet }) => bullet);
+  return renumberBullets([...locked, ...rankedGenerated]);
 }
 
 function selectExperienceEntries(
@@ -154,7 +173,14 @@ function selectExperienceEntries(
   budget: ResumeContentBudget,
   ctx: JobRelevanceContext
 ): ResumeSectionEntry[] {
-  return entries.slice(0, Math.max(1, budget.maxExperiences)).map((entry) => {
+  const maxEntries = Math.max(1, budget.maxExperiences);
+  // Entries are identified by position in the source document; any entry
+  // carrying a user-locked bullet must survive the entry-count budget too.
+  const selected = entries.filter(
+    (entry, index) =>
+      index < maxEntries || entry.bullets.some(isUserLockedBullet)
+  );
+  return selected.map((entry) => {
     const isCurrent = /present/i.test(entry.dateRange ?? "");
     const limit = isCurrent
       ? budget.currentRoleBullets
@@ -171,11 +197,23 @@ function selectProjectEntries(
   budget: ResumeContentBudget,
   ctx: JobRelevanceContext
 ): ResumeSectionEntry[] {
-  if (budget.maxProjects <= 0) return [];
-  return entries.slice(0, budget.maxProjects).map((entry) => ({
-    ...entry,
-    bullets: trimBullets(entry.bullets, budget.projectBullets, ctx),
-  }));
+  if (budget.maxProjects <= 0) {
+    return entries.filter((entry) =>
+      entry.bullets.some(isUserLockedBullet)
+    ).map((entry) => ({
+      ...entry,
+      bullets: trimBullets(entry.bullets, 0, ctx),
+    }));
+  }
+  return entries
+    .filter(
+      (entry, index) =>
+        index < budget.maxProjects || entry.bullets.some(isUserLockedBullet)
+    )
+    .map((entry) => ({
+      ...entry,
+      bullets: trimBullets(entry.bullets, budget.projectBullets, ctx),
+    }));
 }
 
 function selectSkillGroups(
@@ -245,10 +283,20 @@ function selectAchievementSection(
   };
 }
 
+function entryHasRenderedContent(entry: ResumeSectionEntry): boolean {
+  return Boolean(
+    entry.heading?.trim() ||
+      entry.subheading?.trim() ||
+      entry.location?.trim() ||
+      entry.dateRange?.trim() ||
+      entry.bullets.length > 0
+  );
+}
+
 function sectionHasContent(section: ResumeSection): boolean {
   return (
     Boolean(section.summaryText?.trim()) ||
-    section.entries.some((entry) => entry.bullets.length > 0) ||
+    section.entries.some(entryHasRenderedContent) ||
     section.skillGroups.some((group) => group.items.length > 0)
   );
 }

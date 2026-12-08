@@ -35,6 +35,13 @@ export interface McpHttpSupervisorState {
 
 export interface McpHttpSupervisorHandle {
   tick: () => Promise<void>;
+  /**
+   * Stops accepting MCP requests immediately (used while the workspace enters
+   * maintenance and the database handle is released). Safe to call repeatedly.
+   */
+  suspend: (reason?: string) => Promise<void>;
+  /** Re-enables normal settings-driven supervision after maintenance ends. */
+  resume: () => void;
   stop: () => Promise<void>;
   getState: () => McpHttpSupervisorState;
 }
@@ -115,6 +122,7 @@ export function createMcpHttpSupervisor(
   const log = options.log ?? defaultLog;
 
   let stopped = false;
+  let suspended = false;
   let enabled = false;
   let running: { server: Server; port: number } | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -155,6 +163,12 @@ export function createMcpHttpSupervisor(
       return;
     }
 
+    if (suspended) {
+      // A maintenance suspend landed while the listener was starting.
+      await closeHttpServer(started.server);
+      return;
+    }
+
     running = { server: started.server, port: started.port };
     started.server.on("error", (err) => {
       log("error", "MCP HTTP server emitted an error", {
@@ -178,6 +192,15 @@ export function createMcpHttpSupervisor(
     if (tickInFlight) return tickInFlight;
 
     const run = (async () => {
+      // Maintenance pauses the supervisor explicitly before the worker closes
+      // its SQLite handle. Never re-read settings / reopen the DB while
+      // suspended; the listener must already be closed.
+      if (suspended) {
+        enabled = false;
+        await stopRunning("suspended");
+        return;
+      }
+
       if (options.isAvailable && !options.isAvailable()) {
         enabled = false;
         await stopRunning("database_unavailable");
@@ -253,6 +276,25 @@ export function createMcpHttpSupervisor(
   (timer as { unref?: () => void }).unref?.();
   runTickSafely();
 
+  const suspend = async (reason = "maintenance"): Promise<void> => {
+    if (stopped) return;
+    suspended = true;
+    enabled = false;
+    if (tickInFlight) {
+      try {
+        await tickInFlight;
+      } catch {
+        // Tick failures are logged by runTickSafely.
+      }
+    }
+    await stopRunning(reason);
+  };
+
+  const resume = (): void => {
+    if (stopped) return;
+    suspended = false;
+  };
+
   const stop = async (): Promise<void> => {
     if (stopped) return;
     stopped = true;
@@ -272,6 +314,8 @@ export function createMcpHttpSupervisor(
 
   return {
     tick,
+    suspend,
+    resume,
     stop,
     getState: () => ({
       enabled,

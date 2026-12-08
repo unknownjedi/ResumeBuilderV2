@@ -795,6 +795,11 @@ export function SourcesManager() {
     1,
     Math.ceil(filteredSources.length / sourcePageSize)
   );
+  // Keep the page index in range when filters/deletes shrink the list, so a
+  // later refresh cannot jump back to a stale out-of-range page.
+  React.useEffect(() => {
+    setSourcePage((prev) => Math.min(prev, sourcePageCount - 1));
+  }, [sourcePageCount]);
   const boundedSourcePage = Math.min(sourcePage, sourcePageCount - 1);
   const pagedSources = React.useMemo(() => {
     const start = boundedSourcePage * sourcePageSize;

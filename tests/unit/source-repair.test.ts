@@ -96,6 +96,13 @@ describe("source repair", () => {
       if (url.hostname === "acme.test" && url.pathname === "/careers") {
         return htmlResponse(page);
       }
+      // BUG-131: a detected ATS board is reclassified only after a live check.
+      if (
+        url.hostname === "api.lever.co" &&
+        url.pathname === "/v0/postings/acme"
+      ) {
+        return jsonResponse([]);
+      }
       return new Response("not found", { status: 404 });
     });
 
@@ -242,6 +249,13 @@ describe("source repair", () => {
       if (url.hostname === "acme.test" && url.pathname === "/careers") {
         return htmlResponse(page);
       }
+      // BUG-131: a detected ATS board is reclassified only after a live check.
+      if (
+        url.hostname === "api.lever.co" &&
+        url.pathname === "/v0/postings/acme"
+      ) {
+        return jsonResponse([]);
+      }
       return new Response("not found", { status: 404 });
     });
 
@@ -286,6 +300,13 @@ describe("source repair", () => {
       if (url.pathname === "/robots.txt") return htmlResponse(ROBOTS_ALLOW);
       if (url.hostname === "acme.test" && url.pathname === "/careers") {
         return htmlResponse(page);
+      }
+      // BUG-131: a detected ATS board is reclassified only after a live check.
+      if (
+        url.hostname === "api.lever.co" &&
+        url.pathname === "/v0/postings/acme"
+      ) {
+        return jsonResponse([]);
       }
       return new Response("not found", { status: 404 });
     });
@@ -370,6 +391,13 @@ describe("source repair", () => {
       if (url.pathname === "/robots.txt") return htmlResponse(ROBOTS_ALLOW);
       if (url.hostname === "acme.test" && url.pathname === "/careers") {
         return htmlResponse(page);
+      }
+      // BUG-131: a detected ATS board is reclassified only after a live check.
+      if (
+        url.hostname === "api.lever.co" &&
+        url.pathname === "/v0/postings/acme"
+      ) {
+        return jsonResponse([]);
       }
       return new Response("not found", { status: 404 });
     });

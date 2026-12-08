@@ -110,6 +110,7 @@ export async function PATCH(
         candidateResponse: input.candidateResponse,
         userPriorityOverride: input.userPriorityOverride,
         overrideState: input.overrideState,
+        evidenceLinkIds: uniqueEvidenceIds,
         recomputeMatches: input.recomputeMatches,
       },
       db,

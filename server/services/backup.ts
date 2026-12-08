@@ -885,14 +885,29 @@ export async function validateBackupArchive(options: {
   }
 }
 
+interface DirectorySwapState {
+  /** Whether the live directory existed before the swap started. */
+  hadOriginal: boolean;
+  /** Whether the live directory was successfully renamed into the rollback dir. */
+  originalMoved: boolean;
+}
+
+/**
+ * Replaces `liveDir` with the staged contents, moving the previous contents into
+ * `rollbackDir`. Reports progress through `state` so the caller can restore the
+ * original data even when the copy fails midway.
+ */
 function replaceDirectoryWithRollback(
   liveDir: string,
   stagedSourceDir: string,
-  rollbackDir: string
+  rollbackDir: string,
+  state: DirectorySwapState
 ): void {
-  if (fs.existsSync(/*turbopackIgnore: true*/ liveDir)) {
+  state.hadOriginal = fs.existsSync(/*turbopackIgnore: true*/ liveDir);
+  if (state.hadOriginal) {
     ensurePrivateDir(path.dirname(rollbackDir));
     fs.renameSync(liveDir, rollbackDir);
+    state.originalMoved = true;
   }
   ensurePrivateDir(liveDir);
   if (fs.existsSync(/*turbopackIgnore: true*/ stagedSourceDir)) {
@@ -907,6 +922,42 @@ function restoreDirectoryFromRollback(
   fs.rmSync(/*turbopackIgnore: true*/ liveDir, { recursive: true, force: true });
   if (fs.existsSync(/*turbopackIgnore: true*/ rollbackDir)) {
     fs.renameSync(rollbackDir, liveDir);
+  }
+}
+
+/**
+ * Verifies the copied live database before maintenance is considered complete.
+ * A partial or empty post-copy database must trigger the same rollback as a
+ * failed directory copy instead of leaving the app running on a fresh schema.
+ */
+function assertRestoredDatabaseFile(dbFile: string): void {
+  let db: SqliteDatabase | null = null;
+  try {
+    db = new BetterSqlite3(dbFile, { readonly: true });
+    const check = db.pragma("integrity_check", { simple: true });
+    if (check !== "ok") {
+      throw new Error(`integrity_check returned ${String(check)}`);
+    }
+    const schemaRow = db
+      .prepare(
+        `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'profile'`
+      )
+      .get() as { name: string } | undefined;
+    if (!schemaRow) {
+      throw new Error("restored database is missing the application schema");
+    }
+  } catch (err) {
+    throw new BackupServiceError(
+      "DB_INTEGRITY_FAILED",
+      500,
+      err instanceof Error
+        ? `Restored SQLite database failed validation: ${err.message}`
+        : "Restored SQLite database failed validation."
+    );
+  } finally {
+    if (db?.open) {
+      db.close();
+    }
   }
 }
 
@@ -948,6 +999,7 @@ export async function restoreFromBackupArchive(options: {
   const activeSqlite = options.sqlite ?? getSqlite();
   let maintenanceEntered = false;
   let preRestoreBackupFilename: string | null = null;
+  let rollbackRetained = false;
 
   try {
     await beginMaintenance({
@@ -1003,19 +1055,63 @@ export async function restoreFromBackupArchive(options: {
     const swapped: Array<{ live: string; rollback: string }> = [];
     try {
       for (const target of targets) {
-        replaceDirectoryWithRollback(target.live, target.staged, target.rollback);
+        const state: DirectorySwapState = {
+          hadOriginal: false,
+          originalMoved: false,
+        };
+        try {
+          replaceDirectoryWithRollback(
+            target.live,
+            target.staged,
+            target.rollback,
+            state
+          );
+        } catch (targetErr) {
+          // Restore this target's original data before rethrowing. If the
+          // rollback itself fails, keep the rollback directory for recovery
+          // instead of deleting the only copy of the live data.
+          if (state.originalMoved) {
+            try {
+              restoreDirectoryFromRollback(target.live, target.rollback);
+            } catch {
+              rollbackRetained = true;
+            }
+          } else if (!state.hadOriginal) {
+            // No original existed and the rename never happened: drop the
+            // partially created replacement directory.
+            fs.rmSync(/*turbopackIgnore: true*/ target.live, {
+              recursive: true,
+              force: true,
+            });
+          }
+          throw targetErr;
+        }
         swapped.push({ live: target.live, rollback: target.rollback });
       }
+
+      // The staged archive was validated before the swap, but the copy itself
+      // can still be partial (disk full, interrupted write). Verify the live
+      // file before finishing maintenance so a broken database is rolled back.
+      assertRestoredDatabaseFile(paths.databaseFile);
     } catch (swapErr) {
       for (const item of swapped.reverse()) {
-        restoreDirectoryFromRollback(item.live, item.rollback);
+        try {
+          restoreDirectoryFromRollback(item.live, item.rollback);
+        } catch {
+          rollbackRetained = true;
+        }
+      }
+      if (swapErr instanceof BackupServiceError) {
+        throw swapErr;
       }
       throw new BackupServiceError(
         "RESTORE_SWAP_FAILED",
         500,
-        swapErr instanceof Error
-          ? `Restore failed cleanly and rolled back: ${swapErr.message}`
-          : "Restore failed and rolled back."
+        rollbackRetained
+          ? "Restore failed; original data was preserved in a rollback directory for manual recovery."
+          : swapErr instanceof Error
+            ? `Restore failed cleanly and rolled back: ${swapErr.message}`
+            : "Restore failed and rolled back."
       );
     }
 
@@ -1040,7 +1136,10 @@ export async function restoreFromBackupArchive(options: {
       dbChecksumSha256: validation.manifest.dbChecksumSha256,
     };
   } finally {
-    if (maintenanceEntered) {
+    // Never reopen/finish maintenance against a partially restored database;
+    // when a rollback could not be completed, leave the state and rollback
+    // directory for manual recovery.
+    if (maintenanceEntered && !rollbackRetained) {
       try {
         const recoverSqlite = usingSingleton
           ? getSqlite()
@@ -1067,10 +1166,12 @@ export async function restoreFromBackupArchive(options: {
       recursive: true,
       force: true,
     });
-    fs.rmSync(/*turbopackIgnore: true*/ rollbackDir, {
-      recursive: true,
-      force: true,
-    });
+    if (!rollbackRetained) {
+      fs.rmSync(/*turbopackIgnore: true*/ rollbackDir, {
+        recursive: true,
+        force: true,
+      });
+    }
   }
 }
 

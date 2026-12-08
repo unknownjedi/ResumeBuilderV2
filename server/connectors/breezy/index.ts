@@ -19,6 +19,7 @@ import {
   normalizeWorkplaceType,
   parseIso8601Date,
   safeCanonicalUrl,
+  selectDetailEnrichmentWindow,
   stableHashId,
   throwIfHttpErrorStatus,
   validateStaticOrConfiguredUrl,
@@ -252,9 +253,16 @@ async function attachBreezyDetails(
     targets.push({ item: rawItem, friendlyId });
   }
 
-  const selected = targets.slice(0, BREEZY_MAX_DETAIL_FETCHES);
-  for (const skipped of targets.slice(BREEZY_MAX_DETAIL_FETCHES)) {
-    skipped.item.detailDeferred = true;
+  const selected = selectDetailEnrichmentWindow(
+    targets,
+    BREEZY_MAX_DETAIL_FETCHES,
+    config
+  );
+  const selectedItems = new Set(selected);
+  for (const target of targets) {
+    if (!selectedItems.has(target)) {
+      target.item.detailDeferred = true;
+    }
   }
 
   let index = 0;

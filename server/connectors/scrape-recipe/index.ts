@@ -6,6 +6,7 @@ import {
 } from "../../documents/rendered-html";
 import {
   safeFetchPublicUrl,
+  validatePublicHttpUrl,
   type SafeFetchResult,
 } from "../../security/ssrf";
 import {
@@ -30,7 +31,7 @@ import {
   normalizeDescription,
   normalizeSalaryPeriod,
   normalizeWorkplaceType,
-  parseEpochMsToIso,
+  parseEpochMsOrSecondsToIso,
   parseFeedDateToIso,
   parseIso8601Date,
   stableHashId,
@@ -125,6 +126,8 @@ interface CollectedRecipeItems {
   notModified: boolean;
   etag?: string;
   lastModified?: string;
+  /** False when the page/item caps or a bad page truncated the scan. */
+  complete: boolean;
 }
 
 interface JsonFieldDefinition {
@@ -138,6 +141,9 @@ const RECIPE_MAX_ITEMS = 2_000;
 const RECIPE_MAX_BYTES = 8 * 1024 * 1024;
 const RECIPE_MAX_BLOB_CHARS = 2_000_000;
 const RECIPE_MAX_RSC_BLOBS = 80;
+const RECIPE_MAX_RSC_KEYWORD_HITS = 500;
+const RECIPE_MAX_RSC_SCANS = 1_000;
+const RECIPE_MAX_RSC_SCAN_CHARS = 4_000_000;
 const RECIPE_TIMEOUT_MS = 15_000;
 const RECIPE_RENDER_TIMEOUT_MS = 20_000;
 
@@ -591,13 +597,17 @@ export function resolveJsonPath(
  * Extracts a balanced JSON array starting at `start` (must point at `[`).
  * Ported from `data/deep_scrape/deep_probe.py::balanced_json`.
  */
-export function balancedJsonArray(text: string, start: number): string | null {
+export function balancedJsonArray(
+  text: string,
+  start: number,
+  maxChars: number = RECIPE_MAX_BLOB_CHARS
+): string | null {
   if (start < 0 || start >= text.length || text[start] !== "[") return null;
 
   let depth = 0;
   let inString = false;
   let escaped = false;
-  const end = Math.min(text.length, start + RECIPE_MAX_BLOB_CHARS);
+  const end = Math.min(text.length, start + Math.max(0, maxChars));
 
   for (let index = start; index < end; index++) {
     const char = text[index];
@@ -692,23 +702,47 @@ export function extractJsonBlobs(html: string): ExtractedJsonBlob[] {
 
   const flightText = extractNextFlightText(html);
   if (flightText) {
+    // Bound total scan work as well as the number of candidate windows: a
+    // crafted/truncated RSC payload can contain thousands of `"jobs":[`
+    // fragments, each forcing a multi-megabyte balanced-array scan.
+    let scans = 0;
+    let scanChars = 0;
     for (const keyword of RSC_JOB_KEYWORDS) {
+      if (blobs.length >= RECIPE_MAX_RSC_BLOBS || scans >= RECIPE_MAX_RSC_SCANS) break;
+
       let searchFrom = 0;
-      while (blobs.length < RECIPE_MAX_RSC_BLOBS) {
+      let keywordHits = 0;
+      while (
+        blobs.length < RECIPE_MAX_RSC_BLOBS &&
+        scans < RECIPE_MAX_RSC_SCANS &&
+        keywordHits < RECIPE_MAX_RSC_KEYWORD_HITS &&
+        scanChars < RECIPE_MAX_RSC_SCAN_CHARS
+      ) {
         const keywordIndex = flightText.indexOf(keyword, searchFrom);
         if (keywordIndex === -1) break;
 
         const start = flightText.indexOf("[", keywordIndex);
         if (start === -1) break;
 
-        const fragment = balancedJsonArray(flightText, start);
+        const allowedChars = Math.min(
+          RECIPE_MAX_BLOB_CHARS,
+          RECIPE_MAX_RSC_SCAN_CHARS - scanChars
+        );
+        scans++;
+        keywordHits++;
+        scanChars += Math.min(flightText.length - start, allowedChars);
+
+        const fragment = balancedJsonArray(flightText, start, allowedChars);
         if (fragment) {
           const value = parseJsonBlob(fragment);
           if (value !== undefined) {
             blobs.push({ name: "rsc_flight", value });
           }
         }
-        searchFrom = keywordIndex + keyword.length;
+
+        const nextSearchFrom = start + 1;
+        if (nextSearchFrom <= searchFrom) break;
+        searchFrom = nextSearchFrom;
       }
     }
   }
@@ -731,7 +765,7 @@ function selectEmbeddedItems(
   blobs: ExtractedJsonBlob[],
   source: string | undefined,
   jsonPath: string | undefined
-): unknown[] | null {
+): { items: unknown[]; root: unknown } | null {
   const candidates = source
     ? blobs.filter((blob) => blob.name === source)
     : blobs;
@@ -749,13 +783,14 @@ function selectEmbeddedItems(
     );
   }
 
-  let firstArray: unknown[] | null = null;
+  let firstArray: { items: unknown[]; root: unknown } | null = null;
   for (const blob of candidates) {
     const resolved = resolveJsonPath(blob.value, jsonPath);
     const items = coerceItemsArray(resolved);
     if (!items) continue;
-    if (!firstArray) firstArray = items;
-    if (items.length > 0) return items;
+    const candidate = { items, root: blob.value };
+    if (!firstArray) firstArray = candidate;
+    if (items.length > 0) return candidate;
   }
 
   if (source && firstArray === null) {
@@ -904,14 +939,14 @@ function parseSalaryNumber(value: unknown): number | null {
 
 function parseRecipeDate(value: unknown): string | null {
   if (typeof value === "number") {
-    return parseEpochMsToIso(value);
+    return parseEpochMsOrSecondsToIso(value);
   }
 
   const text = nonEmptyString(value);
   if (!text) return null;
 
   if (/^\d{10,13}$/.test(text)) {
-    const epoch = parseEpochMsToIso(Number(text));
+    const epoch = parseEpochMsOrSecondsToIso(Number(text));
     if (epoch) return epoch;
   }
 
@@ -1317,14 +1352,17 @@ async function collectJsonRecipeItems(
 ): Promise<CollectedRecipeItems> {
   const items: unknown[] = [];
   const seen = new Set<string>();
+  const seenCursors = new Set<string>();
   const maxPages = singlePage ? 1 : effectiveMaxPages(recipe);
   const pagination = recipe.pagination;
   let cursor: string | null = null;
   let etag: string | undefined;
   let lastModified: string | undefined;
   let notModified = false;
+  let complete = true;
+  let pageIndex = 0;
 
-  for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
+  for (; pageIndex < maxPages; pageIndex++) {
     const pageUrl = buildPageUrl(recipe, pageIndex, cursor);
     const validated = await validateStaticOrConfiguredUrl(
       pageUrl.toString(),
@@ -1345,6 +1383,7 @@ async function collectJsonRecipeItems(
 
     if (response.status === 304) {
       if (pageIndex === 0) notModified = true;
+      else complete = false;
       break;
     }
 
@@ -1358,7 +1397,10 @@ async function collectJsonRecipeItems(
       try {
         parsed = JSON.parse(response.text()) as unknown;
       } catch (err) {
-        if (pageIndex > 0) break;
+        if (pageIndex > 0) {
+          complete = false;
+          break;
+        }
         throw new ConnectorError(
           "MALFORMED_RESPONSE",
           `Scrape recipe endpoint ${validated.toString()} returned invalid JSON.`,
@@ -1367,7 +1409,10 @@ async function collectJsonRecipeItems(
       }
 
       pageItems = coerceItemsArray(resolveJsonPath(parsed, recipe.json_path));
-      if (!pageItems && pageIndex > 0) break;
+      if (!pageItems && pageIndex > 0) {
+        complete = false;
+        break;
+      }
       if (!pageItems) {
         throw new ConnectorError(
           "MALFORMED_RESPONSE",
@@ -1377,13 +1422,25 @@ async function collectJsonRecipeItems(
       }
     } else {
       const blobs = extractJsonBlobs(response.text());
+      let selection: { items: unknown[]; root: unknown } | null;
       try {
-        pageItems = selectEmbeddedItems(blobs, recipe.source, recipe.json_path);
+        selection = selectEmbeddedItems(blobs, recipe.source, recipe.json_path);
       } catch (err) {
-        if (pageIndex > 0) break;
+        if (pageIndex > 0) {
+          complete = false;
+          break;
+        }
         throw err;
       }
-      if (!pageItems && pageIndex > 0) break;
+      pageItems = selection?.items ?? null;
+      // Cursor state for embedded_json lives in the parsed page payload, not
+      // in local variables (previously this left `parsed` undefined so cursor
+      // pagination stopped after page 1).
+      parsed = selection?.root;
+      if (!pageItems && pageIndex > 0) {
+        complete = false;
+        break;
+      }
       if (!pageItems) {
         throw new ConnectorError(
           "UNSUPPORTED_STRUCTURE",
@@ -1393,7 +1450,12 @@ async function collectJsonRecipeItems(
       }
     }
 
-    if (pageItems.length === 0) break;
+    if (pageItems.length === 0) {
+      // An empty first page can be a legitimately empty board, but an empty
+      // later page means pagination stopped early and coverage is unproven.
+      if (pageIndex > 0) complete = false;
+      break;
+    }
 
     const added = appendUniqueItems(
       items,
@@ -1410,13 +1472,29 @@ async function collectJsonRecipeItems(
       recipe
     );
 
-    if (added === 0 || items.length >= RECIPE_MAX_ITEMS) break;
+    if (items.length >= RECIPE_MAX_ITEMS) {
+      // A truncated result set must never be treated as a complete inventory.
+      complete = false;
+      break;
+    }
+
+    if (added === 0) {
+      // No new items on a paginated page means we cannot prove coverage.
+      complete = false;
+      break;
+    }
 
     if (pagination.type === "none") break;
 
     if (pagination.type === "cursor") {
-      cursor = nextCursorValue(parsed, pagination);
-      if (!cursor) break;
+      const nextCursor = nextCursorValue(parsed, pagination);
+      if (!nextCursor) break;
+      if (seenCursors.has(nextCursor)) {
+        complete = false;
+        break;
+      }
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
       continue;
     }
 
@@ -1428,7 +1506,12 @@ async function collectJsonRecipeItems(
     }
   }
 
-  return { items, notModified, etag, lastModified };
+  if (!singlePage && pagination.type !== "none" && pageIndex >= maxPages) {
+    // The page cap ran out while the pagination still had more to yield.
+    complete = false;
+  }
+
+  return { items, notModified, etag, lastModified, complete };
 }
 
 type CheerioNode = ReturnType<cheerio.CheerioAPI> extends cheerio.Cheerio<infer T>
@@ -1558,11 +1641,24 @@ function extractHtmlRecipeItems(
 
 async function fetchRenderedHtmlPage(
   pageUrl: URL,
-  recipe: ScrapeRecipe
+  recipe: ScrapeRecipe,
+  config: SourceConfig
 ): Promise<string> {
   const methodLabel = recipe.render ? "rendered_dom" : "scrape recipe";
 
   try {
+    // The browser resolves the hostname itself, so validate it here with real
+    // DNS (the configured lookup in tests) before Chromium is allowed to load
+    // anything. The Playwright route guard re-checks every request/redirect.
+    try {
+      await validatePublicHttpUrl(
+        pageUrl.toString(),
+        config.lookup ? { lookup: config.lookup } : undefined
+      );
+    } catch (err) {
+      throw mapSsrfErrorToConnectorError(err);
+    }
+
     const html = await renderHtmlWithPlaywright(pageUrl.toString(), {
       timeoutMs: RECIPE_RENDER_TIMEOUT_MS,
       label: `${methodLabel} scraping`,
@@ -1619,8 +1715,10 @@ async function collectHtmlRecipeItems(
   let etag: string | undefined;
   let lastModified: string | undefined;
   let notModified = false;
+  let complete = true;
+  let pageIndex = 0;
 
-  for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
+  for (; pageIndex < maxPages; pageIndex++) {
     const pageUrl = buildPageUrl(recipe, pageIndex, null);
     const validated = await validateStaticOrConfiguredUrl(
       pageUrl.toString(),
@@ -1632,7 +1730,7 @@ async function collectHtmlRecipeItems(
     if (recipe.render) {
       // rendered_dom pages must execute JavaScript before selectors run, so
       // they bypass the plain HTTP fetch (and with it conditional headers).
-      html = await fetchRenderedHtmlPage(validated, recipe);
+      html = await fetchRenderedHtmlPage(validated, recipe, config);
     } else {
       const response = await fetchRecipePage(
         validated,
@@ -1645,7 +1743,11 @@ async function collectHtmlRecipeItems(
       lastModified = response.headers.get("last-modified") ?? lastModified;
 
       if (response.status === 304) {
-        if (pageIndex === 0) notModified = true;
+        if (pageIndex === 0) {
+          notModified = true;
+        } else {
+          complete = false;
+        }
         break;
       }
 
@@ -1659,10 +1761,22 @@ async function collectHtmlRecipeItems(
       recipe
     );
 
-    if (pageItems.length === 0) break;
+    if (pageItems.length === 0) {
+      // An empty first page can be a legitimately empty board, but an empty
+      // later page means pagination stopped early and coverage is unproven.
+      if (pageIndex > 0) complete = false;
+      break;
+    }
 
     const added = appendUniqueItems(items, pageItems, seen, recipe);
-    if (added === 0 || items.length >= RECIPE_MAX_ITEMS) break;
+    if (items.length >= RECIPE_MAX_ITEMS) {
+      complete = false;
+      break;
+    }
+    if (added === 0) {
+      complete = false;
+      break;
+    }
 
     if (recipe.pagination.type === "none") break;
 
@@ -1674,7 +1788,11 @@ async function collectHtmlRecipeItems(
     }
   }
 
-  return { items, notModified, etag, lastModified };
+  if (!singlePage && recipe.pagination.type !== "none" && pageIndex >= maxPages) {
+    complete = false;
+  }
+
+  return { items, notModified, etag, lastModified, complete };
 }
 
 async function collectRecipeItems(
@@ -1756,7 +1874,7 @@ export const scrapeRecipeConnector: JobSourceConnector = {
 
     return {
       jobs: collected.items,
-      isCompleteSnapshot: true,
+      isCompleteSnapshot: collected.complete,
       fetchedAt,
       notModified: collected.notModified || undefined,
       sourceEtag: collected.etag,

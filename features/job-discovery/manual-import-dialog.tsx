@@ -25,6 +25,8 @@ import type {
   DuplicateCandidateItem,
   ImportJobResponseExclusion,
   JobDetailItem,
+  JobLinkPreview,
+  SalaryPeriod,
   WorkplaceType,
 } from "./types";
 
@@ -34,11 +36,40 @@ export interface ManualImportDialogProps {
   onImported: (
     job: JobDetailItem,
     duplicateCandidates: DuplicateCandidateItem[],
-    exclusion: ImportJobResponseExclusion | null
+    exclusion: ImportJobResponseExclusion | null,
+    duplicateCandidatesCreated: number
   ) => void;
   initialUrl?: string | null;
   initialTitle?: string | null;
   searchProfileId?: string | null;
+}
+
+interface PreviewMeta {
+  canonicalUrl: string | null;
+  applyUrl: string | null;
+  employerPostedAt: string | null;
+  salaryMin: number | null;
+  salaryMax: number | null;
+  salaryCurrency: string | null;
+  salaryPeriod: SalaryPeriod | null;
+}
+
+function previewMetaFrom(preview: JobLinkPreview): PreviewMeta {
+  const period = preview.salaryPeriod;
+  return {
+    canonicalUrl: preview.canonicalUrl,
+    applyUrl: preview.applyUrl,
+    employerPostedAt: preview.employerPostedAt,
+    salaryMin: preview.salaryMin,
+    salaryMax: preview.salaryMax,
+    salaryCurrency: preview.salaryCurrency,
+    salaryPeriod:
+      period === "hour" || period === "month" || period === "year"
+        ? period
+        : period === "unknown"
+          ? "unknown"
+          : null,
+  };
 }
 
 function isRestrictedPortalUrl(rawUrl: string): boolean {
@@ -77,9 +108,21 @@ export function ManualImportDialog({
   const [fetchedSummary, setFetchedSummary] = React.useState<string | null>(
     null
   );
+  const [previewMeta, setPreviewMeta] = React.useState<PreviewMeta | null>(
+    null
+  );
   const autoFetchUrlRef = React.useRef<string | null>(null);
+  const previewAbortRef = React.useRef<AbortController | null>(null);
+  const previewRequestIdRef = React.useRef(0);
+  const openRef = React.useRef(open);
+  React.useEffect(() => {
+    openRef.current = open;
+  }, [open]);
 
   const resetForm = React.useCallback(() => {
+    previewRequestIdRef.current += 1;
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
     setUrl("");
     setDescriptionText("");
     setTitle("");
@@ -89,6 +132,7 @@ export function ManualImportDialog({
     setEmploymentType("");
     setError(null);
     setFetchedSummary(null);
+    setPreviewMeta(null);
     autoFetchUrlRef.current = null;
   }, []);
 
@@ -130,11 +174,22 @@ export function ManualImportDialog({
       return;
     }
 
+    previewAbortRef.current?.abort();
+    const controller = new AbortController();
+    previewAbortRef.current = controller;
+    const requestId = ++previewRequestIdRef.current;
+
     setError(null);
     setFetchedSummary(null);
+    setPreviewMeta(null);
     setFetchingDetails(true);
     try {
-      const preview = await previewJobLink(trimmedUrl);
+      const preview = await previewJobLink(trimmedUrl, controller.signal);
+      // Ignore responses that were superseded by a newer request/URL edit or
+      // completed after the dialog closed.
+      if (requestId !== previewRequestIdRef.current || !openRef.current) {
+        return;
+      }
       if (preview.title.trim()) setTitle(preview.title.trim());
       if (preview.companyName.trim()) setCompanyName(preview.companyName.trim());
       if (preview.locationText?.trim()) setLocationText(preview.locationText.trim());
@@ -147,17 +202,24 @@ export function ManualImportDialog({
       if (preview.descriptionText.trim()) {
         setDescriptionText(preview.descriptionText.trim());
       }
+      setPreviewMeta(previewMetaFrom(preview));
       setFetchedSummary(
         `${preview.title || "Job"} — ${preview.companyName || "Company"} · ${preview.locationText || "Location not listed"}`
       );
     } catch (err) {
+      if (controller.signal.aborted || requestId !== previewRequestIdRef.current) {
+        return;
+      }
       setError(
         err instanceof Error
           ? `${err.message} You can paste the job description manually below.`
           : "Could not fetch job details. Paste the description manually below."
       );
     } finally {
-      setFetchingDetails(false);
+      if (previewAbortRef.current === controller) {
+        previewAbortRef.current = null;
+        setFetchingDetails(false);
+      }
     }
   }, [restrictedUrlDetected, url]);
 
@@ -199,11 +261,23 @@ export function ManualImportDialog({
         workplaceType,
         employmentType: employmentType.trim() || undefined,
         searchProfileId: searchProfileId ?? null,
+        canonicalUrl: previewMeta?.canonicalUrl ?? undefined,
+        applyUrl: previewMeta?.applyUrl ?? undefined,
+        employerPostedAt: previewMeta?.employerPostedAt ?? undefined,
+        salaryMin: previewMeta?.salaryMin ?? undefined,
+        salaryMax: previewMeta?.salaryMax ?? undefined,
+        salaryCurrency: previewMeta?.salaryCurrency ?? undefined,
+        salaryPeriod: previewMeta?.salaryPeriod ?? undefined,
       });
 
       resetForm();
       onOpenChange(false);
-      onImported(result.job, result.duplicateCandidates, result.exclusion);
+      onImported(
+        result.job,
+        result.duplicateCandidates,
+        result.exclusion,
+        result.duplicateCandidatesCreated
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not import job.");
     } finally {
@@ -243,6 +317,9 @@ export function ManualImportDialog({
                   onChange={(e) => {
                     setUrl(e.target.value);
                     setFetchedSummary(null);
+                    setPreviewMeta(null);
+                    previewRequestIdRef.current += 1;
+                    previewAbortRef.current?.abort();
                   }}
                   placeholder="https://company.com/careers/job/123"
                 />

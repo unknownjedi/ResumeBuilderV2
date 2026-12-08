@@ -73,7 +73,11 @@ export async function DELETE(
 
   try {
     const { id } = await context.params;
-    const result = deleteSearchProfile(id, getDb());
+    const confirmMaterials =
+      new URL(req.url).searchParams.get("confirmMaterials") === "1";
+    const result = deleteSearchProfile(id, getDb(), {
+      confirmMaterialDeletion: confirmMaterials,
+    });
     if (!result) {
       return NextResponse.json(
         {

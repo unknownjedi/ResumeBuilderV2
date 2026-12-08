@@ -1,10 +1,12 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import path from "node:path";
 import BetterSqlite3 from "better-sqlite3";
 import { drizzle } from "drizzle-orm/better-sqlite3";
 import {
   closeDatabase,
   getDb,
+  getOpenDatabaseIdentity,
   getSqlite,
   type AppDatabase,
   type SqliteDatabase,
@@ -35,6 +37,8 @@ import {
   type TaskHandlerRegistry,
 } from "./handlers/index";
 import { createMcpHttpSupervisor } from "./mcp-http-supervisor";
+import { reconcileOrphanedRunningRows } from "./reconcile";
+import { pruneOperationalHistory } from "./retention";
 import { runSchedulerTick } from "./scheduler";
 
 export const WORKER_IDLE_MIN_MS = 500;
@@ -43,6 +47,11 @@ export const WORKER_SHUTDOWN_DRAIN_MS = 5_000;
 export const WORKER_HEARTBEAT_INTERVAL_MS = 5_000;
 export const WORKER_SCHEDULER_INTERVAL_MS = 30_000;
 export const WORKER_PRUNE_INTERVAL_MS = 15 * 60_000;
+// After the drain window we keep waiting for the in-flight handler so its
+// lease/connection are never released underneath it. This is the upper bound
+// for that second phase; a truly stuck handler is logged and the process is
+// left to the signal handler instead of corrupting its task state.
+export const WORKER_SHUTDOWN_HARD_WAIT_MS = 60_000;
 
 export interface StartWorkerOptions {
   sqlite?: SqliteDatabase;
@@ -54,6 +63,7 @@ export interface StartWorkerOptions {
   idleMinMs?: number;
   idleMaxMs?: number;
   shutdownDrainMs?: number;
+  shutdownHardWaitMs?: number;
   leaseDurationMs?: number;
   leaseRenewalIntervalMs?: number;
   schedulerIntervalMs?: number;
@@ -169,6 +179,50 @@ function toSafeError(err: unknown): {
   };
 }
 
+/**
+ * Runs task completion bookkeeping without letting a transient SQLite failure
+ * (SQLITE_BUSY/SQLITE_FULL/IO) reject the worker loop. The task row is left as
+ * running on failure so lease expiry can reclaim it; the process keeps serving
+ * other work instead of crashing on an unhandled rejection.
+ */
+function runBookkeepingSafely(
+  workerId: string,
+  operation: string,
+  taskId: string,
+  fn: () => void
+): boolean {
+  try {
+    fn();
+    return true;
+  } catch (err) {
+    logWorker("error", "Task completion bookkeeping failed", {
+      workerId,
+      operation,
+      taskId,
+      errorCode: err instanceof Error ? err.name : "TASK_BOOKKEEPING_ERROR",
+    });
+    return false;
+  }
+}
+
+function waitForPromise(promise: Promise<unknown>, timeoutMs: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (completed: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(completed);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    (timer as { unref?: () => void }).unref?.();
+    promise.then(
+      () => finish(true),
+      () => finish(true)
+    );
+  });
+}
+
 function getFileIno(filePath: string | null): number | bigint | null {
   if (!filePath) return null;
   try {
@@ -233,6 +287,8 @@ export function startWorker(options: StartWorkerOptions = {}): WorkerHandle {
   const idleMinMs = options.idleMinMs ?? WORKER_IDLE_MIN_MS;
   const idleMaxMs = options.idleMaxMs ?? WORKER_IDLE_MAX_MS;
   const shutdownDrainMs = options.shutdownDrainMs ?? WORKER_SHUTDOWN_DRAIN_MS;
+  const shutdownHardWaitMs =
+    options.shutdownHardWaitMs ?? WORKER_SHUTDOWN_HARD_WAIT_MS;
   const leaseDurationMs = options.leaseDurationMs ?? DEFAULT_LEASE_DURATION_MS;
   const leaseRenewalIntervalMs =
     options.leaseRenewalIntervalMs ?? LEASE_RENEWAL_INTERVAL_MS;
@@ -280,10 +336,12 @@ export function startWorker(options: StartWorkerOptions = {}): WorkerHandle {
   const executeTask = async (task: BackgroundTask): Promise<void> => {
     const handler = registry.get(task.taskType);
     if (!handler) {
-      completeTaskFailure(sqlite, task.id, workerId, {
-        errorCode: "TASK_HANDLER_NOT_REGISTERED",
-        errorMessage: `No handler registered for task type: ${task.taskType}`,
-        retryable: false,
+      runBookkeepingSafely(workerId, "complete_task_failure", task.id, () => {
+        completeTaskFailure(sqlite, task.id, workerId, {
+          errorCode: "TASK_HANDLER_NOT_REGISTERED",
+          errorMessage: `No handler registered for task type: ${task.taskType}`,
+          retryable: false,
+        });
       });
       logWorker("warn", "No handler registered for task type", {
         workerId,
@@ -342,32 +400,42 @@ export function startWorker(options: StartWorkerOptions = {}): WorkerHandle {
         return;
       }
 
-      if (isCancellationRequested(sqlite, task.id)) {
-        markTaskCancelled(sqlite, task.id, workerId);
+      // The handler returned, so its work completed. Even during shutdown, the
+      // durable side effects are already committed: marking success avoids
+      // re-executing a completed non-idempotent task after restart.
+      let cancelled = false;
+      runBookkeepingSafely(workerId, "check_cancellation", task.id, () => {
+        cancelled = isCancellationRequested(sqlite, task.id);
+      });
+      if (cancelled) {
+        runBookkeepingSafely(workerId, "mark_cancelled", task.id, () => {
+          markTaskCancelled(sqlite, task.id, workerId);
+        });
         return;
       }
 
-      // If shutdown interrupted a running task before completion without a cancel request,
-      // let releaseWorkerLeases re-queue it cleanly rather than marking it succeeded.
-      if (stopping) {
-        return;
-      }
-
-      completeTaskSuccess(sqlite, task.id, workerId, result ?? undefined);
+      runBookkeepingSafely(workerId, "complete_task_success", task.id, () => {
+        completeTaskSuccess(sqlite, task.id, workerId, result ?? undefined);
+      });
     } catch (err) {
       if (leaseLost || !sqlite.open) {
         return;
       }
 
       if (err instanceof TaskCancelledError) {
-        if (isCancellationRequested(sqlite, task.id)) {
+        // Cancellation is a deliberate checkpoint abort (user cancel or
+        // shutdown). Mark it terminal so a graceful restart cannot re-run work
+        // whose partial side effects may already be committed.
+        runBookkeepingSafely(workerId, "mark_cancelled", task.id, () => {
           markTaskCancelled(sqlite, task.id, workerId);
-        }
+        });
         return;
       }
 
       const safeErr = toSafeError(err);
-      completeTaskFailure(sqlite, task.id, workerId, safeErr);
+      runBookkeepingSafely(workerId, "complete_task_failure", task.id, () => {
+        completeTaskFailure(sqlite, task.id, workerId, safeErr);
+      });
       logWorker("warn", "Task execution failed", {
         workerId,
         taskId: task.id,
@@ -379,11 +447,33 @@ export function startWorker(options: StartWorkerOptions = {}): WorkerHandle {
     }
   };
 
+  let mcpHttpSupervisor: ReturnType<typeof createMcpHttpSupervisor> | null = null;
+  let mcpSuspendedForMaintenance = false;
+
+  const suspendMcpForMaintenance = async (reason: string): Promise<void> => {
+    mcpSuspendedForMaintenance = true;
+    if (!mcpHttpSupervisor) return;
+    try {
+      await mcpHttpSupervisor.suspend(reason);
+    } catch (err) {
+      logWorker("warn", "Failed suspending MCP HTTP supervisor for maintenance", {
+        workerId,
+        errorCode: err instanceof Error ? err.name : "MCP_HTTP_SUSPEND_ERROR",
+      });
+    }
+  };
+
+  const resumeMcpAfterMaintenance = (): void => {
+    if (!mcpSuspendedForMaintenance) return;
+    mcpSuspendedForMaintenance = false;
+    mcpHttpSupervisor?.resume();
+  };
+
   const runLoop = async (): Promise<void> => {
-    let lastHeartbeatAt = 0;
     let lastSchedulerTickAt = 0;
     let lastPruneAt = 0;
     let startupCatchupDone = false;
+    let startupReconcileDone = false;
     let currentIdleMs = idleMinMs;
 
     logWorker("info", "Worker started", { workerId });
@@ -399,7 +489,24 @@ export function startWorker(options: StartWorkerOptions = {}): WorkerHandle {
           if (diskState === "normal") {
             try {
               sqlite = getSqlite();
-              openedIno = getFileIno(dbFilePath);
+              const identity = getOpenDatabaseIdentity();
+              const diskIno = getFileIno(dbFilePath);
+              if (
+                !identity ||
+                identity.ino === null ||
+                diskIno === null ||
+                identity.ino !== diskIno
+              ) {
+                logWorker(
+                  "warn",
+                  "Worker reconnect opened a stale database handle; retrying",
+                  { workerId }
+                );
+                closeDatabase();
+                await waitBounded(idleMinMs);
+                continue;
+              }
+              openedIno = diskIno;
               logWorker("info", "Worker reconnected to database after maintenance", {
                 workerId,
               });
@@ -422,7 +529,24 @@ export function startWorker(options: StartWorkerOptions = {}): WorkerHandle {
             const diskState = readMaintenanceStateReadonly(dbFilePath);
             if (diskState === "normal") {
               sqlite = getSqlite();
-              openedIno = getFileIno(dbFilePath);
+              const identity = getOpenDatabaseIdentity();
+              const reconciledIno = getFileIno(dbFilePath);
+              if (
+                !identity ||
+                identity.ino === null ||
+                reconciledIno === null ||
+                identity.ino !== reconciledIno
+              ) {
+                logWorker(
+                  "warn",
+                  "Worker reconnect after file replacement is still stale; retrying",
+                  { workerId }
+                );
+                closeDatabase();
+                await waitBounded(idleMinMs);
+                continue;
+              }
+              openedIno = reconciledIno;
               logWorker("info", "Worker detected replaced database file and reconnected", {
                 workerId,
               });
@@ -447,6 +571,8 @@ export function startWorker(options: StartWorkerOptions = {}): WorkerHandle {
       }
 
       if (maintenanceState === "quiescing") {
+        // Stop accepting MCP requests before releasing leases/closing the DB.
+        await suspendMcpForMaintenance("maintenance_quiescing");
         try {
           const acked = acknowledgePausedIfQuiescing(sqlite, workerId, nowIso);
           if (acked) {
@@ -470,6 +596,9 @@ export function startWorker(options: StartWorkerOptions = {}): WorkerHandle {
 
       if (maintenanceState !== "normal") {
         // Release DB handle in multi-process mode so restore/reset never leaves a dead inode open.
+        // Stop the MCP listener first so no in-flight request can call getDb()
+        // and re-create the singleton against the pre-restore file.
+        await suspendMcpForMaintenance("maintenance_paused");
         if (usesOwnedSingleton && sqlite.open) {
           closeDatabase();
           openedIno = null;
@@ -478,15 +607,25 @@ export function startWorker(options: StartWorkerOptions = {}): WorkerHandle {
         continue;
       }
 
-      // Normal mode maintenance tasks: heartbeat, scheduler, pruning
-      if (nowMs - lastHeartbeatAt >= heartbeatIntervalMs) {
+      resumeMcpAfterMaintenance();
+
+      if (!startupReconcileDone) {
         try {
-          updateHeartbeatIfNormal(sqlite, nowIso);
-          lastHeartbeatAt = nowMs;
+          const reconciled = reconcileOrphanedRunningRows(sqlite, { now });
+          startupReconcileDone = true;
+          if (
+            reconciled.sourceRunsFinalized > 0 ||
+            reconciled.discoveryScansFinalized > 0
+          ) {
+            logWorker("info", "Reconciled orphaned running rows", {
+              workerId,
+              meta: reconciled,
+            });
+          }
         } catch (err) {
-          logWorker("warn", "Failed updating worker heartbeat", {
+          logWorker("warn", "Failed reconciling orphaned running rows", {
             workerId,
-            errorCode: err instanceof Error ? err.name : "HEARTBEAT_ERROR",
+            errorCode: err instanceof Error ? err.name : "RECONCILE_ERROR",
           });
         }
       }
@@ -513,9 +652,19 @@ export function startWorker(options: StartWorkerOptions = {}): WorkerHandle {
       if (nowMs - lastPruneAt >= WORKER_PRUNE_INTERVAL_MS) {
         try {
           pruneOldEvents(sqlite, { now });
+          const retention = pruneOperationalHistory(sqlite, {
+            now,
+            ...(dbFilePath
+              ? { appDataDir: path.dirname(path.dirname(dbFilePath)) }
+              : {}),
+          });
           lastPruneAt = nowMs;
+          logWorker("info", "Operational history retention pruned", {
+            workerId,
+            meta: retention,
+          });
         } catch (err) {
-          logWorker("warn", "Event retention pruning failed", {
+          logWorker("warn", "Operational history retention pruning failed", {
             workerId,
             errorCode: err instanceof Error ? err.name : "PRUNE_ERROR",
           });
@@ -554,9 +703,16 @@ export function startWorker(options: StartWorkerOptions = {}): WorkerHandle {
     }
   };
 
-  const loopDone = runLoop();
+  const loopDone = runLoop().catch((err) => {
+    // Defense in depth: runLoop already guards each iteration, but a rejection
+    // must never surface as an unhandled rejection and kill the process.
+    logWorker("error", "Worker loop terminated unexpectedly", {
+      workerId,
+      errorCode: err instanceof Error ? err.name : "WORKER_LOOP_ERROR",
+    });
+  });
 
-  const mcpHttpSupervisor =
+  mcpHttpSupervisor =
     options.enableMcpHttpSupervisor === false
       ? null
       : createMcpHttpSupervisor({
@@ -564,8 +720,26 @@ export function startWorker(options: StartWorkerOptions = {}): WorkerHandle {
           ...(customDb ? { serverDb: customDb } : {}),
           appDataDir: process.env.APP_DATA_DIR?.trim() || undefined,
           intervalMs: options.mcpHttpSupervisorIntervalMs,
-          isAvailable: () => sqlite.open,
+          isAvailable: () => sqlite.open && !mcpSuspendedForMaintenance,
         });
+
+  // Keep the heartbeat fresh while a task handler runs. The main loop is
+  // awaiting the handler, so without an independent timer any task longer than
+  // the heartbeat freshness window (60s) makes a healthy worker look dead.
+  const beat = (): void => {
+    if (stopping || !sqlite.open) return;
+    try {
+      updateHeartbeatIfNormal(sqlite, new Date().toISOString());
+    } catch (err) {
+      logWorker("warn", "Failed updating worker heartbeat", {
+        workerId,
+        errorCode: err instanceof Error ? err.name : "HEARTBEAT_ERROR",
+      });
+    }
+  };
+  const heartbeatTimer = setInterval(beat, heartbeatIntervalMs);
+  (heartbeatTimer as { unref?: () => void }).unref?.();
+  beat();
 
   const onSigInt = () => {
     void shutdown("SIGINT").then(() => {
@@ -596,6 +770,7 @@ export function startWorker(options: StartWorkerOptions = {}): WorkerHandle {
     shutdownPromise = (async () => {
       stopping = true;
       wakeLoop();
+      clearInterval(heartbeatTimer);
       logWorker("info", "Worker shutting down", { workerId, reason });
 
       if (mcpHttpSupervisor) {
@@ -609,13 +784,32 @@ export function startWorker(options: StartWorkerOptions = {}): WorkerHandle {
         }
       }
 
+      let activeTaskStillRunning = false;
+
       if (activeTaskPromise) {
-        await Promise.race([
-          activeTaskPromise,
-          new Promise<void>((resolve) => {
-            setTimeout(resolve, shutdownDrainMs);
-          }),
-        ]);
+        const drained = await waitForPromise(activeTaskPromise, shutdownDrainMs);
+        if (!drained) {
+          // Do NOT release the lease or close SQLite while the handler is still
+          // running: that re-queues a task whose side effects may already be
+          // committed and turns handler DB calls into closed-handle errors.
+          logWorker(
+            "warn",
+            "Active task still running after drain window; keeping lease and database open",
+            { workerId }
+          );
+          const settled = await waitForPromise(
+            activeTaskPromise,
+            shutdownHardWaitMs
+          );
+          if (!settled) {
+            activeTaskStillRunning = true;
+            logWorker(
+              "error",
+              "Active task did not settle during extended shutdown wait; skipping lease release and database close",
+              { workerId }
+            );
+          }
+        }
       }
 
       try {
@@ -627,6 +821,20 @@ export function startWorker(options: StartWorkerOptions = {}): WorkerHandle {
         ]);
       } catch {
         // Loop errors are already logged inside runLoop.
+      }
+
+      if (activeTaskStillRunning) {
+        logWorker(
+          "warn",
+          "Leaving database open because a task handler is still pending",
+          { workerId }
+        );
+        if (registerSignals) {
+          process.off("SIGINT", onSigInt);
+          process.off("SIGTERM", onSigTerm);
+        }
+        logWorker("info", "Worker shutdown deferred", { workerId });
+        return;
       }
 
       if (sqlite.open) {

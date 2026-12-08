@@ -347,7 +347,7 @@ function requirementMatchesText(req: AtsRequirementInput, corpus: string): boole
     : hitCount / meaningful.length >= 0.45;
 }
 
-function buildMismatchDiagnosis(params: {
+export function buildMismatchDiagnosis(params: {
   overallScore: number;
   thresholdTarget: number;
   passedGate: boolean;
@@ -477,13 +477,13 @@ function buildMismatchDiagnosis(params: {
     recommendationAction = "mismatch_skip";
   }
 
-  if (hasHardSeniorityMismatch) {
+  if (parseGatePassed && hasHardSeniorityMismatch) {
     primaryReason = "seniority_mismatch";
     summaryParts.push(stage3.seniorityReason);
     recommendationAction = "mismatch_skip";
   }
 
-  if (!parseGatePassed || !hasHardSeniorityMismatch) {
+  if (parseGatePassed && !hasHardSeniorityMismatch) {
     if (hasRequiredGap) {
       const domainGap = missingRequiredReqs.some(
         (r) =>
@@ -655,10 +655,18 @@ export async function evaluateResumeDraftAts(
   const effectiveRubricWeight = settings.ats.enableHiringAgentRubric
     ? w.engineeringQualityRubric
     : 0;
+  const hasRequiredGroup =
+    stage2.requiredCount === undefined ? true : stage2.requiredCount > 0;
+  const hasPreferredGroup =
+    stage2.preferredCount === undefined ? true : stage2.preferredCount > 0;
+  const requiredLexicalWeight = hasRequiredGroup
+    ? w.requiredSkillsLexical
+    : 0;
+  const preferredSkillsWeight = hasPreferredGroup ? w.preferredSkills : 0;
   const totalWeight =
-    w.requiredSkillsLexical +
+    requiredLexicalWeight +
     w.semanticAndSeniorityFit +
-    w.preferredSkills +
+    preferredSkillsWeight +
     w.pdfParseIntegrity +
     effectiveRubricWeight;
 
@@ -669,9 +677,9 @@ export async function evaluateResumeDraftAts(
           Math.min(
             100,
             Math.round(
-              (stage2.requiredScore * w.requiredSkillsLexical +
+              (stage2.requiredScore * requiredLexicalWeight +
                 stage3.score * w.semanticAndSeniorityFit +
-                stage2.preferredScore * w.preferredSkills +
+                stage2.preferredScore * preferredSkillsWeight +
                 stage1.score * w.pdfParseIntegrity +
                 stage4.engineeringQualityScore * effectiveRubricWeight) /
                 totalWeight

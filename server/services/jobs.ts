@@ -22,6 +22,7 @@ import {
   jobSourceRecords,
   jobSources,
   jobs,
+  matchEvidence,
   matchRuns,
   SALARY_PERIODS,
   searchProfiles,
@@ -269,6 +270,7 @@ export interface SearchJobsFilters {
   status?: JobStatus | JobStatus[] | string;
   salaryPresent?: boolean;
   postedSince?: string;
+  postedUnknown?: boolean;
   firstSeenSince?: string;
   discoveryState?: UserJobDiscoveryState | "unreviewed" | "active" | "all";
   matchStatus?: JobMatchStatusFilter;
@@ -331,6 +333,76 @@ const ATS_BOARD_ROOT_HOSTS = new Set([
   "jobs.ashbyhq.com",
 ]);
 
+// Path segments that identify listing/search/category pages rather than a
+// single job posting. A listing URL must never become a job's identity.
+const LISTING_PATH_SEGMENTS = new Set([
+  "search",
+  "search-results",
+  "job-search",
+  "jobs-search",
+  "find-jobs",
+  "joblist",
+  "job-list",
+  "job-listings",
+  "joblistings",
+  "browse",
+  "browse-jobs",
+  "results",
+  "categories",
+  "category",
+  "collections",
+  "collection",
+  "tags",
+  "tag",
+  "all-jobs",
+]);
+
+const SEARCH_QUERY_PARAMS = new Set([
+  "q",
+  "query",
+  "queries",
+  "keywords",
+  "keyword",
+  "search",
+  "k",
+]);
+
+/** Single-segment category/department pages under a careers/jobs root. */
+const PORTAL_ROOT_SEGMENTS = new Set([
+  "careers",
+  "jobs",
+  "job",
+  "openings",
+  "positions",
+  "opportunities",
+  "work-with-us",
+  "join-us",
+]);
+
+const CATEGORY_SEGMENTS = new Set([
+  "engineering",
+  "sales",
+  "marketing",
+  "design",
+  "product",
+  "operations",
+  "finance",
+  "hr",
+  "people",
+  "legal",
+  "support",
+  "data",
+  "security",
+  "it",
+  "customer-success",
+  "remote",
+  "locations",
+  "teams",
+  "departments",
+  "job-categories",
+  "job-families",
+]);
+
 const DISCOVERY_PRECEDENCE: Record<UserJobDiscoveryState, number> = {
   saved: 3,
   hidden: 2,
@@ -339,6 +411,7 @@ const DISCOVERY_PRECEDENCE: Record<UserJobDiscoveryState, number> = {
 };
 
 const DATE_CONFLICT_THRESHOLD_MS = 24 * 60 * 60 * 1000;
+const MAX_DATE_CONFLICT_VALUES = 8;
 const MAX_RAW_JSON_BYTES = 64 * 1024;
 
 function resolveDbAndSqlite(
@@ -491,6 +564,36 @@ export function canonicalizeJobSpecificUrl(
 
   const lowerPath = pathname.toLowerCase();
   const segments = lowerPath.split("/").filter(Boolean);
+
+  // Search/listing/category pages describe many postings, not one job. They
+  // must not become a job identity or two different postings imported from the
+  // same listing URL would overwrite each other.
+  if (!hasJobSpecificParam) {
+    if (segments.some((segment) => LISTING_PATH_SEGMENTS.has(segment))) {
+      return null;
+    }
+    for (const key of parsed.searchParams.keys()) {
+      if (SEARCH_QUERY_PARAMS.has(key.toLowerCase())) {
+        return null;
+      }
+    }
+    if (
+      segments.length === 2 &&
+      PORTAL_ROOT_SEGMENTS.has(segments[0]) &&
+      CATEGORY_SEGMENTS.has(segments[1])
+    ) {
+      return null;
+    }
+    // careers.example.com/engineering and jobs.example.com/sales are category
+    // pages even though the path has a single segment.
+    if (
+      segments.length === 1 &&
+      /(^|\.)(careers?|jobs?)\./.test(host) &&
+      CATEGORY_SEGMENTS.has(segments[0])
+    ) {
+      return null;
+    }
+  }
 
   if (GENERIC_PORTAL_PATHS.has(lowerPath) && !hasJobSpecificParam) {
     return null;
@@ -658,6 +761,63 @@ interface DateConflictRecord {
   values: DateConflictValue[];
 }
 
+function parseEvidenceLinkIds(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((value): value is string => typeof value === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseDateConflictRecord(
+  raw: string | null | undefined
+): DateConflictRecord | null {
+  if (!raw) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const rec = parsed as Record<string, unknown>;
+  const rawValues = Array.isArray(rec.values) ? rec.values : [];
+  const values: DateConflictValue[] = [];
+  for (const item of rawValues) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const value = item as Record<string, unknown>;
+    if (typeof value.postedAt !== "string") continue;
+    const sourceId =
+      typeof value.sourceId === "string" && value.sourceId
+        ? value.sourceId
+        : "existing";
+    values.push({
+      sourceId,
+      sourceName:
+        typeof value.sourceName === "string" && value.sourceName
+          ? value.sourceName
+          : sourceId,
+      postedAt: value.postedAt,
+      postedAtText:
+        typeof value.postedAtText === "string"
+          ? value.postedAtText.slice(0, 200)
+          : null,
+    });
+  }
+  return {
+    hasConflict: rec.hasConflict === true,
+    canonicalValue:
+      typeof rec.canonicalValue === "string" ? rec.canonicalValue : "",
+    values,
+  };
+}
+
 function mergeDateConflict(
   existingPostedAt: string | null,
   existingConflictJson: string | null,
@@ -697,17 +857,10 @@ function mergeDateConflict(
     };
   }
 
-  // Material disagreement (> 24 hours): preserve both values as an explicit conflict
-  let parsed: DateConflictRecord | null = null;
-  if (existingConflictJson) {
-    try {
-      parsed = JSON.parse(existingConflictJson) as DateConflictRecord;
-    } catch {
-      parsed = null;
-    }
-  }
+  // Material disagreement (> 24 hours): preserve both values as an explicit conflict.
+  const parsed = parseDateConflictRecord(existingConflictJson);
 
-  const values: DateConflictValue[] = parsed?.values ? [...parsed.values] : [];
+  let values: DateConflictValue[] = parsed?.values ?? [];
   if (values.length === 0) {
     values.push({
       sourceId: existingSourceId ?? "existing",
@@ -717,25 +870,38 @@ function mergeDateConflict(
     });
   }
 
-  const alreadyRecorded = values.some(
-    (v) => v.sourceId === sourceId && v.postedAt === incomingPostedAt
-  );
-  if (!alreadyRecorded) {
-    values.push({
-      sourceId,
-      sourceName,
-      postedAt: incomingPostedAt,
-      postedAtText: incomingPostedAtText,
-    });
+  // One value per source: replace this source's previous date instead of
+  // appending a new entry on every scan.
+  values = values.filter((v) => v.sourceId !== sourceId);
+  values.push({
+    sourceId,
+    sourceName,
+    postedAt: incomingPostedAt,
+    postedAtText: incomingPostedAtText
+      ? incomingPostedAtText.slice(0, 200)
+      : null,
+  });
+
+  // Hard cap the persisted conflict payload. Keep the canonical existing value
+  // first so the displayed date never falls out of its own conflict record.
+  if (values.length > MAX_DATE_CONFLICT_VALUES) {
+    const canonicalEntry = values.find((v) => v.postedAt === existingPostedAt);
+    const remaining = values.filter((v) => v !== canonicalEntry);
+    values = canonicalEntry
+      ? [canonicalEntry, ...remaining.slice(0, MAX_DATE_CONFLICT_VALUES - 1)]
+      : remaining.slice(0, MAX_DATE_CONFLICT_VALUES);
   }
 
+  const hasConflict = values.length >= 2;
   return {
     employerPostedAt: existingPostedAt,
-    dateConflictJson: JSON.stringify({
-      hasConflict: true,
-      canonicalValue: existingPostedAt,
-      values,
-    }),
+    dateConflictJson: hasConflict
+      ? JSON.stringify({
+          hasConflict: true,
+          canonicalValue: existingPostedAt,
+          values,
+        })
+      : null,
   };
 }
 
@@ -949,32 +1115,159 @@ interface ActiveJobSnapshot {
   apply_url: string | null;
 }
 
+interface DuplicateJobFeatures {
+  companyId: string | null;
+  companyNorm: string;
+  titleNorm: string;
+  titleTokens: Set<string>;
+  descTokens: Set<string>;
+}
+
+const MAX_DUPLICATE_COMPARISONS_PER_JOB = 250;
+
+/**
+ * Buckets active jobs by company id / normalized company name and memoizes the
+ * expensive normalization and tokenization once per job. Duplicate detection
+ * used to re-tokenize every existing description for every pair while holding
+ * the ingest write transaction.
+ */
+class DuplicateCandidateIndex {
+  private readonly jobs = new Map<string, ActiveJobSnapshot>();
+  private readonly features = new Map<string, DuplicateJobFeatures>();
+  private readonly companyIdBuckets = new Map<string, Set<string>>();
+  private readonly companyNameBuckets = new Map<string, Set<string>>();
+  private readonly bucketKeysByJob = new Map<string, string[]>();
+
+  constructor(initialJobs: Iterable<ActiveJobSnapshot>) {
+    for (const job of initialJobs) {
+      this.upsert(job);
+    }
+  }
+
+  upsert(job: ActiveJobSnapshot): void {
+    this.remove(job.id);
+    this.jobs.set(job.id, job);
+    const keys: string[] = [];
+    if (job.company_id) {
+      const key = `id:${job.company_id}`;
+      this.addToBucket(this.companyIdBuckets, key, job.id);
+      keys.push(key);
+    }
+    const norm = normalizeCompanyName(job.company_name);
+    if (norm) {
+      const key = `name:${norm}`;
+      this.addToBucket(this.companyNameBuckets, key, job.id);
+      keys.push(key);
+    }
+    this.bucketKeysByJob.set(job.id, keys);
+    // Bucket keys are recomputed above; tokenization stays lazy until a job is
+    // actually compared.
+    this.features.delete(job.id);
+  }
+
+  remove(jobId: string): void {
+    const keys = this.bucketKeysByJob.get(jobId);
+    if (keys) {
+      for (const key of keys) {
+        if (key.startsWith("id:")) {
+          this.companyIdBuckets.get(key)?.delete(jobId);
+        } else {
+          this.companyNameBuckets.get(key)?.delete(jobId);
+        }
+      }
+    }
+    this.jobs.delete(jobId);
+    this.features.delete(jobId);
+    this.bucketKeysByJob.delete(jobId);
+  }
+
+  get(jobId: string): ActiveJobSnapshot | undefined {
+    return this.jobs.get(jobId);
+  }
+
+  featuresFor(job: ActiveJobSnapshot): DuplicateJobFeatures {
+    const cached = this.features.get(job.id);
+    if (cached) return cached;
+    const computed = this.computeFeatures(job);
+    this.features.set(job.id, computed);
+    return computed;
+  }
+
+  candidatesFor(target: ActiveJobSnapshot): ActiveJobSnapshot[] {
+    const targetFeatures = this.featuresFor(target);
+    const ids = new Set<string>();
+    if (target.company_id) {
+      for (const id of this.companyIdBuckets.get(`id:${target.company_id}`) ?? []) {
+        ids.add(id);
+      }
+    }
+    if (targetFeatures.companyNorm) {
+      for (const id of
+        this.companyNameBuckets.get(`name:${targetFeatures.companyNorm}`) ?? []) {
+        ids.add(id);
+      }
+    }
+    ids.delete(target.id);
+
+    const candidates: Array<{ job: ActiveJobSnapshot; exactTitle: boolean }> = [];
+    for (const id of ids) {
+      const job = this.jobs.get(id);
+      if (!job) continue;
+      candidates.push({
+        job,
+        exactTitle: this.featuresFor(job).titleNorm === targetFeatures.titleNorm,
+      });
+    }
+    // Compare exact-title pairs first when a large company bucket hits the cap.
+    candidates.sort((a, b) => Number(b.exactTitle) - Number(a.exactTitle));
+    return candidates
+      .slice(0, MAX_DUPLICATE_COMPARISONS_PER_JOB)
+      .map((entry) => entry.job);
+  }
+
+  private addToBucket(
+    map: Map<string, Set<string>>,
+    key: string,
+    id: string
+  ): void {
+    const set = map.get(key);
+    if (set) {
+      set.add(id);
+    } else {
+      map.set(key, new Set([id]));
+    }
+  }
+
+  private computeFeatures(job: ActiveJobSnapshot): DuplicateJobFeatures {
+    return {
+      companyId: job.company_id,
+      companyNorm: normalizeCompanyName(job.company_name),
+      titleNorm: normalizeJobTitle(job.title),
+      titleTokens: tokenizeForSimilarity(job.title),
+      descTokens: tokenizeForSimilarity(job.description_text),
+    };
+  }
+}
+
 function detectDuplicateCandidatesForJobSync(
   sqlite: SqliteDatabase,
   targetJob: ActiveJobSnapshot,
-  activeJobs: ActiveJobSnapshot[],
+  index: DuplicateCandidateIndex,
   nowIso: string
 ): number {
   let createdCount = 0;
-  const normCompany = normalizeCompanyName(targetJob.company_name);
-  const normTitle = normalizeJobTitle(targetJob.title);
-  const titleTokens = tokenizeForSimilarity(targetJob.title);
-  const descTokens = tokenizeForSimilarity(targetJob.description_text);
+  const targetFeatures = index.featuresFor(targetJob);
+  const normCompany = targetFeatures.companyNorm;
+  const normTitle = targetFeatures.titleNorm;
+  const titleTokens = targetFeatures.titleTokens;
+  const descTokens = targetFeatures.descTokens;
 
-  for (const existingJob of activeJobs) {
-    if (existingJob.id === targetJob.id) continue;
+  for (const existingJob of index.candidatesFor(targetJob)) {
+    const existingFeatures = index.featuresFor(existingJob);
 
-    const sameCompany =
-      (targetJob.company_id && existingJob.company_id === targetJob.company_id) ||
-      (normCompany.length > 0 &&
-        normCompany === normalizeCompanyName(existingJob.company_name));
-
-    if (!sameCompany) continue;
-
-    const existingNormTitle = normalizeJobTitle(existingJob.title);
     if (
       normTitle.length > 0 &&
-      normTitle === existingNormTitle &&
+      normTitle === existingFeatures.titleNorm &&
       locationsCompatible(
         targetJob.location_text,
         targetJob.workplace_type,
@@ -1003,12 +1296,10 @@ function detectDuplicateCandidatesForJobSync(
       continue;
     }
 
-    const existingTitleTokens = tokenizeForSimilarity(existingJob.title);
-    const titleSim = jaccardSimilarity(titleTokens, existingTitleTokens);
+    const titleSim = jaccardSimilarity(titleTokens, existingFeatures.titleTokens);
     if (titleSim < 0.5) continue;
 
-    const existingDescTokens = tokenizeForSimilarity(existingJob.description_text);
-    const descSim = jaccardSimilarity(descTokens, existingDescTokens);
+    const descSim = jaccardSimilarity(descTokens, existingFeatures.descTokens);
 
     const isFuzzyDuplicate =
       (titleSim >= 0.75 && descSim >= 0.6) ||
@@ -1060,6 +1351,8 @@ export function runJobDeduplicationPass(
       )
       .all() as ActiveJobSnapshot[];
 
+    const index = new DuplicateCandidateIndex(activeJobs);
+
     if (options?.jobId) {
       const target = activeJobs.find((j) => j.id === options.jobId);
       if (!target) {
@@ -1068,18 +1361,18 @@ export function runJobDeduplicationPass(
       const created = detectDuplicateCandidatesForJobSync(
         sqlite,
         target,
-        activeJobs,
+        index,
         nowIso
       );
       return { scannedJobs: 1, duplicateCandidatesCreated: created };
     }
 
     let created = 0;
-    for (let i = 0; i < activeJobs.length; i++) {
+    for (const job of activeJobs) {
       created += detectDuplicateCandidatesForJobSync(
         sqlite,
-        activeJobs[i],
-        activeJobs.slice(i + 1),
+        job,
+        index,
         nowIso
       );
     }
@@ -1142,7 +1435,7 @@ export function ingestSourceBatch(
     let updatedCount = 0;
     let reopenedCount = 0;
     let closedCount = 0;
-    const possiblyClosedCount = 0;
+    let possiblyClosedCount = 0;
     let autoMergedCount = 0;
     let duplicateCandidatesCreated = 0;
     const touchedJobIds = new Set<string>();
@@ -1205,6 +1498,7 @@ export function ingestSourceBatch(
     }
 
     const activeJobMap = new Map(activeJobs.map((j) => [j.id, j]));
+    const duplicateIndex = new DuplicateCandidateIndex(activeJobs);
 
     for (const item of batch.jobs) {
       const externalId = item.externalId.trim();
@@ -1396,14 +1690,16 @@ export function ingestSourceBatch(
             const hashChanged = canonicalJob.description_hash !== descriptionHash;
             canonicalJob.description_hash = descriptionHash;
             canonicalJob.title = title;
+            canonicalJob.company_name = companyName;
             canonicalJob.description_text = descriptionText;
             canonicalJob.employer_posted_at = dateMerged.employerPostedAt;
             canonicalJob.date_conflict_json = dateMerged.dateConflictJson;
+            duplicateIndex.upsert(canonicalJob);
             if (hashChanged) {
               duplicateCandidatesCreated += detectDuplicateCandidatesForJobSync(
                 sqlite,
                 canonicalJob,
-                activeJobs,
+                duplicateIndex,
                 nowIso
               );
             }
@@ -1660,14 +1956,14 @@ export function ingestSourceBatch(
 
       // (3) Exact company + normalized title + compatible location -> candidate duplicate (no auto-merge)
       // (4) Fuzzy title/description similarity -> candidate duplicate (no auto-merge)
+      duplicateIndex.upsert(newJobEntry);
       duplicateCandidatesCreated += detectDuplicateCandidatesForJobSync(
         sqlite,
         newJobEntry,
-        activeJobs,
+        duplicateIndex,
         nowIso
       );
 
-      activeJobs.push(newJobEntry);
       activeJobMap.set(jobId, newJobEntry);
       if (candCanonicalUrl) urlToJobId.set(candCanonicalUrl, jobId);
       if (candApplyUrl) urlToJobId.set(candApplyUrl, jobId);
@@ -1677,14 +1973,15 @@ export function ingestSourceBatch(
       touchedJobIds.add(jobId);
     }
 
-    // Section 7.7 Closure rules: ONLY when batch.isCompleteSnapshot === true and not 304 Not Modified.
-    // A complete employer/ATS snapshot is authoritative: anything missing was
-    // removed by the company, so close it immediately instead of waiting for a
-    // second scan.
+    // Section 7.7 Closure rules: ONLY when batch.isCompleteSnapshot === true and
+    // not 304 Not Modified. A single missing snapshot is not proof the employer
+    // removed the role: the first miss marks it `possibly_closed`, and only a
+    // second consecutive miss separated by the source's refresh interval (or an
+    // explicit source closure) closes it.
     if (batch.isCompleteSnapshot && !batch.notModified) {
       const existingSourceRecords = sqlite
         .prepare(
-          `SELECT id, job_id, external_id, missing_run_count, record_status
+          `SELECT id, job_id, external_id, missing_run_count, record_status, updated_at
            FROM job_source_records
            WHERE source_id = ? AND record_status != 'closed'`
         )
@@ -1694,7 +1991,11 @@ export function ingestSourceBatch(
         external_id: string;
         missing_run_count: number;
         record_status: "open" | "possibly_closed" | "closed";
+        updated_at: string;
       }>;
+
+      const refreshIntervalMs =
+        Math.max(1, source.refreshIntervalMinutes) * 60_000;
 
       for (const rec of existingSourceRecords) {
         if (seenExternalIds.has(rec.external_id)) {
@@ -1704,23 +2005,45 @@ export function ingestSourceBatch(
         const canonicalJobId =
           resolveCanonicalJobIdSync(sqlite, rec.job_id) ?? rec.job_id;
 
+        const nextMissingRunCount = rec.missing_run_count + 1;
+        // `updated_at` was set by the previous miss (or the last sighting).
+        // Require the two misses to be separated by the source's normal refresh
+        // interval before closing.
+        const previousMissAtMs = Date.parse(rec.updated_at);
+        const separatedByRefreshInterval =
+          !Number.isFinite(previousMissAtMs) ||
+          now.getTime() - previousMissAtMs >= refreshIntervalMs;
+        const shouldClose =
+          nextMissingRunCount >= 2 && separatedByRefreshInterval;
+        const nextRecordStatus = shouldClose ? "closed" : "possibly_closed";
+
         sqlite
           .prepare(
             `UPDATE job_source_records
-             SET missing_run_count = missing_run_count + 1,
-                 record_status = 'closed',
+             SET missing_run_count = ?,
+                 record_status = ?,
                  updated_at = ?
              WHERE id = ?`
           )
-          .run(nowIso, rec.id);
+          .run(nextMissingRunCount, nextRecordStatus, nowIso, rec.id);
 
         const { previousStatus, newStatus } = recomputeCanonicalJobStatusSync(
           sqlite,
           canonicalJobId,
           nowIso
         );
-        if (newStatus === "closed" && previousStatus !== "closed") {
+        if (
+          nextRecordStatus === "closed" &&
+          newStatus === "closed" &&
+          previousStatus !== "closed"
+        ) {
           closedCount++;
+        } else if (
+          nextRecordStatus === "possibly_closed" &&
+          newStatus === "possibly_closed" &&
+          previousStatus !== "possibly_closed"
+        ) {
+          possiblyClosedCount++;
         }
         touchedJobIds.add(canonicalJobId);
       }
@@ -1751,7 +2074,9 @@ export function ensureManualSourceSync(
       `SELECT id, source_type, display_name, company_id, refresh_interval_minutes, last_successful_full_scan_at
        FROM job_sources
        WHERE source_type = 'manual'
-       ORDER BY created_at ASC
+         AND (id = 'manual-imports' OR source_identifier = 'manual')
+         AND id NOT LIKE 'discovery-feed-%'
+       ORDER BY CASE WHEN id = 'manual-imports' THEN 0 ELSE 1 END, created_at ASC
        LIMIT 1`
     )
     .get() as
@@ -1881,9 +2206,24 @@ export async function ingestManualJob(
     canonicalizeJobSpecificUrl(finalCanonicalUrl) ||
     canonicalizeJobSpecificUrl(finalApplyUrl);
 
+  // When the pasted URL is a listing/search page (canonicalize returns null),
+  // hashing the URL alone would make every posting pasted from that page share
+  // one source identity and overwrite each other. Fall back to a content
+  // identity (title + company + location + listing URL) instead.
   const externalId = jobSpecificUrl
     ? `url:${crypto.createHash("sha256").update(jobSpecificUrl).digest("hex").slice(0, 32)}`
-    : normalized.externalId;
+    : `manual:${crypto
+        .createHash("sha256")
+        .update(
+          [
+            normalized.title.trim(),
+            normalized.companyName.trim(),
+            (normalized.locationText ?? "").trim(),
+            (referenceUrl ?? "").trim().toLowerCase(),
+          ].join("\n")
+        )
+        .digest("hex")
+        .slice(0, 32)}`;
 
   const batchResult = ingestSourceBatch({
     db: resolvedDb,
@@ -1910,9 +2250,6 @@ export async function ingestManualJob(
     },
   });
 
-  const jobId = batchResult.touchedJobIds[0];
-  const detail = jobId ? getJobDetail(jobId, resolvedDb) : null;
-
   const requestedProfile = input.searchProfileId
     ? resolvedDb
         .select({ id: searchProfiles.id })
@@ -1927,6 +2264,16 @@ export async function ingestManualJob(
       .from(searchProfiles)
       .orderBy(asc(searchProfiles.createdAt))
       .get();
+
+  const jobId = batchResult.touchedJobIds[0];
+  const detail = jobId
+    ? getJobDetail(
+        jobId,
+        resolvedDb,
+        defaultProfile ? { searchProfileId: defaultProfile.id } : undefined
+      )
+    : null;
+
   const exclusionHit = defaultProfile
     ? buildExclusionMatcher(defaultProfile.id, resolvedDb)({
         title: normalized.title,
@@ -1936,6 +2283,7 @@ export async function ingestManualJob(
         language: detectLanguage(
           `${normalized.title}\n${normalized.descriptionText}`
         ),
+        sourceId: source.id,
       })
     : null;
 
@@ -1975,6 +2323,82 @@ function buildSafeFtsQuery(rawQuery: string): string | null {
 
 function escapeLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+/**
+ * Normalizes a date filter bound to a canonical UTC ISO string. Date-only values
+ * and offsets (e.g. `2026-01-01` or `2026-01-01T00:00:00+05:30`) otherwise
+ * compare lexicographically against stored UTC timestamps and select the wrong
+ * range.
+ */
+function normalizeDateBound(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const ms = Date.parse(value);
+  if (Number.isNaN(ms)) return null;
+  return new Date(ms).toISOString();
+}
+
+function buildDescriptionSnippet(
+  descriptionText: string | null | undefined,
+  maxLength = 280
+): string | null {
+  if (!descriptionText) return null;
+  const normalized = normalizeTextForHash(descriptionText);
+  if (!normalized) return null;
+  return normalized.length <= maxLength
+    ? normalized
+    : `${normalized.slice(0, maxLength - 1).trimEnd()}…`;
+}
+
+interface SearchJobRow {
+  id: string;
+  company_id: string | null;
+  company_name: string;
+  primary_source_id: string | null;
+  primary_source_name: string | null;
+  primary_source_type: string | null;
+  title: string;
+  description_text: string;
+  language: string | null;
+  location_text: string | null;
+  country_code: string | null;
+  workplace_type: WorkplaceType;
+  employment_type: string | null;
+  seniority_level: string | null;
+  seniority_min_years: number | null;
+  seniority_max_years: number | null;
+  salary_min: number | null;
+  salary_max: number | null;
+  salary_currency: string | null;
+  salary_period: SalaryPeriod | null;
+  salary_source_type: string | null;
+  employer_posted_at: string | null;
+  date_conflict_json: string | null;
+  source_updated_at: string | null;
+  first_seen_at: string;
+  last_seen_at: string;
+  last_verified_at: string;
+  status: JobStatus;
+  canonical_url: string | null;
+  apply_url: string | null;
+  analysis_status: string;
+  analysis_version: string | null;
+  analyzed_at: string | null;
+  created_at: string;
+  updated_at: string;
+  override_salary_min: number | null;
+  override_salary_max: number | null;
+  override_salary_currency: string | null;
+  override_salary_period: SalaryPeriod | null;
+  documented_fit_score: number | null;
+  search_skill_alignment_score: number | null;
+  priority_score: number | null;
+  hard_filter_passed: number | null;
+  hard_filter_status: string | null;
+  discovery_state: UserJobDiscoveryState | null;
+  user_state_notes: string | null;
+  source_count: number;
+  duplicate_candidate_count: number;
 }
 
 export function searchJobs(
@@ -2027,7 +2451,8 @@ export function searchJobs(
   }
 
   fromSql += `
-    LEFT JOIN job_compensation_overrides jco ON jco.job_id = j.id`;
+    LEFT JOIN job_compensation_overrides jco ON jco.job_id = j.id
+    LEFT JOIN job_sources js ON js.id = j.primary_source_id`;
 
   if (filters.sourceId) {
     whereClauses.push(
@@ -2116,16 +2541,20 @@ export function searchJobs(
     );
   }
 
-  if (filters.postedSince) {
+  const postedSince = normalizeDateBound(filters.postedSince);
+  if (postedSince) {
     whereClauses.push(
       `j.employer_posted_at IS NOT NULL AND j.employer_posted_at >= ?`
     );
-    whereParams.push(filters.postedSince);
+    whereParams.push(postedSince);
+  } else if (filters.postedUnknown === true) {
+    whereClauses.push(`j.employer_posted_at IS NULL`);
   }
 
-  if (filters.firstSeenSince) {
+  const firstSeenSince = normalizeDateBound(filters.firstSeenSince);
+  if (firstSeenSince) {
     whereClauses.push(`j.first_seen_at >= ?`);
-    whereParams.push(filters.firstSeenSince);
+    whereParams.push(firstSeenSince);
   }
 
   if (filters.discoveryState && filters.discoveryState !== "all") {
@@ -2157,8 +2586,17 @@ export function searchJobs(
   }
 
   if (filters.matchStatus && filters.matchStatus !== "all") {
-    whereClauses.push(`mr.hard_filter_status = ?`);
-    whereParams.push(filters.matchStatus);
+    if (filters.matchStatus === "eligible") {
+      // A job with no match run has never been excluded; the rest of the job
+      // contract treats a missing run as eligible. Without this, freshly
+      // imported jobs disappear behind the default Discover filter.
+      whereClauses.push(
+        `(mr.hard_filter_status IS NULL OR mr.hard_filter_status = 'eligible')`
+      );
+    } else {
+      whereClauses.push(`mr.hard_filter_status = ?`);
+      whereParams.push(filters.matchStatus);
+    }
   }
 
   const joinParams: unknown[] = searchProfileId
@@ -2166,10 +2604,6 @@ export function searchJobs(
     : [];
 
   const whereSql = `WHERE ${whereClauses.join(" AND ")}`;
-
-  const countRow = sqlite
-    .prepare(`SELECT COUNT(*) AS total ${fromSql} ${whereSql}`)
-    .get(...joinParams, ...whereParams) as { total: number };
 
   let orderBySql: string;
   switch (sort) {
@@ -2197,9 +2631,11 @@ export function searchJobs(
     ? `ujs.discovery_state AS discovery_state`
     : `(SELECT ujs2.discovery_state FROM user_job_states ujs2 WHERE ujs2.job_id = j.id ORDER BY ujs2.updated_at DESC LIMIT 1) AS discovery_state`;
 
-  const rows = sqlite
-    .prepare(
-      `SELECT
+  const notesSelect = searchProfileId
+    ? `ujs.notes AS user_state_notes`
+    : `(SELECT ujs2.notes FROM user_job_states ujs2 WHERE ujs2.job_id = j.id ORDER BY ujs2.updated_at DESC LIMIT 1) AS user_state_notes`;
+
+  const selectSql = `SELECT
         j.id,
         j.company_id,
         j.company_name,
@@ -2212,6 +2648,8 @@ export function searchJobs(
         j.workplace_type,
         j.employment_type,
         j.seniority_level,
+        j.seniority_min_years,
+        j.seniority_max_years,
         j.salary_min,
         j.salary_max,
         j.salary_currency,
@@ -2227,6 +2665,8 @@ export function searchJobs(
         j.canonical_url,
         j.apply_url,
         j.analysis_status,
+        j.analysis_version,
+        j.analyzed_at,
         j.created_at,
         j.updated_at,
         jco.min_amount AS override_salary_min,
@@ -2238,59 +2678,54 @@ export function searchJobs(
         mr.priority_score,
         mr.hard_filter_passed,
         mr.hard_filter_status,
-        ${discoverySelect}
-      ${fromSql}
-      ${whereSql}
-      ORDER BY ${orderBySql}
-      LIMIT ? OFFSET ?`
-    )
-    .all(...joinParams, ...whereParams, limit, offset) as Array<{
-    id: string;
-    company_id: string | null;
-    company_name: string;
-    primary_source_id: string | null;
-    title: string;
-    description_text: string;
-    language: string | null;
-    location_text: string | null;
-    country_code: string | null;
-    workplace_type: WorkplaceType;
-    employment_type: string | null;
-    seniority_level: string | null;
-    salary_min: number | null;
-    salary_max: number | null;
-    salary_currency: string | null;
-    salary_period: SalaryPeriod | null;
-    salary_source_type: string | null;
-    employer_posted_at: string | null;
-    date_conflict_json: string | null;
-    source_updated_at: string | null;
-    first_seen_at: string;
-    last_seen_at: string;
-    last_verified_at: string;
-    status: JobStatus;
-    canonical_url: string | null;
-    apply_url: string | null;
-    analysis_status: string;
-    created_at: string;
-    updated_at: string;
-    override_salary_min: number | null;
-    override_salary_max: number | null;
-    override_salary_currency: string | null;
-    override_salary_period: SalaryPeriod | null;
-    documented_fit_score: number | null;
-    search_skill_alignment_score: number | null;
-    priority_score: number | null;
-    hard_filter_passed: number | null;
-    hard_filter_status: string | null;
-    discovery_state: UserJobDiscoveryState | null;
-  }>;
+        js.display_name AS primary_source_name,
+        js.source_type AS primary_source_type,
+        (SELECT COUNT(*) FROM job_source_records jsr2 WHERE jsr2.job_id = j.id) AS source_count,
+        (SELECT COUNT(*) FROM job_duplicate_candidates jdc
+           WHERE jdc.state = 'proposed'
+             AND (jdc.job_a_id = j.id OR jdc.job_b_id = j.id)) AS duplicate_candidate_count,
+        ${discoverySelect},
+        ${notesSelect}
+      ${fromSql}`;
 
   const exclusionMatcher = searchProfileId
     ? buildExclusionMatcher(searchProfileId, db)
     : null;
-  const visibleRows = exclusionMatcher
-    ? rows.filter((row) => {
+
+  let total: number;
+  let excludedHiddenCount = 0;
+  let pageIds: string[] | null = null;
+
+  if (exclusionMatcher) {
+    // Filter exclusions before pagination so total, offset and page size all
+    // live in the same (visible) space.
+    const scanRows = sqlite
+      .prepare(
+        `SELECT j.id,
+                j.primary_source_id,
+                j.title,
+                j.company_name,
+                j.location_text,
+                j.description_text,
+                j.language,
+                ${discoverySelect}
+         ${fromSql}
+         ${whereSql}
+         ORDER BY ${orderBySql}`
+      )
+      .all(...joinParams, ...whereParams) as Array<{
+      id: string;
+      primary_source_id: string | null;
+      title: string;
+      company_name: string;
+      location_text: string | null;
+      description_text: string;
+      language: string | null;
+      discovery_state: UserJobDiscoveryState | null;
+    }>;
+
+    const visibleIds = scanRows
+      .filter((row) => {
         // Never hide a job the user explicitly saved.
         if (row.discovery_state === "saved") return true;
         return !exclusionMatcher({
@@ -2299,33 +2734,100 @@ export function searchJobs(
           locationText: row.location_text,
           descriptionText: row.description_text,
           language: row.language,
+          sourceId: row.primary_source_id,
         });
       })
-    : rows;
-  const excludedHiddenCount = rows.length - visibleRows.length;
+      .map((row) => row.id);
 
-  const items = visibleRows.map((row) => {
-    let dateConflict: DateConflictRecord | null = null;
-    if (row.date_conflict_json) {
-      try {
-        dateConflict = JSON.parse(row.date_conflict_json) as DateConflictRecord;
-      } catch {
-        dateConflict = null;
-      }
+    total = visibleIds.length;
+    excludedHiddenCount = scanRows.length - visibleIds.length;
+    pageIds = visibleIds.slice(offset, offset + limit);
+  } else {
+    const countRow = sqlite
+      .prepare(`SELECT COUNT(*) AS total ${fromSql} ${whereSql}`)
+      .get(...joinParams, ...whereParams) as { total: number };
+    total = countRow.total;
+  }
+
+  let rows: SearchJobRow[];
+  if (pageIds !== null) {
+    if (pageIds.length === 0) {
+      rows = [];
+    } else {
+      const pagePlaceholders = pageIds.map(() => "?").join(", ");
+      rows = sqlite
+        .prepare(
+          `${selectSql}
+           ${whereSql}
+             AND j.id IN (${pagePlaceholders})
+           ORDER BY ${orderBySql}`
+        )
+        .all(...joinParams, ...whereParams, ...pageIds) as SearchJobRow[];
     }
+  } else {
+    rows = sqlite
+      .prepare(
+        `${selectSql}
+         ${whereSql}
+         ORDER BY ${orderBySql}
+         LIMIT ? OFFSET ?`
+      )
+      .all(...joinParams, ...whereParams, limit, offset) as SearchJobRow[];
+  }
+
+  const pageJobIds = rows.map((row) => row.id);
+  const sourcesByJob = new Map<
+    string,
+    Array<{ id: string; displayName: string; sourceType: string }>
+  >();
+  if (pageJobIds.length > 0) {
+    const sourceRows = sqlite
+      .prepare(
+        `SELECT jsr.job_id, s.id, s.display_name, s.source_type
+         FROM job_source_records jsr
+         JOIN job_sources s ON s.id = jsr.source_id
+         WHERE jsr.job_id IN (${pageJobIds.map(() => "?").join(", ")})
+         ORDER BY s.display_name ASC`
+      )
+      .all(...pageJobIds) as Array<{
+      job_id: string;
+      id: string;
+      display_name: string;
+      source_type: string;
+    }>;
+    for (const sourceRow of sourceRows) {
+      const list = sourcesByJob.get(sourceRow.job_id) ?? [];
+      if (!list.some((item) => item.id === sourceRow.id)) {
+        list.push({
+          id: sourceRow.id,
+          displayName: sourceRow.display_name,
+          sourceType: sourceRow.source_type,
+        });
+      }
+      sourcesByJob.set(sourceRow.job_id, list);
+    }
+  }
+
+  const items = rows.map((row) => {
+    const dateConflict = parseDateConflictRecord(row.date_conflict_json);
 
     return {
       id: row.id,
       companyId: row.company_id,
       companyName: row.company_name,
       primarySourceId: row.primary_source_id,
+      primarySourceName: row.primary_source_name,
+      primarySourceType: row.primary_source_type,
       title: row.title,
+      descriptionSnippet: buildDescriptionSnippet(row.description_text),
       locationText: row.location_text,
       countryCode: row.country_code,
       language: row.language,
       workplaceType: row.workplace_type,
       employmentType: row.employment_type,
       seniorityLevel: row.seniority_level,
+      seniorityMinYears: row.seniority_min_years,
+      seniorityMaxYears: row.seniority_max_years,
       salaryMin: row.salary_min,
       salaryMax: row.salary_max,
       salaryCurrency: row.salary_currency,
@@ -2351,7 +2853,14 @@ export function searchJobs(
       canonicalUrl: row.canonical_url,
       applyUrl: row.apply_url,
       analysisStatus: row.analysis_status,
+      analysisVersion: row.analysis_version,
+      analyzedAt: row.analyzed_at,
+      userStateNotes: row.user_state_notes,
       discoveryState: row.discovery_state ?? null,
+      sourceCount: row.source_count,
+      duplicateCandidateCount: row.duplicate_candidate_count,
+      hasDuplicateCandidates: row.duplicate_candidate_count > 0,
+      sources: sourcesByJob.get(row.id) ?? [],
       match:
         row.documented_fit_score !== null ||
         row.priority_score !== null ||
@@ -2372,10 +2881,34 @@ export function searchJobs(
     };
   });
 
+  const pendingDuplicateCount = (
+    sqlite
+      .prepare(
+        `SELECT COUNT(*) AS total FROM job_duplicate_candidates WHERE state = 'proposed'`
+      )
+      .get() as { total: number }
+  ).total;
+
+  const sourceRows = sqlite
+    .prepare(
+      `SELECT id, display_name, source_type FROM job_sources ORDER BY display_name ASC`
+    )
+    .all() as Array<{
+    id: string;
+    display_name: string;
+    source_type: string;
+  }>;
+
   return {
     items,
-    total: Math.max(0, countRow.total - excludedHiddenCount),
+    total,
     excludedHiddenCount,
+    pendingDuplicateCount,
+    sources: sourceRows.map((source) => ({
+      id: source.id,
+      displayName: source.display_name,
+      sourceType: source.source_type,
+    })),
     limit,
     offset,
   };
@@ -2600,7 +3133,11 @@ export function getJobDetail(
     .from(jobRequirements)
     .where(eq(jobRequirements.jobId, canonicalJobId))
     .orderBy(asc(jobRequirements.sortOrder), asc(jobRequirements.createdAt))
-    .all();
+    .all()
+    .map((requirement) => ({
+      ...requirement,
+      evidenceLinkIds: parseEvidenceLinkIds(requirement.evidenceLinkIdsJson),
+    }));
 
   const compensationOverride =
     db
@@ -2657,6 +3194,15 @@ export function getJobDetail(
     canonicalJobId,
     options?.searchProfileId
   );
+
+  const latestMatchEvidence = latestMatch
+    ? db
+        .select()
+        .from(matchEvidence)
+        .where(eq(matchEvidence.matchRunId, latestMatch.id))
+        .orderBy(asc(matchEvidence.createdAt))
+        .all()
+    : [];
 
   const duplicateCandidateRows = db
     .select()
@@ -2735,7 +3281,10 @@ export function getJobDetail(
     userJobStates: allUserJobStates,
     application,
     applications: allApplications,
-    latestMatch,
+    latestMatch: latestMatch
+      ? { ...latestMatch, evidence: latestMatchEvidence }
+      : null,
+    matchEvidence: latestMatchEvidence,
     latestAts,
     duplicateCandidates: duplicateCandidateRows.map((cand) => {
       const otherJobId =
@@ -3398,18 +3947,32 @@ export function mergeDuplicateCandidate(
 export interface AutoResolveDuplicateResult {
   resolved: number;
   skipped: number;
+  requiresReview: number;
   failed: number;
   results: Array<{
     id: string;
     status: "merged" | "skipped" | "failed";
     keepJobId: string | null;
+    reason?: string;
     error?: string;
   }>;
 }
 
 /**
- * Resolves every proposed duplicate pair by keeping the job with the latest
- * `created_at`. Stale pairs whose jobs were already merged are dismissed.
+ * Match methods that are provably the same requisition. Section 7.8 only allows
+ * exact source identifiers or exact canonicalized job URLs to be merged
+ * automatically. Company+title+location and fuzzy matches are review-only, so
+ * every candidate currently produced by detection lands in the review bucket.
+ */
+const AUTO_MERGE_SAFE_MATCH_METHODS = new Set([
+  "exact_source_id",
+  "exact_canonical_url",
+]);
+
+/**
+ * Bulk-resolves only pairs that are provably the same requisition. Non-exact
+ * candidates are left in the review queue instead of re-parenting applications,
+ * drafts, letters, and answers between distinct postings.
  */
 export function autoResolveDuplicateCandidates(
   db: AppDatabase = getDb(),
@@ -3426,6 +3989,7 @@ export function autoResolveDuplicateCandidates(
   const result: AutoResolveDuplicateResult = {
     resolved: 0,
     skipped: 0,
+    requiresReview: 0,
     failed: 0,
     results: [],
   };
@@ -3442,6 +4006,20 @@ export function autoResolveDuplicateCandidates(
         id: candidate.id,
         status: "skipped",
         keepJobId: null,
+      });
+      continue;
+    }
+
+    // Section 7.8: only exact source IDs or exact canonical job URLs may be
+    // auto-merged. Everything else requires explicit human confirmation.
+    if (!AUTO_MERGE_SAFE_MATCH_METHODS.has(current.matchMethod)) {
+      result.skipped++;
+      result.requiresReview++;
+      result.results.push({
+        id: current.id,
+        status: "skipped",
+        keepJobId: null,
+        reason: "requires_human_review",
       });
       continue;
     }

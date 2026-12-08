@@ -23,6 +23,7 @@ import {
   type WatchlistItem,
   type WorkplaceType,
 } from "./types";
+import { buildJobsSearchQuery, buildManualImportPayload } from "./query";
 
 async function parseJsonSafe(response: Response): Promise<unknown> {
   const text = await response.text();
@@ -35,40 +36,7 @@ async function parseJsonSafe(response: Response): Promise<unknown> {
 }
 
 export async function listJobs(params: ListJobsParams = {}): Promise<JobsListResponse> {
-  const qs = new URLSearchParams();
-  if (params.q && params.q.trim()) qs.set("q", params.q.trim());
-  if (params.state) qs.set("discoveryState", params.state);
-  if (params.sourceId && params.sourceId !== "all") {
-    qs.set("sourceId", params.sourceId);
-  }
-  if (params.workplaceType && params.workplaceType !== "all") {
-    qs.set("workplaceType", params.workplaceType);
-  }
-  if (params.postedDate && params.postedDate !== "any") {
-    const windowDays: Record<string, number> = {
-      "24h": 1,
-      "3d": 3,
-      "7d": 7,
-      "30d": 30,
-    };
-    const days = windowDays[params.postedDate];
-    if (days) {
-      qs.set(
-        "postedSince",
-        new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString()
-      );
-    } else if (params.postedDate === "known_only") {
-      qs.set("postedSince", "1970-01-01T00:00:00.000Z");
-    }
-  }
-  if (params.sort) qs.set("sort", params.sort);
-  if (params.searchProfileId) {
-    qs.set("searchProfileId", params.searchProfileId);
-  }
-  if (params.matchStatus) qs.set("matchStatus", params.matchStatus);
-  if (typeof params.limit === "number") qs.set("limit", String(params.limit));
-  if (typeof params.offset === "number") qs.set("offset", String(params.offset));
-
+  const qs = buildJobsSearchQuery(params);
   const query = qs.toString();
   const response = await fetch(`/api/jobs${query ? `?${query}` : ""}`, {
     method: "GET",
@@ -157,23 +125,7 @@ export async function getJobDetail(
 export async function importManualJob(
   input: ImportJobInput
 ): Promise<ImportJobResponse> {
-  const payload: Record<string, unknown> = {};
-  if (input.url?.trim()) payload.url = input.url.trim();
-  if (input.descriptionText?.trim()) {
-    payload.descriptionText = input.descriptionText.trim();
-  }
-  if (input.title?.trim()) payload.title = input.title.trim();
-  if (input.companyName?.trim()) payload.companyName = input.companyName.trim();
-  if (input.locationText?.trim()) payload.locationText = input.locationText.trim();
-  if (input.workplaceType && input.workplaceType !== "unspecified") {
-    payload.workplaceType = input.workplaceType;
-  }
-  if (input.employmentType?.trim()) {
-    payload.employmentType = input.employmentType.trim();
-  }
-  if (input.searchProfileId) {
-    payload.searchProfileId = input.searchProfileId;
-  }
+  const payload = buildManualImportPayload(input);
 
   const response = await fetch("/api/jobs/import", {
     method: "POST",
@@ -202,6 +154,10 @@ export async function importManualJob(
   const duplicateCandidates = rawDups
     .map(normalizeDuplicateCandidate)
     .filter((d): d is DuplicateCandidateItem => d !== null);
+  const duplicateCandidatesCreated =
+    typeof root?.duplicateCandidatesCreated === "number"
+      ? root.duplicateCandidatesCreated
+      : duplicateCandidates.length;
 
   const rawExclusion = asRecord(root?.exclusion);
   const exclusion =
@@ -222,12 +178,16 @@ export async function importManualJob(
   return {
     job,
     duplicateCandidates,
+    duplicateCandidatesCreated,
     created: typeof root?.created === "boolean" ? root.created : true,
     exclusion,
   };
 }
 
-export async function previewJobLink(url: string): Promise<JobLinkPreview> {
+export async function previewJobLink(
+  url: string,
+  signal?: AbortSignal
+): Promise<JobLinkPreview> {
   const response = await fetch("/api/jobs/preview", {
     method: "POST",
     headers: {
@@ -235,6 +195,7 @@ export async function previewJobLink(url: string): Promise<JobLinkPreview> {
       Accept: "application/json",
     },
     body: JSON.stringify({ url: url.trim() }),
+    signal,
   });
   const data = await parseJsonSafe(response);
   if (!response.ok) {

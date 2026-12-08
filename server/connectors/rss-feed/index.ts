@@ -427,7 +427,10 @@ export const rssFeedConnector: JobSourceConnector = {
 
     return {
       jobs: parsed.items,
-      isCompleteSnapshot: true,
+      // RSS/Atom feeds are rolling windows (latest N), not complete
+      // inventories. Marking them complete would make the closure rule retire
+      // jobs that merely rolled out of the window.
+      isCompleteSnapshot: false,
       fetchedAt,
       sourceEtag: response.headers.get("etag") ?? undefined,
       sourceLastModified: response.headers.get("last-modified") ?? undefined,

@@ -9,6 +9,8 @@ import {
   VERIFICATION_STATUSES,
   achievementSkills,
   achievements,
+  bulletVariants,
+  careerPersonaItems,
   certifications,
   education,
   evidenceLinks,
@@ -25,6 +27,14 @@ import {
   type FactOrigin,
   type VerificationStatus,
 } from "../db/schema/career";
+import {
+  applicationAnswers,
+  coverLetters,
+  resumeClaimEvidence,
+  resumeClaims,
+  resumeDrafts,
+} from "../db/schema/applications";
+import { matchEvidence } from "../db/schema/jobs";
 import { assertPathWithin, resolveAppDataDir } from "../files/paths";
 import { redactPaths } from "../security/redaction";
 
@@ -1482,14 +1492,7 @@ export function updateExperience(
 
 export function deleteExperience(id: string, db: AppDatabase = getDb()): boolean {
   const res = db.transaction((tx) => {
-    tx.delete(evidenceLinks)
-      .where(
-        and(
-          eq(evidenceLinks.targetType, "experience"),
-          eq(evidenceLinks.targetId, id)
-        )
-      )
-      .run();
+    cleanupFactReferences(tx as unknown as AppDatabase, "experience", id);
     return tx.delete(experiences).where(eq(experiences.id, id)).run();
   });
   return res.changes > 0;
@@ -1689,14 +1692,7 @@ export function updateProject(
 
 export function deleteProject(id: string, db: AppDatabase = getDb()): boolean {
   const res = db.transaction((tx) => {
-    tx.delete(evidenceLinks)
-      .where(
-        and(
-          eq(evidenceLinks.targetType, "project"),
-          eq(evidenceLinks.targetId, id)
-        )
-      )
-      .run();
+    cleanupFactReferences(tx as unknown as AppDatabase, "project", id);
     return tx.delete(projects).where(eq(projects.id, id)).run();
   });
   return res.changes > 0;
@@ -1879,14 +1875,7 @@ export function updateAchievement(
 
 export function deleteAchievement(id: string, db: AppDatabase = getDb()): boolean {
   const res = db.transaction((tx) => {
-    tx.delete(evidenceLinks)
-      .where(
-        and(
-          eq(evidenceLinks.targetType, "achievement"),
-          eq(evidenceLinks.targetId, id)
-        )
-      )
-      .run();
+    cleanupFactReferences(tx as unknown as AppDatabase, "achievement", id);
     return tx.delete(achievements).where(eq(achievements.id, id)).run();
   });
   return res.changes > 0;
@@ -2067,6 +2056,300 @@ export function updateSkill(
 }
 
 /**
+ * Cleans every reference to a career fact after it is deleted or merged into
+ * another fact. Resume claims, draft/cover-letter/answer evidence refs, persona
+ * curation items, bullet variants and match evidence all store fact ids as
+ * plain text, so deleting the fact alone leaves dangling references that make
+ * documents unsaveable/unexportable. When `remap` is provided the references
+ * are re-pointed to the surviving fact; otherwise they are detached and
+ * affected generated claims are downgraded to user-edited/needs-review so the
+ * document remains editable.
+ */
+function cleanupFactReferences(
+  db: AppDatabase,
+  targetType: EvidenceTargetType,
+  targetId: string,
+  remap?: { targetType: EvidenceTargetType; targetId: string; label?: string }
+): void {
+  const nowIso = new Date().toISOString();
+
+  // Evidence links
+  if (remap) {
+    db.update(evidenceLinks)
+      .set({ targetType: remap.targetType, targetId: remap.targetId, updatedAt: nowIso })
+      .where(
+        and(
+          eq(evidenceLinks.targetType, targetType),
+          eq(evidenceLinks.targetId, targetId)
+        )
+      )
+      .run();
+  } else {
+    db.delete(evidenceLinks)
+      .where(
+        and(
+          eq(evidenceLinks.targetType, targetType),
+          eq(evidenceLinks.targetId, targetId)
+        )
+      )
+      .run();
+  }
+
+  // Bullet variants are only authored for experience/project/achievement.
+  if (
+    targetType === "experience" ||
+    targetType === "project" ||
+    targetType === "achievement"
+  ) {
+    if (remap) {
+      db.update(bulletVariants)
+        .set({ parentId: remap.targetId, updatedAt: nowIso })
+        .where(
+          and(
+            eq(bulletVariants.parentType, targetType),
+            eq(bulletVariants.parentId, targetId)
+          )
+        )
+        .run();
+    } else {
+      db.delete(bulletVariants)
+        .where(
+          and(
+            eq(bulletVariants.parentType, targetType),
+            eq(bulletVariants.parentId, targetId)
+          )
+        )
+        .run();
+    }
+  }
+
+  // Persona curation items (unique per persona/type/item). Persona items do not
+  // exist for the profile summary fact.
+  const personaItems =
+    targetType === "profile"
+      ? []
+      : db
+          .select()
+          .from(careerPersonaItems)
+          .where(
+            and(
+              eq(
+                careerPersonaItems.itemType,
+                targetType as
+                  | "experience"
+                  | "project"
+                  | "achievement"
+                  | "skill"
+                  | "education"
+                  | "certification"
+                  | "language"
+              ),
+              eq(careerPersonaItems.itemId, targetId)
+            )
+          )
+          .all();
+  for (const item of personaItems) {
+    if (!remap) {
+      db.delete(careerPersonaItems)
+        .where(eq(careerPersonaItems.id, item.id))
+        .run();
+      continue;
+    }
+    const existing = db
+      .select({ id: careerPersonaItems.id })
+      .from(careerPersonaItems)
+      .where(
+        and(
+          eq(careerPersonaItems.personaId, item.personaId),
+          eq(
+            careerPersonaItems.itemType,
+            remap.targetType as
+              | "experience"
+              | "project"
+              | "achievement"
+              | "skill"
+              | "education"
+              | "certification"
+              | "language"
+          ),
+          eq(careerPersonaItems.itemId, remap.targetId)
+        )
+      )
+      .get();
+    if (existing) {
+      db.delete(careerPersonaItems).where(eq(careerPersonaItems.id, item.id)).run();
+    } else {
+      db.update(careerPersonaItems)
+        .set({ itemId: remap.targetId })
+        .where(eq(careerPersonaItems.id, item.id))
+        .run();
+    }
+  }
+
+  // Match evidence links
+  db.update(matchEvidence)
+    .set({
+      linkedFactType: remap ? remap.targetType : null,
+      linkedFactId: remap ? remap.targetId : null,
+    })
+    .where(eq(matchEvidence.linkedFactId, targetId))
+    .run();
+
+  // Resume claims + their evidence rows
+  const evidenceRows = db
+    .select()
+    .from(resumeClaimEvidence)
+    .where(
+      and(
+        eq(resumeClaimEvidence.factType, targetType),
+        eq(resumeClaimEvidence.factId, targetId)
+      )
+    )
+    .all();
+  if (remap) {
+    for (const row of evidenceRows) {
+      db.update(resumeClaimEvidence)
+        .set({ factType: remap.targetType, factId: remap.targetId })
+        .where(eq(resumeClaimEvidence.id, row.id))
+        .run();
+    }
+  } else if (evidenceRows.length > 0) {
+    const claimIds = Array.from(new Set(evidenceRows.map((row) => row.resumeClaimId)));
+    db.delete(resumeClaimEvidence)
+      .where(
+        and(
+          eq(resumeClaimEvidence.factType, targetType),
+          eq(resumeClaimEvidence.factId, targetId)
+        )
+      )
+      .run();
+    // A generated claim left without evidence would fail factuality validation
+    // forever, so downgrade it to an editable user claim.
+    db.update(resumeClaims)
+      .set({
+        userEditedState: "user_edited",
+        verificationStatus: "needs_review",
+        updatedAt: nowIso,
+      })
+      .where(inArray(resumeClaims.id, claimIds))
+      .run();
+  }
+
+  // JSON documents: resume drafts, cover letters, application answers.
+  const rewrite = (raw: string | null | undefined): string | null => {
+    if (!raw) return null;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+    const next = rewriteFactReferencesInJson(parsed, targetType, targetId, remap);
+    if (JSON.stringify(next) === JSON.stringify(parsed)) return null;
+    return JSON.stringify(next);
+  };
+
+  const drafts = db
+    .select({ id: resumeDrafts.id, structuredContentJson: resumeDrafts.structuredContentJson })
+    .from(resumeDrafts)
+    .all();
+  for (const draft of drafts) {
+    const next = rewrite(draft.structuredContentJson);
+    if (next) {
+      db.update(resumeDrafts)
+        .set({ structuredContentJson: next, updatedAt: nowIso })
+        .where(eq(resumeDrafts.id, draft.id))
+        .run();
+    }
+  }
+
+  const letters = db
+    .select({
+      id: coverLetters.id,
+      structuredContentJson: coverLetters.structuredContentJson,
+      evidenceRefsJson: coverLetters.evidenceRefsJson,
+    })
+    .from(coverLetters)
+    .all();
+  for (const letter of letters) {
+    const nextContent = rewrite(letter.structuredContentJson);
+    const nextRefs = rewrite(letter.evidenceRefsJson);
+    if (nextContent || nextRefs) {
+      db.update(coverLetters)
+        .set({
+          ...(nextContent ? { structuredContentJson: nextContent } : {}),
+          ...(nextRefs ? { evidenceRefsJson: nextRefs } : {}),
+          ...(remap ? {} : { userEditedState: "user_edited" as const }),
+          updatedAt: nowIso,
+        })
+        .where(eq(coverLetters.id, letter.id))
+        .run();
+    }
+  }
+
+  const answers = db
+    .select({ id: applicationAnswers.id, evidenceRefsJson: applicationAnswers.evidenceRefsJson })
+    .from(applicationAnswers)
+    .all();
+  for (const answer of answers) {
+    const nextRefs = rewrite(answer.evidenceRefsJson);
+    if (nextRefs) {
+      db.update(applicationAnswers)
+        .set({
+          evidenceRefsJson: nextRefs,
+          ...(remap ? {} : { userEditedState: "user_edited" as const }),
+          updatedAt: nowIso,
+        })
+        .where(eq(applicationAnswers.id, answer.id))
+        .run();
+    }
+  }
+}
+
+function rewriteFactReferencesInJson(
+  value: unknown,
+  targetType: EvidenceTargetType,
+  targetId: string,
+  remap?: { targetType: EvidenceTargetType; targetId: string; label?: string }
+): unknown {
+  if (Array.isArray(value)) {
+    return value
+      .map((item) =>
+        rewriteFactReferencesInJson(item, targetType, targetId, remap)
+      )
+      .filter((item) => item !== null);
+  }
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  const record = value as Record<string, unknown>;
+  if (record.factType === targetType && record.factId === targetId) {
+    return remap
+      ? { ...record, factType: remap.targetType, factId: remap.targetId }
+      : null;
+  }
+  // Skill items carry a bare factId (no factType) and a display name.
+  if (
+    targetType === "skill" &&
+    record.factType === undefined &&
+    record.factId === targetId
+  ) {
+    return remap
+      ? {
+          ...record,
+          factId: remap.targetId,
+          ...(remap.label ? { name: remap.label } : {}),
+        }
+      : null;
+  }
+  const next: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(record)) {
+    next[key] = rewriteFactReferencesInJson(child, targetType, targetId, remap);
+  }
+  return next;
+}
+
+/**
  * Transactionally merges `sourceSkillId` into `targetSkillId`, transferring
  * aliases, experience/project/achievement skill links, and evidence links,
  * then deleting the source skill row.
@@ -2181,6 +2464,20 @@ export function mergeSkills(
       .where(eq(skills.id, targetSkillId))
       .run();
 
+    cleanupFactReferences(tx as unknown as AppDatabase, "skill", sourceSkillId, {
+      targetType: "skill",
+      targetId: targetSkillId,
+      label: target.canonicalName,
+    });
+
+    // Re-point every reference (claims, drafts, persona items, match evidence,
+    // cover letters, answers) before the source skill disappears.
+    cleanupFactReferences(tx as unknown as AppDatabase, "skill", sourceSkillId, {
+      targetType: "skill",
+      targetId: targetSkillId,
+      label: target.canonicalName,
+    });
+
     tx.delete(skills).where(eq(skills.id, sourceSkillId)).run();
   });
 
@@ -2189,14 +2486,7 @@ export function mergeSkills(
 
 export function deleteSkill(id: string, db: AppDatabase = getDb()): boolean {
   const res = db.transaction((tx) => {
-    tx.delete(evidenceLinks)
-      .where(
-        and(
-          eq(evidenceLinks.targetType, "skill"),
-          eq(evidenceLinks.targetId, id)
-        )
-      )
-      .run();
+    cleanupFactReferences(tx as unknown as AppDatabase, "skill", id);
     return tx.delete(skills).where(eq(skills.id, id)).run();
   });
   return res.changes > 0;
@@ -2316,14 +2606,7 @@ export function updateEducation(
 
 export function deleteEducation(id: string, db: AppDatabase = getDb()): boolean {
   const res = db.transaction((tx) => {
-    tx.delete(evidenceLinks)
-      .where(
-        and(
-          eq(evidenceLinks.targetType, "education"),
-          eq(evidenceLinks.targetId, id)
-        )
-      )
-      .run();
+    cleanupFactReferences(tx as unknown as AppDatabase, "education", id);
     return tx.delete(education).where(eq(education.id, id)).run();
   });
   return res.changes > 0;
@@ -2452,14 +2735,7 @@ export function updateCertification(
 
 export function deleteCertification(id: string, db: AppDatabase = getDb()): boolean {
   const res = db.transaction((tx) => {
-    tx.delete(evidenceLinks)
-      .where(
-        and(
-          eq(evidenceLinks.targetType, "certification"),
-          eq(evidenceLinks.targetId, id)
-        )
-      )
-      .run();
+    cleanupFactReferences(tx as unknown as AppDatabase, "certification", id);
     return tx.delete(certifications).where(eq(certifications.id, id)).run();
   });
   return res.changes > 0;
@@ -2571,14 +2847,7 @@ export function updateLanguage(
 
 export function deleteLanguage(id: string, db: AppDatabase = getDb()): boolean {
   const res = db.transaction((tx) => {
-    tx.delete(evidenceLinks)
-      .where(
-        and(
-          eq(evidenceLinks.targetType, "language"),
-          eq(evidenceLinks.targetId, id)
-        )
-      )
-      .run();
+    cleanupFactReferences(tx as unknown as AppDatabase, "language", id);
     return tx.delete(languages).where(eq(languages.id, id)).run();
   });
   return res.changes > 0;

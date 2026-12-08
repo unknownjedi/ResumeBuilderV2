@@ -374,6 +374,40 @@ function isUserLockedClaim(
   return state === "user_edited" || state === "user_verified";
 }
 
+function isPersonaExcludedFact(
+  factType: ClaimFactType,
+  factId: string,
+  exclusions: PersonaExclusions
+): boolean {
+  switch (factType) {
+    case "experience":
+      return exclusions.experienceIds.has(factId);
+    case "project":
+      return exclusions.projectIds.has(factId);
+    case "achievement":
+      return exclusions.achievementIds.has(factId);
+    case "skill":
+      return exclusions.skillIds.has(factId);
+    case "education":
+      return exclusions.educationIds.has(factId);
+    case "certification":
+      return exclusions.certificationIds.has(factId);
+    case "language":
+      return exclusions.languageIds.has(factId);
+    default:
+      return false;
+  }
+}
+
+function evidenceRefsUseExcludedFact(
+  refs: ReadonlyArray<{ factType: ClaimFactType; factId: string }>,
+  exclusions: PersonaExclusions
+): boolean {
+  return refs.some((ref) =>
+    isPersonaExcludedFact(ref.factType, ref.factId, exclusions)
+  );
+}
+
 function ensureSection(
   doc: StructuredResumeDocument,
   type: ResumeSection["type"],
@@ -1197,19 +1231,34 @@ function mergeAiUpdateIntoDoc(params: {
   catalog: VerifiedFactCatalog;
   scope: CanonicalAiUpdateScope;
   targetEntryId?: string;
+  personaExclusions?: PersonaExclusions;
 }): StructuredResumeDocument {
-  const { baseDoc, aiOutput, catalog, scope, targetEntryId } = params;
+  const {
+    baseDoc,
+    aiOutput,
+    catalog,
+    scope,
+    targetEntryId,
+    personaExclusions = emptyPersonaExclusions(),
+  } = params;
   const doc = cloneDoc(baseDoc);
 
   if (aiOutput.summary && (scope === "full_resume" || scope === "summary")) {
     const existing = doc.sections.find((s) => s.type === "summary");
-    if (!existing || !isUserLockedClaim(existing.summaryUserEditedState)) {
+    const summaryUsesExcludedFact = evidenceRefsUseExcludedFact(
+      aiOutput.summary.evidenceRefs,
+      personaExclusions
+    );
+    if (
+      !summaryUsesExcludedFact &&
+      (!existing || !isUserLockedClaim(existing.summaryUserEditedState))
+    ) {
       const refs = hydrateAiEvidenceRefs(aiOutput.summary.evidenceRefs, catalog);
       if (existing) {
         existing.summaryText = aiOutput.summary.text;
         existing.summaryClaimId = existing.summaryClaimId || "claim-summary-1";
         existing.summaryUserEditedState = "generated";
-        existing.summaryVerificationStatus = "verified";
+        existing.summaryVerificationStatus = "needs_review";
         existing.summaryEvidenceRefs = refs;
       } else {
         doc.sections.unshift({
@@ -1220,7 +1269,7 @@ function mergeAiUpdateIntoDoc(params: {
           summaryText: aiOutput.summary.text,
           summaryClaimId: "claim-summary-1",
           summaryUserEditedState: "generated",
-          summaryVerificationStatus: "verified",
+          summaryVerificationStatus: "needs_review",
           summaryEvidenceRefs: refs,
           entries: [],
           skillGroups: [],
@@ -1245,10 +1294,15 @@ function mergeAiUpdateIntoDoc(params: {
         const proposedBullets = byEntryId.get(entry.id);
         if (!proposedBullets || proposedBullets.length === 0) continue;
 
+        const allowedBullets = proposedBullets.filter(
+          (b) => !evidenceRefsUseExcludedFact(b.evidenceRefs, personaExclusions)
+        );
+        if (allowedBullets.length === 0) continue;
+
         const lockedBullets = entry.bullets.filter((b) =>
           isUserLockedClaim(b.userEditedState)
         );
-        const generatedReplacements: ResumeBullet[] = proposedBullets.map(
+        const generatedReplacements: ResumeBullet[] = allowedBullets.map(
           (b, idx) => ({
             id: `${entry.id}-ai-${idx}`,
             sectionId: section.id,
@@ -1256,11 +1310,13 @@ function mergeAiUpdateIntoDoc(params: {
             text: b.text,
             sortOrder: lockedBullets.length + idx,
             userEditedState: "generated",
-            verificationStatus: "verified",
+            verificationStatus: "needs_review",
             evidenceRefs: hydrateAiEvidenceRefs(b.evidenceRefs, catalog),
           })
         );
-        entry.bullets = [...lockedBullets, ...generatedReplacements];
+        entry.bullets = [...lockedBullets, ...generatedReplacements].map(
+          (bullet, idx) => ({ ...bullet, sortOrder: idx })
+        );
       }
     }
   }
@@ -1274,6 +1330,7 @@ function mergeAiUpdateIntoDoc(params: {
       skillsSection.skillGroups.flatMap((g) => g.items.map((i) => i.factId))
     );
     for (const sk of aiOutput.addedSkills) {
+      if (personaExclusions.skillIds.has(sk.factId)) continue;
       if (existingIds.has(sk.factId)) continue;
       const fact = catalog.byKey[makeFactCatalogKey("skill", sk.factId)];
       const ref: ClaimEvidenceRef = fact
@@ -1644,6 +1701,7 @@ export async function refineResumeToAtsThreshold(
           aiOutput: aiResult.data,
           catalog,
           scope: "full_resume",
+          personaExclusions,
         });
 
         const aiFactuality = validateStructuredResumeFactuality(
@@ -2021,6 +2079,7 @@ export async function proposeAiResumeUpdate(
         catalog,
         scope: canonicalScope,
         targetEntryId: input.targetEntryId,
+        personaExclusions,
       });
     } catch (err) {
       // If an explicit custom generator threw, or AI CLI failed, check if deterministic fallback should run
@@ -2071,6 +2130,27 @@ export async function proposeAiResumeUpdate(
       personaExclusions,
     }).doc;
   }
+
+  // Applying a reviewed AI update must stay inside the same page budget as
+  // generation/refinement. Otherwise merged bullets and added skills can
+  // silently produce a 3-page resume.
+  const fitJob =
+    db.select().from(jobs).where(eq(jobs.id, draft.jobId)).get() ?? null;
+  const fitRequirements = db
+    .select()
+    .from(jobRequirements)
+    .where(eq(jobRequirements.jobId, draft.jobId))
+    .all();
+  const fitSearchProfile = getSearchProfileById(draft.searchProfileId, db);
+  candidateDoc = fitResumeToPageBudget({
+    document: candidateDoc,
+    job: fitJob,
+    requirements: fitRequirements,
+    searchProfile: fitSearchProfile,
+    skills: careerProfile.skills,
+    templateSettings,
+    pagePreference: fitSearchProfile?.resumePreferences.pagePreference,
+  });
 
   const factuality = validateStructuredResumeFactuality(candidateDoc, catalog);
   if (!factuality.valid) {

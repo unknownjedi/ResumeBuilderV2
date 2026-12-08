@@ -19,6 +19,7 @@ import {
   normalizeWorkplaceType,
   parseIso8601Date,
   safeCanonicalUrl,
+  selectDetailEnrichmentWindow,
   throwIfHttpErrorStatus,
 } from "../utils";
 
@@ -304,9 +305,16 @@ async function attachWorkableDetails(
     targets.push({ item: rawItem, shortcode });
   }
 
-  const selected = targets.slice(0, WORKABLE_MAX_DETAIL_FETCHES);
-  for (const skipped of targets.slice(WORKABLE_MAX_DETAIL_FETCHES)) {
-    skipped.item.detailDeferred = true;
+  const selected = selectDetailEnrichmentWindow(
+    targets,
+    WORKABLE_MAX_DETAIL_FETCHES,
+    config
+  );
+  const selectedTargets = new Set(selected);
+  for (const skipped of targets) {
+    if (!selectedTargets.has(skipped)) {
+      skipped.item.detailDeferred = true;
+    }
   }
 
   let index = 0;

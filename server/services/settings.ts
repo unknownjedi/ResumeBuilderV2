@@ -172,6 +172,52 @@ function asRecord(value: unknown): Record<string, unknown> {
     : {};
 }
 
+function describeZodError(error: ZodError): string {
+  return error.issues
+    .map((issue) => `${issue.path.join(".") || "(root)"}: ${issue.message}`)
+    .join("; ");
+}
+
+/**
+ * Validates a persisted settings section independently. A single corrupt field
+ * (e.g. an out-of-range interval written by an older build) must not discard
+ * the rest of the section or the rest of the user's settings, so invalid keys
+ * are logged and replaced with their defaults one by one.
+ */
+function mergeValidSection<T>(
+  label: string,
+  schema: z.ZodType<T>,
+  defaults: T,
+  raw: Record<string, unknown>
+): T {
+  const candidate = schema.safeParse({ ...defaults, ...raw });
+  if (candidate.success) return candidate.data;
+
+  console.warn(
+    `[settings] Ignoring invalid persisted ${label} settings: ${describeZodError(candidate.error)}`
+  );
+
+  let current = defaults;
+  for (const [key, value] of Object.entries(raw)) {
+    if (!Object.prototype.hasOwnProperty.call(defaults, key)) continue;
+    const attempt = schema.safeParse({ ...current, [key]: value });
+    if (attempt.success) {
+      current = attempt.data;
+      continue;
+    }
+    const message =
+      attempt.error.issues
+        .filter((issue) => issue.path[0] === key)
+        .map((issue) => issue.message)
+        .join("; ") || "invalid value";
+    console.warn(
+      `[settings] Ignoring invalid persisted field "${label}.${key}": ${message}`
+    );
+  }
+  return current;
+}
+
+
 /**
  * Resolves first-run AI defaults from environment variables (non-secret values only).
  */
@@ -237,51 +283,100 @@ export function getSettings(db: AppDatabase = getDb()): AppSettingsRecord {
   const rawMcp = asRecord(raw.mcp);
   const rawFollowup = asRecord(raw.followup);
 
-  const merged = AppSettingsSchema.safeParse({
-    ai: {
-      ...defaults.ai,
-      ...rawAi,
-    },
-    autoAnalyzeJobs:
-      typeof raw.autoAnalyzeJobs === "boolean"
-        ? raw.autoAnalyzeJobs
-        : defaults.autoAnalyzeJobs,
-    defaultPaperSize:
-      raw.defaultPaperSize === "Letter" || raw.defaultPaperSize === "A4"
+  // Validate each section independently. A malformed persisted value in one
+  // section must not discard every other valid persisted setting.
+  const ai = mergeValidSection("ai", AiConfigSchema, defaults.ai, rawAi);
+  const atsWeights = mergeValidSection(
+    "ats.weights",
+    AtsWeightsSchema,
+    defaults.ats.weights,
+    rawAtsWeights
+  );
+  const rawAtsFields = { ...rawAts };
+  delete rawAtsFields.weights;
+  const ats = mergeValidSection(
+    "ats",
+    AtsSettingsSchema,
+    { ...defaults.ats, weights: atsWeights },
+    rawAtsFields
+  );
+  const discovery = mergeValidSection(
+    "discovery",
+    DiscoverySettingsSchema,
+    defaults.discovery,
+    rawDiscovery
+  );
+  const mcp = mergeValidSection("mcp", McpSettingsSchema, defaults.mcp, rawMcp);
+  const followup = mergeValidSection(
+    "followup",
+    FollowupSettingsSchema,
+    defaults.followup,
+    rawFollowup
+  );
+
+  const readBoolean = (label: string, value: unknown, fallback: boolean) => {
+    if (value === undefined) return fallback;
+    if (typeof value === "boolean") return value;
+    console.warn(
+      `[settings] Ignoring invalid persisted field "${label}": expected a boolean.`
+    );
+    return fallback;
+  };
+
+  const readNumber = (
+    label: string,
+    value: unknown,
+    schema: z.ZodType<number>,
+    fallback: number
+  ) => {
+    if (value === undefined) return fallback;
+    const parsed = schema.safeParse(value);
+    if (parsed.success) return parsed.data;
+    console.warn(
+      `[settings] Ignoring invalid persisted field "${label}"${
+        parsed.error.issues[0]?.message
+          ? `: ${parsed.error.issues[0].message}`
+          : ""
+      }.`
+    );
+    return fallback;
+  };
+
+  const defaultPaperSize =
+    raw.defaultPaperSize === undefined
+      ? defaults.defaultPaperSize
+      : raw.defaultPaperSize === "Letter" || raw.defaultPaperSize === "A4"
         ? raw.defaultPaperSize
-        : defaults.defaultPaperSize,
-    scheduledBackupsEnabled:
-      typeof raw.scheduledBackupsEnabled === "boolean"
-        ? raw.scheduledBackupsEnabled
-        : defaults.scheduledBackupsEnabled,
-    backupRetentionCount:
-      typeof raw.backupRetentionCount === "number"
-        ? raw.backupRetentionCount
-        : defaults.backupRetentionCount,
-    ats: {
-      ...defaults.ats,
-      ...rawAts,
-      weights: {
-        ...defaults.ats.weights,
-        ...rawAtsWeights,
-      },
-    },
-    discovery: {
-      ...defaults.discovery,
-      ...rawDiscovery,
-    },
-    mcp: {
-      ...defaults.mcp,
-      ...rawMcp,
-    },
-    followup: {
-      ...defaults.followup,
-      ...rawFollowup,
-    },
-  });
+        : (() => {
+            console.warn(
+              '[settings] Ignoring invalid persisted field "defaultPaperSize": expected "A4" or "Letter".'
+            );
+            return defaults.defaultPaperSize;
+          })();
 
   return {
-    ...(merged.success ? merged.data : defaults),
+    ai,
+    autoAnalyzeJobs: readBoolean(
+      "autoAnalyzeJobs",
+      raw.autoAnalyzeJobs,
+      defaults.autoAnalyzeJobs
+    ),
+    defaultPaperSize,
+    scheduledBackupsEnabled: readBoolean(
+      "scheduledBackupsEnabled",
+      raw.scheduledBackupsEnabled,
+      defaults.scheduledBackupsEnabled
+    ),
+    backupRetentionCount: readNumber(
+      "backupRetentionCount",
+      raw.backupRetentionCount,
+      z.number().int().min(1).max(100),
+      defaults.backupRetentionCount
+    ),
+    ats,
+    discovery,
+    mcp,
+    followup,
     schemaVersion: row.schemaVersion,
     updatedAt: row.updatedAt,
   };

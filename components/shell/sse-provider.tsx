@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { buildEventsPath, shouldRequestResync } from "./live-cursor";
 
 export type TaskEventType =
   | "task.queued"
@@ -164,6 +165,26 @@ export function SseProvider({ children }: { children: React.ReactNode }) {
     let currentState: SseConnectionState = "reconnecting";
     let eventSource: EventSource | null = null;
 
+    const LAST_EVENT_ID_STORAGE_KEY = "pjc:last-event-id";
+    let lastEventId: number | null = null;
+    try {
+      const stored = window.sessionStorage.getItem(LAST_EVENT_ID_STORAGE_KEY);
+      const parsed = stored === null ? NaN : Number(stored);
+      if (Number.isInteger(parsed) && parsed >= 0) lastEventId = parsed;
+    } catch {
+      // sessionStorage unavailable; fall back to the in-memory cursor only.
+    }
+    const rememberEventId = (id: number) => {
+      if (!Number.isInteger(id) || id < 0) return;
+      if (lastEventId !== null && id <= lastEventId) return;
+      lastEventId = id;
+      try {
+        window.sessionStorage.setItem(LAST_EVENT_ID_STORAGE_KEY, String(id));
+      } catch {
+        // Ignore storage failures.
+      }
+    };
+
     let electionTimer: ReturnType<typeof setTimeout> | null = null;
     let confirmClaimTimer: ReturnType<typeof setTimeout> | null = null;
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -206,6 +227,8 @@ export function SseProvider({ children }: { children: React.ReactNode }) {
         return;
       }
       leaderActive = false;
+      currentLeaderId = null;
+      lastLeaderHeartbeat = 0;
       setIsLeader(false);
       if (heartbeatTimer !== null) {
         clearInterval(heartbeatTimer);
@@ -228,7 +251,8 @@ export function SseProvider({ children }: { children: React.ReactNode }) {
         }
       }, DISCONNECT_PAUSE_MS);
 
-      const source = new EventSource("/api/events");
+      const resumeFrom = lastEventId;
+      const source = new EventSource(buildEventsPath(resumeFrom));
       eventSource = source;
 
       const markConnected = () => {
@@ -243,8 +267,27 @@ export function SseProvider({ children }: { children: React.ReactNode }) {
         markConnected();
       };
 
-      source.addEventListener("ready", () => {
+      source.addEventListener("ready", (ev) => {
         markConnected();
+        let readyCursor: number | null = null;
+        try {
+          const data = JSON.parse((ev as MessageEvent<string>).data) as {
+            cursor?: unknown;
+          };
+          if (typeof data?.cursor === "number") readyCursor = data.cursor;
+        } catch {
+          readyCursor = null;
+        }
+        if (
+          readyCursor !== null &&
+          shouldRequestResync(lastEventId, readyCursor)
+        ) {
+          // Events were emitted while leadership moved between tabs. Refetch
+          // state instead of waiting for the next unrelated event.
+          rememberEventId(readyCursor);
+          emitToSubscribers({ kind: "reset", cursor: readyCursor });
+          postChannel({ type: "reset", leaderId: tabId, cursor: readyCursor });
+        }
       });
 
       source.addEventListener("reset", (ev) => {
@@ -260,6 +303,7 @@ export function SseProvider({ children }: { children: React.ReactNode }) {
         } catch {
           cursor = 0;
         }
+        rememberEventId(cursor);
         emitToSubscribers({ kind: "reset", cursor });
         postChannel({ type: "reset", leaderId: tabId, cursor });
       });
@@ -270,6 +314,7 @@ export function SseProvider({ children }: { children: React.ReactNode }) {
         if (!taskEvent) {
           return;
         }
+        rememberEventId(taskEvent.id);
         emitToSubscribers({ kind: "event", event: taskEvent });
         postChannel({ type: "event", leaderId: tabId, payload: taskEvent });
       };
@@ -427,6 +472,7 @@ export function SseProvider({ children }: { children: React.ReactNode }) {
           case "event": {
             if (!leaderActive) {
               lastLeaderHeartbeat = Date.now();
+              rememberEventId(msg.payload.id);
               emitToSubscribers({ kind: "event", event: msg.payload });
             }
             break;
@@ -434,6 +480,7 @@ export function SseProvider({ children }: { children: React.ReactNode }) {
           case "reset": {
             if (!leaderActive) {
               lastLeaderHeartbeat = Date.now();
+              rememberEventId(msg.cursor);
               emitToSubscribers({ kind: "reset", cursor: msg.cursor });
             }
             break;
@@ -461,15 +508,39 @@ export function SseProvider({ children }: { children: React.ReactNode }) {
       }
     };
 
+    // On bfcache/pagehide, stop claiming leadership and close the stream so
+    // other tabs can take over. Browser timers and EventSource are frozen while
+    // a page sits in the back/forward cache, so keeping the lease would leave
+    // the app with a dead leader after restore.
+    const handlePageHide = () => {
+      if (leaderActive) {
+        postChannel({ type: "resign", leaderId: tabId });
+        relinquishLeadership();
+      } else {
+        closeEventSource();
+      }
+    };
+
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (disposed || !event.persisted) return;
+      currentState = "reconnecting";
+      setConnectionState("reconnecting");
+      currentLeaderId = null;
+      lastLeaderHeartbeat = 0;
+      scheduleElection(150 + Math.floor(Math.random() * 150));
+    };
+
     window.addEventListener("beforeunload", handleBeforeUnload);
-    window.addEventListener("pagehide", handleBeforeUnload);
+    window.addEventListener("pagehide", handlePageHide);
+    window.addEventListener("pageshow", handlePageShow);
 
     scheduleElection();
 
     return () => {
       disposed = true;
       window.removeEventListener("beforeunload", handleBeforeUnload);
-      window.removeEventListener("pagehide", handleBeforeUnload);
+      window.removeEventListener("pagehide", handlePageHide);
+      window.removeEventListener("pageshow", handlePageShow);
       if (electionTimer !== null) clearTimeout(electionTimer);
       if (confirmClaimTimer !== null) clearTimeout(confirmClaimTimer);
       if (leaseMonitorTimer !== null) clearInterval(leaseMonitorTimer);

@@ -44,15 +44,19 @@ export const JobAnalysisSchema = z
   .object({
     roleTitle: z.string().trim().min(1).max(300),
     seniority: JobAnalysisSenioritySchema.nullable().optional(),
-    locations: z.array(z.string().trim().min(1).max(300)).default([]),
+    locations: z.array(z.string().trim().min(1).max(300)).max(20).default([]),
     workplaceType: z.enum(WORKPLACE_TYPES),
     employmentType: z
       .array(z.string().trim().min(1).max(100))
+      .max(10)
       .nullable()
       .optional(),
-    requirements: z.array(JobAnalysisRequirementSchema).default([]),
+    requirements: z.array(JobAnalysisRequirementSchema).max(60).default([]),
     compensation: JobAnalysisCompensationSchema.nullable().optional(),
-    explicitConstraints: z.array(z.string().trim().min(1).max(500)).default([]),
+    explicitConstraints: z
+      .array(z.string().trim().min(1).max(500))
+      .max(30)
+      .default([]),
     analysisVersion: z
       .string()
       .trim()

@@ -1,5 +1,10 @@
 import crypto from "node:crypto";
-import { getSqlite, type SqliteDatabase } from "../db/client";
+import os from "node:os";
+import {
+  getSqlite,
+  reconcileStaleMaintenanceState,
+  type SqliteDatabase,
+} from "../db/client";
 import type { MaintenanceState } from "../db/schema/system";
 
 export type MaintenanceTargetState = "restoring" | "resetting" | "paused";
@@ -186,6 +191,15 @@ export async function beginMaintenance(
   const waitMs = Math.max(0, options.waitMs ?? DEFAULT_WAIT_MS);
   const pollIntervalMs = Math.max(10, options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
 
+  // Reclaim a maintenance row abandoned by a process that no longer exists
+  // before deciding another operation is in progress. Otherwise a crash during
+  // restore/reset blocks every future restore until the database is reopened.
+  try {
+    reconcileStaleMaintenanceState(sqlite, startNow);
+  } catch {
+    // Best-effort: the in-progress guard below still protects live operations.
+  }
+
   const initTx = sqlite.transaction(() => {
     ensureSingletonRow(sqlite, startIso);
     const current = sqlite
@@ -209,6 +223,8 @@ export async function beginMaintenance(
       targetState: options.targetState,
       phase: "quiescing",
       startedAt: startIso,
+      ownerPid: process.pid,
+      ownerHostname: os.hostname(),
     });
 
     sqlite
@@ -330,6 +346,8 @@ export async function beginMaintenance(
       phase: options.targetState,
       workerAcked: acked,
       promotedAt: promoteNowIso,
+      ownerPid: process.pid,
+      ownerHostname: os.hostname(),
     });
 
     sqlite

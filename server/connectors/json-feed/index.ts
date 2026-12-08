@@ -339,7 +339,9 @@ export const jsonFeedConnector: JobSourceConnector = {
 
     return {
       jobs: items,
-      isCompleteSnapshot: true,
+      // JSON feed endpoints are typically latest-N windows, so a single
+      // response cannot prove the source inventory is complete.
+      isCompleteSnapshot: false,
       fetchedAt,
       sourceEtag: response.headers.get("etag") ?? undefined,
       sourceLastModified: response.headers.get("last-modified") ?? undefined,

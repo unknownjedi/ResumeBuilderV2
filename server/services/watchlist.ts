@@ -254,21 +254,79 @@ export function updateWatchlistEntry(
   }
 
   const nowIso = new Date().toISOString();
+  const nextWebsite =
+    input.website !== undefined
+      ? safeHttpUrl(input.website)
+      : existing.website;
+  const nextAutoScan =
+    input.autoScan !== undefined ? input.autoScan : Boolean(existing.autoScan);
+  // A rename or website change invalidates the previously resolved board: the
+  // old source may belong to a different company. Clear the link and mark the
+  // entry pending so it is re-resolved instead of silently claiming the old
+  // company's board.
+  const resolutionInvalidated =
+    nextNormalized !== existing.normalizedCompanyName ||
+    nextWebsite !== existing.website;
+
   db.update(companyWatchlist)
     .set({
       companyName: nextCompanyName,
       normalizedCompanyName: nextNormalized,
-      website:
-        input.website !== undefined
-          ? safeHttpUrl(input.website)
-          : existing.website,
-      autoScan:
-        input.autoScan !== undefined ? input.autoScan : Boolean(existing.autoScan),
+      website: nextWebsite,
+      autoScan: nextAutoScan,
       notes: input.notes !== undefined ? input.notes : existing.notes,
+      ...(resolutionInvalidated
+        ? {
+            sourceId: null,
+            status: "pending" as const,
+            lastResolvedAt: null,
+          }
+        : {}),
       updatedAt: nowIso,
     })
     .where(eq(companyWatchlist.id, id))
     .run();
+
+  // BUG-020: the autoScan preference must also control the already-resolved
+  // source. Turning it off pauses the discovery-created board; turning it back
+  // on re-enables and approves it so the schedule resumes.
+  if (
+    input.autoScan !== undefined &&
+    input.autoScan !== Boolean(existing.autoScan) &&
+    existing.sourceId
+  ) {
+    const linkedSource = db
+      .select({
+        id: jobSources.id,
+        origin: jobSources.origin,
+        refreshIntervalMinutes: jobSources.refreshIntervalMinutes,
+      })
+      .from(jobSources)
+      .where(eq(jobSources.id, existing.sourceId))
+      .get();
+
+    if (linkedSource && linkedSource.origin === "discovery_scan") {
+      if (!nextAutoScan) {
+        db.update(jobSources)
+          .set({ enabled: false, healthState: "paused", updatedAt: nowIso })
+          .where(eq(jobSources.id, linkedSource.id))
+          .run();
+      } else {
+        db.update(jobSources)
+          .set({
+            enabled: true,
+            approvalStatus: "approved",
+            refreshIntervalMinutes: Math.max(
+              linkedSource.refreshIntervalMinutes,
+              1440
+            ),
+            updatedAt: nowIso,
+          })
+          .where(eq(jobSources.id, linkedSource.id))
+          .run();
+      }
+    }
+  }
 
   return getWatchlistEntry(id, db)!;
 }
@@ -391,6 +449,7 @@ export async function resolveWatchlistEntry(
     scanId: null,
     settings,
     db,
+    autoScan: Boolean(existing.autoScan),
   });
 
   if (!upsert.source) {

@@ -1,8 +1,10 @@
 #!/usr/bin/env node
+import { fileURLToPath } from "node:url";
 import {
   startMcpHttpServer,
   startMcpStdioServer,
 } from "../server/mcp/server.ts";
+import { closeHttpServerWithGrace } from "./lib/http-shutdown.mjs";
 
 function parseArgs(argv) {
   let mode = "stdio";
@@ -36,8 +38,11 @@ async function main() {
     process.stderr.write(
       `Personal Job Copilot MCP HTTP server listening on http://${started.host}:${started.port}/mcp\n`
     );
+    let shuttingDown = false;
     const shutdown = () => {
-      started.server.close(() => process.exit(0));
+      if (shuttingDown) return;
+      shuttingDown = true;
+      void closeHttpServerWithGrace(started.server).then(() => process.exit(0));
     };
     process.on("SIGINT", shutdown);
     process.on("SIGTERM", shutdown);
@@ -47,9 +52,12 @@ async function main() {
   await startMcpStdioServer();
 }
 
-main().catch((err) => {
-  process.stderr.write(
-    `MCP server failed: ${err instanceof Error ? err.message : String(err)}\n`
-  );
-  process.exit(1);
-});
+const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : "";
+if (invokedPath && fileURLToPath(import.meta.url) === invokedPath) {
+  main().catch((err) => {
+    process.stderr.write(
+      `MCP server failed: ${err instanceof Error ? err.message : String(err)}\n`
+    );
+    process.exit(1);
+  });
+}

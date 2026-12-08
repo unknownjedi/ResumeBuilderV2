@@ -101,6 +101,32 @@ export function CareerProfileWorkbench() {
   const [filter, setFilter] = React.useState<VerificationFilter>("all");
   const [searchQuery, setSearchQuery] = React.useState("");
 
+  const personaDetailRef = React.useRef<PersonaDetailRecord | null>(null);
+  const personaDetailRequestRef = React.useRef(0);
+  const activePersonaIdRef = React.useRef(activePersonaId);
+  const personaWriteQueueRef = React.useRef<
+    Map<string, Promise<void>>
+  >(new Map());
+  const personaWriteSeqRef = React.useRef<Map<string, number>>(new Map());
+  const personaDesiredItemsRef = React.useRef<
+    Map<string, Array<Parameters<typeof putPersonaItems>[1][number]>>
+  >(new Map());
+
+  React.useEffect(() => {
+    activePersonaIdRef.current = activePersonaId;
+  }, [activePersonaId]);
+
+  const applyPersonaDetail = React.useCallback(
+    (detail: PersonaDetailRecord | null) => {
+      personaDetailRef.current = detail;
+      setActivePersonaDetail(detail);
+      if (detail) {
+        personaDesiredItemsRef.current.delete(detail.id);
+      }
+    },
+    []
+  );
+
   const [importOpen, setImportOpen] = React.useState(false);
   const [inspectDocId, setInspectDocId] = React.useState<string>("");
   const [inspectExcerpt, setInspectExcerpt] = React.useState<string>("");
@@ -121,26 +147,32 @@ export function CareerProfileWorkbench() {
       try {
         const list = await listPersonas();
         setPersonas(list);
+        const currentActiveId = activePersonaIdRef.current;
         const targetId =
           (preferId && list.some((p) => p.id === preferId) ? preferId : null) ??
-          (activePersonaId && list.some((p) => p.id === activePersonaId)
-            ? activePersonaId
+          (currentActiveId && list.some((p) => p.id === currentActiveId)
+            ? currentActiveId
             : null) ??
           list.find((p) => p.isDefault)?.id ??
           list[0]?.id ??
           "";
+        const requestId = personaDetailRequestRef.current + 1;
+        personaDetailRequestRef.current = requestId;
+        activePersonaIdRef.current = targetId;
         setActivePersonaId(targetId);
         if (targetId) {
           const detail = await getPersonaDetail(targetId);
-          setActivePersonaDetail(detail);
+          if (personaDetailRequestRef.current !== requestId) return;
+          if (activePersonaIdRef.current !== targetId) return;
+          applyPersonaDetail(detail);
         } else {
-          setActivePersonaDetail(null);
+          applyPersonaDetail(null);
         }
       } catch {
         // Non-blocking if personas endpoint is temporarily unavailable.
       }
     },
-    [activePersonaId]
+    [applyPersonaDetail]
   );
 
   const refreshProfile = React.useCallback(async () => {
@@ -172,10 +204,15 @@ export function CareerProfileWorkbench() {
         setBulletAudit(variantRes.audit);
         const initialId =
           personaList.find((p) => p.isDefault)?.id ?? personaList[0]?.id ?? "";
+        const requestId = personaDetailRequestRef.current + 1;
+        personaDetailRequestRef.current = requestId;
+        activePersonaIdRef.current = initialId;
         setActivePersonaId(initialId);
         if (initialId) {
           const detail = await getPersonaDetail(initialId);
-          if (!cancelled) setActivePersonaDetail(detail);
+          if (!cancelled && personaDetailRequestRef.current === requestId) {
+            applyPersonaDetail(detail);
+          }
         }
       })
       .catch((err: unknown) => {
@@ -195,21 +232,33 @@ export function CareerProfileWorkbench() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [applyPersonaDetail]);
 
-  const handleSelectPersona = React.useCallback(async (personaId: string) => {
-    setActivePersonaId(personaId);
-    try {
-      const detail = await getPersonaDetail(personaId);
-      setActivePersonaDetail(detail);
-    } catch (err) {
-      toast({
-        title: "Failed to load persona details",
-        description: err instanceof Error ? err.message : "Unknown error.",
-        tone: "danger",
-      });
-    }
-  }, [toast]);
+  const handleSelectPersona = React.useCallback(
+    async (personaId: string) => {
+      const requestId = personaDetailRequestRef.current + 1;
+      personaDetailRequestRef.current = requestId;
+      activePersonaIdRef.current = personaId;
+      setActivePersonaId(personaId);
+      // Do not keep showing the previous persona's items while the new
+      // detail request is in flight.
+      applyPersonaDetail(null);
+      try {
+        const detail = await getPersonaDetail(personaId);
+        if (personaDetailRequestRef.current !== requestId) return;
+        if (activePersonaIdRef.current !== personaId) return;
+        applyPersonaDetail(detail);
+      } catch (err) {
+        if (personaDetailRequestRef.current !== requestId) return;
+        toast({
+          title: "Failed to load persona details",
+          description: err instanceof Error ? err.message : "Unknown error.",
+          tone: "danger",
+        });
+      }
+    },
+    [applyPersonaDetail, toast]
+  );
 
   const handleUpdatePersonaItem = React.useCallback(
     async (
@@ -217,51 +266,127 @@ export function CareerProfileWorkbench() {
       itemId: string,
       patch: { included?: boolean; preferredVariantId?: string | null }
     ) => {
-      if (!activePersonaId || !activePersonaDetail) return;
+      const personaId = activePersonaId;
+      const detail = personaDetailRef.current;
+      if (!personaId || !detail) return;
 
-      const currentItems = activePersonaDetail.items.map((item) => ({
-        itemType: item.itemType,
-        itemId: item.itemId,
-        included: item.included,
-        preferredVariantId: item.preferredVariantId,
-        sortOrder: item.sortOrder,
-        priorityBoost: item.priorityBoost,
-      }));
+      const currentItems =
+        personaDesiredItemsRef.current.get(personaId) ??
+        detail.items.map((item) => ({
+          itemType: item.itemType,
+          itemId: item.itemId,
+          included: item.included,
+          preferredVariantId: item.preferredVariantId,
+          sortOrder: item.sortOrder,
+          priorityBoost: item.priorityBoost,
+        }));
 
-      const idx = currentItems.findIndex(
+      const nextItems = currentItems.map((item) => ({ ...item }));
+      const idx = nextItems.findIndex(
         (i) => i.itemType === itemType && i.itemId === itemId
       );
       if (idx >= 0) {
-        currentItems[idx] = {
-          ...currentItems[idx],
+        nextItems[idx] = {
+          ...nextItems[idx],
           ...(patch.included !== undefined ? { included: patch.included } : {}),
           ...(patch.preferredVariantId !== undefined
             ? { preferredVariantId: patch.preferredVariantId }
             : {}),
         };
       } else {
-        currentItems.push({
+        nextItems.push({
           itemType,
           itemId,
           included: patch.included ?? true,
           preferredVariantId: patch.preferredVariantId ?? null,
-          sortOrder: currentItems.length,
+          sortOrder: nextItems.length,
           priorityBoost: 0,
         });
       }
 
-      try {
-        const updated = await putPersonaItems(activePersonaId, currentItems);
-        setActivePersonaDetail(updated);
-      } catch (err) {
-        toast({
-          title: "Failed to update persona curation",
-          description: err instanceof Error ? err.message : "Unknown error.",
-          tone: "danger",
+      personaDesiredItemsRef.current.set(personaId, nextItems);
+
+      // Reflect the toggle immediately so rapid toggles build on each other.
+      let matchedResolved = false;
+      const nextResolved = detail.resolvedItems.map((item) => {
+        if (item.itemType !== itemType || item.itemId !== itemId) return item;
+        matchedResolved = true;
+        return {
+          ...item,
+          included: patch.included ?? item.included,
+          preferredVariantId:
+            patch.preferredVariantId !== undefined
+              ? patch.preferredVariantId
+              : item.preferredVariantId,
+          preferredVariantText:
+            patch.preferredVariantId !== undefined
+              ? null
+              : item.preferredVariantText,
+          inherited: false,
+        };
+      });
+      if (!matchedResolved) {
+        nextResolved.push({
+          itemType,
+          itemId,
+          included: patch.included ?? true,
+          preferredVariantId: patch.preferredVariantId ?? null,
+          preferredVariantText: null,
+          sortOrder: nextItems.length,
+          priorityBoost: 0,
+          inherited: false,
         });
       }
+      const nextDetail: PersonaDetailRecord = {
+        ...detail,
+        resolvedItems: nextResolved,
+      };
+      personaDetailRef.current = nextDetail;
+      setActivePersonaDetail(nextDetail);
+
+      const sequence = (personaWriteSeqRef.current.get(personaId) ?? 0) + 1;
+      personaWriteSeqRef.current.set(personaId, sequence);
+      const previous =
+        personaWriteQueueRef.current.get(personaId) ?? Promise.resolve();
+      const run = async () => {
+        const desired = personaDesiredItemsRef.current.get(personaId);
+        if (!desired) return;
+        try {
+          const updated = await putPersonaItems(personaId, desired);
+          if (personaWriteSeqRef.current.get(personaId) !== sequence) return;
+          if (activePersonaIdRef.current !== personaId) return;
+          applyPersonaDetail(updated);
+        } catch (err) {
+          if (personaWriteSeqRef.current.get(personaId) !== sequence) return;
+          toast({
+            title: "Failed to update persona curation",
+            description: err instanceof Error ? err.message : "Unknown error.",
+            tone: "danger",
+          });
+          // Discard the optimistic state in favour of the server's view.
+          try {
+            const fresh = await getPersonaDetail(personaId);
+            if (
+              personaWriteSeqRef.current.get(personaId) === sequence &&
+              activePersonaIdRef.current === personaId
+            ) {
+              applyPersonaDetail(fresh);
+            }
+          } catch {
+            // Keep the optimistic state if the resync also fails.
+          }
+        }
+      };
+      const queued = previous.then(run, run);
+      personaWriteQueueRef.current.set(
+        personaId,
+        queued.then(
+          () => undefined,
+          () => undefined
+        )
+      );
     },
-    [activePersonaDetail, activePersonaId, toast]
+    [activePersonaId, applyPersonaDetail, toast]
   );
 
   const variantsByParent = React.useMemo(() => {
@@ -289,8 +414,15 @@ export function CareerProfileWorkbench() {
       onVariantsChanged: async () => {
         await refreshVariantsAndAudit();
         if (activePersonaId) {
+          const requestId = personaDetailRequestRef.current + 1;
+          personaDetailRequestRef.current = requestId;
           const detail = await getPersonaDetail(activePersonaId);
-          setActivePersonaDetail(detail);
+          if (
+            personaDetailRequestRef.current === requestId &&
+            activePersonaIdRef.current === activePersonaId
+          ) {
+            applyPersonaDetail(detail);
+          }
         }
       },
     }),
@@ -298,6 +430,7 @@ export function CareerProfileWorkbench() {
       activePersona,
       activePersonaDetail,
       activePersonaId,
+      applyPersonaDetail,
       handleUpdatePersonaItem,
       refreshVariantsAndAudit,
       variantsByParent,

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { validatePublicHttpUrl } from "../../security/ssrf";
+import { safeFetchPublicUrl, SsrfError, validatePublicHttpUrl } from "../../security/ssrf";
 import {
   AiProviderError,
   type AiConfig,
@@ -134,63 +134,158 @@ export class OpenAiCompatibleProvider implements LlmProvider {
       JSON.stringify(input.userPayload),
     ].join("\n");
 
+    const requestBody = JSON.stringify({
+      model,
+      temperature,
+      response_format: { type: "json_object" },
+      messages: [
+        { role: "system", content: input.systemPrompt },
+        { role: "user", content: userContent },
+      ],
+    });
+
     const { signal, cleanup, didTimeout } = combineRequestSignals(timeoutMs, input.signal);
 
-    try {
-      let response: Response;
-      try {
-        response = await this.fetchImpl(endpoint, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            model,
-            temperature,
-            response_format: { type: "json_object" },
-            messages: [
-              { role: "system", content: input.systemPrompt },
-              { role: "user", content: userContent },
-            ],
-          }),
-          signal,
+    const classifyAbortOrNetworkError = (
+      err: unknown,
+      context: "connect" | "body"
+    ): AiProviderError => {
+      if (input.signal?.aborted) {
+        return new AiProviderError("CANCELLED", "AI HTTP request was cancelled.", {
+          cause: err,
         });
-      } catch (err) {
-        if (input.signal?.aborted) {
-          throw new AiProviderError("CANCELLED", "AI HTTP request was cancelled.", { cause: err });
-        }
-        if (didTimeout()) {
-          throw new AiProviderError(
+      }
+      if (didTimeout()) {
+        return new AiProviderError(
+          "TIMEOUT",
+          `AI endpoint timed out after ${timeoutMs}ms.`,
+          { retryable: true, cause: err }
+        );
+      }
+      if (err instanceof SsrfError) {
+        if (err.code === "REQUEST_TIMEOUT") {
+          return new AiProviderError(
             "TIMEOUT",
             `AI endpoint timed out after ${timeoutMs}ms.`,
             { retryable: true, cause: err }
           );
         }
-        throw new AiProviderError(
+        if (err.code === "FETCH_FAILED") {
+          return new AiProviderError(
+            "PROVIDER_UNAVAILABLE",
+            context === "body"
+              ? "AI endpoint response body could not be read."
+              : "Failed to connect to OpenAI-compatible endpoint.",
+            { retryable: true, cause: err }
+          );
+        }
+        return new AiProviderError(
           "PROVIDER_UNAVAILABLE",
-          "Failed to connect to OpenAI-compatible endpoint.",
-          { retryable: true, cause: err }
+          "AI endpoint failed security validation.",
+          { retryable: false, cause: err }
         );
       }
+      return new AiProviderError(
+        "PROVIDER_UNAVAILABLE",
+        context === "body"
+          ? "AI endpoint response body could not be read."
+          : "Failed to connect to OpenAI-compatible endpoint.",
+        { retryable: true, cause: err }
+      );
+    };
 
-      if (response.status === 429) {
-        throw new AiProviderError("RATE_LIMIT", "AI endpoint returned HTTP 429 rate limit.", {
-          retryable: true,
-        });
-      }
-      if (!response.ok) {
-        throw new AiProviderError(
-          "PROVIDER_UNAVAILABLE",
-          `AI endpoint returned HTTP ${response.status}.`,
-          { retryable: response.status >= 500 }
-        );
-      }
-
+    try {
+      let status: number;
       let bodyJson: unknown;
-      try {
-        bodyJson = await response.json();
-      } catch (err) {
-        throw new AiProviderError("INVALID_OUTPUT", "AI endpoint did not return valid JSON.", {
-          cause: err,
-        });
+
+      if (isLoopbackUrl(baseUrl)) {
+        let response: Response;
+        try {
+          response = await this.fetchImpl(endpoint, {
+            method: "POST",
+            headers,
+            body: requestBody,
+            // Loopback endpoints are intentionally user-configured, but a
+            // redirect could still pivot to a different internal service.
+            redirect: "manual",
+            signal,
+          });
+        } catch (err) {
+          throw classifyAbortOrNetworkError(err, "connect");
+        }
+
+        if (response.status >= 300 && response.status < 400) {
+          await response.body?.cancel().catch(() => undefined);
+          throw new AiProviderError(
+            "PROVIDER_UNAVAILABLE",
+            "AI endpoint returned an unexpected redirect.",
+            { retryable: false }
+          );
+        }
+        status = response.status;
+
+        if (response.status === 429) {
+          throw new AiProviderError("RATE_LIMIT", "AI endpoint returned HTTP 429 rate limit.", {
+            retryable: true,
+          });
+        }
+        if (!response.ok) {
+          throw new AiProviderError(
+            "PROVIDER_UNAVAILABLE",
+            `AI endpoint returned HTTP ${response.status}.`,
+            { retryable: response.status >= 500 }
+          );
+        }
+
+        try {
+          bodyJson = await response.json();
+        } catch (err) {
+          // An abort/timeout during body streaming is not invalid model output.
+          const classified = classifyAbortOrNetworkError(err, "body");
+          if (classified.code !== "PROVIDER_UNAVAILABLE") throw classified;
+          throw new AiProviderError("INVALID_OUTPUT", "AI endpoint did not return valid JSON.", {
+            cause: err,
+          });
+        }
+      } else {
+        // Validate every redirect hop before replaying the prompt body, so a
+        // 307/308 cannot forward resume/job data to loopback or private hosts.
+        let safeResponse: Awaited<ReturnType<typeof safeFetchPublicUrl>>;
+        try {
+          safeResponse = await safeFetchPublicUrl(endpoint, {
+            method: "POST",
+            headers,
+            body: requestBody,
+            timeoutMs,
+            maxBytes: 32 * 1024 * 1024,
+            signal,
+            fetchImpl: this.fetchImpl,
+          });
+        } catch (err) {
+          throw classifyAbortOrNetworkError(err, "connect");
+        }
+        status = safeResponse.status;
+
+        if (status === 429) {
+          throw new AiProviderError("RATE_LIMIT", "AI endpoint returned HTTP 429 rate limit.", {
+            retryable: true,
+          });
+        }
+        if (status < 200 || status >= 300) {
+          throw new AiProviderError(
+            "PROVIDER_UNAVAILABLE",
+            `AI endpoint returned HTTP ${status}.`,
+            { retryable: status >= 500 }
+          );
+        }
+
+        try {
+          bodyJson = JSON.parse(safeResponse.text());
+        } catch (err) {
+          throw new AiProviderError("INVALID_OUTPUT", "AI endpoint did not return valid JSON.", {
+            cause: err,
+          });
+        }
       }
 
       const rec = bodyJson as {

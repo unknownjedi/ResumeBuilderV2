@@ -6,7 +6,13 @@ import {
   isResumeTemplateId,
 } from "../../shared/resume-templates";
 import { getDb, type AppDatabase } from "../db/client";
-import { applications, resumeVersions } from "../db/schema/applications";
+import {
+  applicationAnswers,
+  applications,
+  coverLetters,
+  resumeDrafts,
+  resumeVersions,
+} from "../db/schema/applications";
 import { careerPersonas } from "../db/schema/career";
 import {
   SALARY_PERIODS,
@@ -1148,9 +1154,11 @@ export function createSearchProfile(
     for (const skillRow of normalizedSkillsToInsert) {
       tx.insert(searchProfileSkills).values(skillRow).run();
     }
-  });
 
-  triggerMatchRecomputeForProfile(db, profileId);
+    // Recompute inside the same transaction so a failed recompute rolls the
+    // profile write back instead of leaving persisted state with stale matches.
+    triggerMatchRecomputeForProfile(db, profileId);
+  });
 
   const created = getSearchProfileById(profileId, db);
   if (!created) {
@@ -1302,60 +1310,64 @@ export function updateSearchProfile(
 
   const nowIso = new Date().toISOString();
 
-  db.update(searchProfiles)
-    .set({
-      name: parsed.name ?? existing.name,
-      personaId:
-        parsed.personaId !== undefined ? parsed.personaId : existing.personaId,
-      targetTitlesJson: JSON.stringify(
-        parsed.targetTitles ?? existing.targetTitles
-      ),
-      targetSeniorityJson: JSON.stringify(
-        parsed.targetSeniority ?? existing.targetSeniority
-      ),
-      allowedSenioritiesJson: JSON.stringify(nextAllowedSeniorities),
-      seniorityHardFilter: nextSeniorityHardFilter,
-      treatUnspecifiedSeniorityAs:
-        parsed.treatUnspecifiedSeniorityAs ??
-        existing.treatUnspecifiedSeniorityAs,
-      minYearsExperience: nextMinYears,
-      maxYearsExperience: nextMaxYears,
-      experienceMinYears: nextExpMinYears,
-      experienceMaxYears: nextExpMaxYears,
-      experienceHardFilter: nextExperienceHardFilter,
-      locationsJson: JSON.stringify(parsed.locations ?? existing.locations),
-      remoteEligibleCountriesJson: JSON.stringify(
-        parsed.remoteEligibleCountries ?? existing.remoteEligibleCountries
-      ),
-      workplaceTypesJson: JSON.stringify(
-        parsed.workplaceTypes ?? existing.workplaceTypes
-      ),
-      employmentTypesJson: JSON.stringify(
-        parsed.employmentTypes ?? existing.employmentTypes
-      ),
-      relocationAllowed:
-        parsed.relocationAllowed !== undefined
-          ? parsed.relocationAllowed
-          : existing.relocationAllowed,
-      maxJobAgeDays:
-        parsed.maxJobAgeDays !== undefined
-          ? parsed.maxJobAgeDays
-          : existing.maxJobAgeDays,
-      hardFiltersJson: JSON.stringify(nextHardFiltersBlob),
-      rankingWeightsJson: JSON.stringify(nextWeights),
-      resumePreferencesJson: JSON.stringify(nextResumePrefs),
-      failClosedOnUnknown:
-        parsed.failClosedOnUnknown !== undefined
-          ? parsed.failClosedOnUnknown
-          : existing.failClosedOnUnknown,
-      enabled:
-        parsed.enabled !== undefined ? parsed.enabled : existing.enabled,
-      updatedAt: nowIso,
-    })
-    .where(eq(searchProfiles.id, id))
-    .run();
+  db.transaction(() => {
+    db.update(searchProfiles)
+      .set({
+        name: parsed.name ?? existing.name,
+        personaId:
+          parsed.personaId !== undefined
+            ? parsed.personaId
+            : existing.personaId,
+        targetTitlesJson: JSON.stringify(
+          parsed.targetTitles ?? existing.targetTitles
+        ),
+        targetSeniorityJson: JSON.stringify(
+          parsed.targetSeniority ?? existing.targetSeniority
+        ),
+        allowedSenioritiesJson: JSON.stringify(nextAllowedSeniorities),
+        seniorityHardFilter: nextSeniorityHardFilter,
+        treatUnspecifiedSeniorityAs:
+          parsed.treatUnspecifiedSeniorityAs ??
+          existing.treatUnspecifiedSeniorityAs,
+        minYearsExperience: nextMinYears,
+        maxYearsExperience: nextMaxYears,
+        experienceMinYears: nextExpMinYears,
+        experienceMaxYears: nextExpMaxYears,
+        experienceHardFilter: nextExperienceHardFilter,
+        locationsJson: JSON.stringify(parsed.locations ?? existing.locations),
+        remoteEligibleCountriesJson: JSON.stringify(
+          parsed.remoteEligibleCountries ?? existing.remoteEligibleCountries
+        ),
+        workplaceTypesJson: JSON.stringify(
+          parsed.workplaceTypes ?? existing.workplaceTypes
+        ),
+        employmentTypesJson: JSON.stringify(
+          parsed.employmentTypes ?? existing.employmentTypes
+        ),
+        relocationAllowed:
+          parsed.relocationAllowed !== undefined
+            ? parsed.relocationAllowed
+            : existing.relocationAllowed,
+        maxJobAgeDays:
+          parsed.maxJobAgeDays !== undefined
+            ? parsed.maxJobAgeDays
+            : existing.maxJobAgeDays,
+        hardFiltersJson: JSON.stringify(nextHardFiltersBlob),
+        rankingWeightsJson: JSON.stringify(nextWeights),
+        resumePreferencesJson: JSON.stringify(nextResumePrefs),
+        failClosedOnUnknown:
+          parsed.failClosedOnUnknown !== undefined
+            ? parsed.failClosedOnUnknown
+            : existing.failClosedOnUnknown,
+        enabled:
+          parsed.enabled !== undefined ? parsed.enabled : existing.enabled,
+        updatedAt: nowIso,
+      })
+      .where(eq(searchProfiles.id, id))
+      .run();
 
-  triggerMatchRecomputeForProfile(db, id);
+    triggerMatchRecomputeForProfile(db, id);
+  });
 
   const updated = getSearchProfileById(id, db);
   if (!updated) {
@@ -1369,11 +1381,14 @@ export function updateSearchProfile(
 }
 
 /**
- * Deletes a search profile unless protected by immutable applications or resume versions.
+ * Deletes a search profile unless protected by immutable applications or resume
+ * versions. Tailored materials (drafts, cover letters, saved answers) are
+ * cascade-deleted by the schema, so they must be explicitly confirmed.
  */
 export function deleteSearchProfile(
   id: string,
-  db: AppDatabase = getDb()
+  db: AppDatabase = getDb(),
+  options: { confirmMaterialDeletion?: boolean } = {}
 ): { deleted: boolean; id: string } | null {
   const existing = db
     .select({ id: searchProfiles.id })
@@ -1407,6 +1422,42 @@ export function deleteSearchProfile(
       "SEARCH_PROFILE_IN_USE",
       409,
       "Cannot delete a search profile that has exported resume versions."
+    );
+  }
+
+  // Resume drafts (with their claims/evidence), cover letters and saved
+  // application answers are ON DELETE CASCADE in the schema. Deleting the
+  // profile would silently destroy tailored user material, so refuse unless
+  // the caller explicitly confirms losing it.
+  const draftCount = db
+    .select({ id: resumeDrafts.id })
+    .from(resumeDrafts)
+    .where(eq(resumeDrafts.searchProfileId, id))
+    .all().length;
+  const coverLetterCount = db
+    .select({ id: coverLetters.id })
+    .from(coverLetters)
+    .where(eq(coverLetters.searchProfileId, id))
+    .all().length;
+  const answerCount = db
+    .select({ id: applicationAnswers.id })
+    .from(applicationAnswers)
+    .where(eq(applicationAnswers.searchProfileId, id))
+    .all().length;
+
+  if (
+    !options.confirmMaterialDeletion &&
+    draftCount + coverLetterCount + answerCount > 0
+  ) {
+    const materials = [
+      `${draftCount} resume draft${draftCount === 1 ? "" : "s"}`,
+      `${coverLetterCount} cover letter${coverLetterCount === 1 ? "" : "s"}`,
+      `${answerCount} saved answer${answerCount === 1 ? "" : "s"}`,
+    ].join(", ");
+    throw new SearchProfileServiceError(
+      "SEARCH_PROFILE_HAS_MATERIALS",
+      409,
+      `Cannot delete a search profile that still has tailored materials (${materials}). Delete or reassign those items first.`
     );
   }
 
@@ -1499,22 +1550,24 @@ export function addSearchProfileSkill(
   const nowIso = new Date().toISOString();
   const skillId = crypto.randomUUID();
 
-  db.insert(searchProfileSkills)
-    .values({
-      id: skillId,
-      searchProfileId,
-      normalizedSkillKey: normalizedKey,
-      displayLabel: parsed.displayLabel,
-      aliasesJson: JSON.stringify(parsed.aliases ?? []),
-      preference: parsed.preference,
-      filterMode: parsed.filterMode ?? "weighted",
-      weight: parsed.weight ?? null,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    })
-    .run();
+  db.transaction(() => {
+    db.insert(searchProfileSkills)
+      .values({
+        id: skillId,
+        searchProfileId,
+        normalizedSkillKey: normalizedKey,
+        displayLabel: parsed.displayLabel,
+        aliasesJson: JSON.stringify(parsed.aliases ?? []),
+        preference: parsed.preference,
+        filterMode: parsed.filterMode ?? "weighted",
+        weight: parsed.weight ?? null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      })
+      .run();
 
-  triggerMatchRecomputeForProfile(db, searchProfileId);
+    triggerMatchRecomputeForProfile(db, searchProfileId);
+  });
 
   const created = db
     .select()
@@ -1599,28 +1652,30 @@ export function updateSearchProfileSkill(
 
   const nowIso = new Date().toISOString();
 
-  db.update(searchProfileSkills)
-    .set({
-      normalizedSkillKey: nextNormalizedKey,
-      displayLabel: nextLabel,
-      aliasesJson:
-        parsed.aliases !== undefined
-          ? JSON.stringify(parsed.aliases)
-          : existing.aliasesJson,
-      preference: parsed.preference ?? existing.preference,
-      filterMode: parsed.filterMode ?? existing.filterMode,
-      weight: parsed.weight !== undefined ? parsed.weight : existing.weight,
-      updatedAt: nowIso,
-    })
-    .where(
-      and(
-        eq(searchProfileSkills.id, skillId),
-        eq(searchProfileSkills.searchProfileId, searchProfileId)
+  db.transaction(() => {
+    db.update(searchProfileSkills)
+      .set({
+        normalizedSkillKey: nextNormalizedKey,
+        displayLabel: nextLabel,
+        aliasesJson:
+          parsed.aliases !== undefined
+            ? JSON.stringify(parsed.aliases)
+            : existing.aliasesJson,
+        preference: parsed.preference ?? existing.preference,
+        filterMode: parsed.filterMode ?? existing.filterMode,
+        weight: parsed.weight !== undefined ? parsed.weight : existing.weight,
+        updatedAt: nowIso,
+      })
+      .where(
+        and(
+          eq(searchProfileSkills.id, skillId),
+          eq(searchProfileSkills.searchProfileId, searchProfileId)
+        )
       )
-    )
-    .run();
+      .run();
 
-  triggerMatchRecomputeForProfile(db, searchProfileId);
+    triggerMatchRecomputeForProfile(db, searchProfileId);
+  });
 
   const updated = db
     .select()
@@ -1659,16 +1714,18 @@ export function deleteSearchProfileSkill(
     return null;
   }
 
-  db.delete(searchProfileSkills)
-    .where(
-      and(
-        eq(searchProfileSkills.id, skillId),
-        eq(searchProfileSkills.searchProfileId, searchProfileId)
+  db.transaction(() => {
+    db.delete(searchProfileSkills)
+      .where(
+        and(
+          eq(searchProfileSkills.id, skillId),
+          eq(searchProfileSkills.searchProfileId, searchProfileId)
+        )
       )
-    )
-    .run();
+      .run();
 
-  triggerMatchRecomputeForProfile(db, searchProfileId);
+    triggerMatchRecomputeForProfile(db, searchProfileId);
+  });
 
   return { deleted: true, id: skillId };
 }
